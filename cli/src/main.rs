@@ -1,5 +1,6 @@
 mod bt;
 mod cli;
+mod watch;
 
 use anyhow::Result;
 use clap::{Parser, CommandFactory};
@@ -52,6 +53,7 @@ async fn main() -> Result<()> {
             ShowCommand::Software => run(client, cmd_show_software(handle, channel)).await,
             ShowCommand::Hardware => run(client, cmd_show_hardware(handle, channel)).await,
             ShowCommand::Runtime => run(client, cmd_show_runtime(handle, channel)).await,
+            ShowCommand::WatchRuntime => run(client, watch::runtime(handle, channel)).await,
             ShowCommand::Battery => run(client, cmd_show_battery(handle, channel)).await,
         },
         Command::Get { setting } => match setting {

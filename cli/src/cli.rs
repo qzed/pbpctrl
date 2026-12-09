@@ -48,6 +48,9 @@ pub enum ShowCommand {
     /// Show runtime information.
     Runtime,
 
+    /// Follow battery, placement and ANC changes as JSON lines on one connection.
+    WatchRuntime,
+
     /// Show battery status.
     Battery,
 }

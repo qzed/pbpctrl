@@ -682,6 +682,7 @@ dependencies = [
  "clap_complete",
  "futures",
  "maestro",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
