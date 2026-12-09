@@ -13,6 +13,7 @@ bluer = { version = "0.17.3", features = ["bluetoothd", "rfcomm"] }
 clap = { version = "4.5.37", features = ["derive"] }
 futures = "0.3.31"
 maestro = { path = "../libmaestro" }
+serde_json = "1"
 tokio = { version = "1.44.2", features = ["rt", "macros", "signal"] }
 tracing = "0.1.41"
 tracing-subscriber = "0.3.19"

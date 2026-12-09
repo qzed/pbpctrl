@@ -5,6 +5,17 @@ Control Google Pixel Buds Pro from the Linux command line. Might or might not wo
 Allows reading of battery, hardware, software, and runtime information as well as reading and changing settings (ANC state, equalizer, ...). 
 
 
+## Watch runtime changes
+
+Run `pbpctrl show watch-runtime` with connected earbuds to receive newline-delimited JSON on stdout over one Maestro connection. Stop the command with Ctrl+C. Use the global `-d` option to select a specific pair.
+
+```jsonl
+{"batteries":[[82,"discharging"],[76,"charging"],[45,"unknown"]],"inCase":[false,true]}
+{"anc":"active"}
+```
+
+Battery entries are ordered left, right, case. Each is a percentage and charging state, or `null` for an unavailable reading. Placement is ordered left, right, with `true` meaning seated. Runtime reports are emitted when the observed battery or placement changes. Fields that have never been reported can be absent. On devices that support it, ANC is reported separately on the same connection.
+
 ## Installation
 
 ### Arch Linux
