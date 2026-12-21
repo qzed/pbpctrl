@@ -3,10 +3,11 @@
 //! Usage:
 //!   cargo run --example gfps_listen -- <bluetooth-device-address>
 
+use std::io::ErrorKind;
 use std::str::FromStr;
+use std::time::Duration;
 
-use bluer::{Address, Session, Device};
-use bluer::rfcomm::{Profile, ReqError, Role, ProfileHandle};
+use rfcomm::{Address, Session};
 
 use futures::StreamExt;
 
@@ -19,60 +20,42 @@ use gfps::msg::{
 use num_enum::FromPrimitive;
 
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> bluer::Result<()> {
+fn main() -> anyhow::Result<()> {
+    rfcomm::run(run)
+}
+
+async fn run() -> anyhow::Result<()> {
     // handle command line arguments
     let addr = std::env::args().nth(1).expect("need device address as argument");
     let addr = Address::from_str(&addr)?;
 
     // set up session
     let session = Session::new().await?;
-    let adapter = session.default_adapter().await?;
-
-    println!("Using adapter '{}'", adapter.name());
 
     // get device
-    let dev = adapter.device(addr)?;
-    let uuids = {
-        let mut uuids = Vec::from_iter(dev.uuids().await?
-            .unwrap_or_default()
-            .into_iter());
-
-        uuids.sort_unstable();
-        uuids
-    };
+    let dev = session.device(addr)?;
+    let info = dev.info().await?;
 
     println!("Found device:");
-    println!("  alias:     {}", dev.alias().await?);
+    println!("  name:      {}", info.name.as_deref().unwrap_or("unknown"));
     println!("  address:   {}", dev.address());
-    println!("  paired:    {}", dev.is_paired().await?);
-    println!("  connected: {}", dev.is_connected().await?);
+    println!("  connected: {}", info.connected);
     println!("  UUIDs:");
-    for uuid in uuids {
+    for uuid in info.services {
         println!("    {}", uuid);
     }
     println!();
 
     // try to reconnect if connection is reset
     loop {
-        let stream = {
-            // register GFPS profile
-            println!("Registering GFPS profile...");
-
-            let profile = Profile {
-                uuid: gfps::msg::UUID,
-                role: Some(Role::Client),
-                require_authentication: Some(false),
-                require_authorization: Some(false),
-                auto_connect: Some(false),
-                ..Default::default()
-            };
-
-            let mut profile_handle = session.register_profile(profile).await?;
-
-            // connect profile
-            println!("Connecting GFPS profile...");
-            connect_device_to_profile(&mut profile_handle, &dev).await?
+        println!("Connecting GFPS profile...");
+        let stream = match dev.connect(gfps::msg::UUID).await {
+            Ok(stream) => stream,
+            Err(err) => {
+                println!("Connecting GFPS profile failed: {err}");
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            }
         };
 
         println!("Profile connected");
@@ -89,13 +72,7 @@ async fn main() -> bluer::Result<()> {
                 Ok(msg) => {
                     print_message(&msg);
                 }
-                Err(e) if e.raw_os_error() == Some(104) => {
-                    // The Pixel Buds Pro can hand off processing between each
-                    // other. On a switch, the connection is reset. Wait a bit
-                    // and then try to reconnect.
-                    println!();
-                    println!("Connection reset. Attempting to reconnect...");
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                Err(e) if e.kind() == ErrorKind::ConnectionReset => {
                     break;
                 }
                 Err(e) => {
@@ -103,35 +80,13 @@ async fn main() -> bluer::Result<()> {
                 }
             }
         }
-    }
-}
 
-async fn connect_device_to_profile(profile: &mut ProfileHandle, dev: &Device)
-    -> bluer::Result<bluer::rfcomm::Stream>
-{
-    loop {
-        tokio::select! {
-            res = async {
-                let _ = dev.connect().await;
-                dev.connect_profile(&gfps::msg::UUID).await
-            } => {
-                if let Err(err) = res {
-                    println!("Connecting GFPS profile failed: {:?}", err);
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
-            },
-            req = profile.next() => {
-                let req = req.expect("no connection request received");
-
-                if req.device() == dev.address() {
-                    println!("Accepting request...");
-                    break req.accept();
-                } else {
-                    println!("Rejecting unknown device {}", req.device());
-                    req.reject(ReqError::Rejected);
-                }
-            },
-        }
+        // The Pixel Buds Pro can hand off processing between each other. On a
+        // switch, the connection is reset (Linux) or closed (macOS). Wait a bit
+        // and then try to reconnect.
+        println!();
+        println!("Connection closed. Attempting to reconnect...");
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 

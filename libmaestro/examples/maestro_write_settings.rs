@@ -10,7 +10,7 @@ mod common;
 use std::str::FromStr;
 
 use anyhow::bail;
-use bluer::{Address, Session};
+use rfcomm::{Address, Session};
 use maestro::protocol::utils;
 use num_enum::FromPrimitive;
 
@@ -20,8 +20,11 @@ use maestro::service::MaestroService;
 use maestro::service::settings::{AncState, SettingValue};
 
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), anyhow::Error> {
+fn main() -> Result<(), anyhow::Error> {
+    rfcomm::run(run)
+}
+
+async fn run() -> Result<(), anyhow::Error> {
     tracing_subscriber::fmt::init();
 
     // handle command line arguments
@@ -38,34 +41,23 @@ async fn main() -> Result<(), anyhow::Error> {
 
     // set up session
     let session = Session::new().await?;
-    let adapter = session.default_adapter().await?;
-
-    println!("Using adapter '{}'", adapter.name());
 
     // get device
-    let dev = adapter.device(addr)?;
-    let uuids = {
-        let mut uuids = Vec::from_iter(dev.uuids().await?
-            .unwrap_or_default()
-            .into_iter());
-
-        uuids.sort_unstable();
-        uuids
-    };
+    let dev = session.device(addr)?;
+    let info = dev.info().await?;
 
     println!("Found device:");
-    println!("  alias:     {}", dev.alias().await?);
+    println!("  name:      {}", info.name.as_deref().unwrap_or("unknown"));
     println!("  address:   {}", dev.address());
-    println!("  paired:    {}", dev.is_paired().await?);
-    println!("  connected: {}", dev.is_connected().await?);
+    println!("  connected: {}", info.connected);
     println!("  UUIDs:");
-    for uuid in uuids {
+    for uuid in info.services {
         println!("    {}", uuid);
     }
     println!();
 
     println!("Connecting to Maestro profile");
-    let stream = common::connect_maestro_rfcomm(&session, &dev).await?;
+    let stream = dev.connect(maestro::UUID).await?;
 
     println!("Profile connected");
 

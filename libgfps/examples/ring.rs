@@ -7,8 +7,7 @@
 
 use std::str::FromStr;
 
-use bluer::{Address, Session, Device};
-use bluer::rfcomm::{Profile, Role, ProfileHandle, ReqError};
+use rfcomm::{Address, Session};
 
 use futures::{StreamExt, SinkExt};
 
@@ -19,36 +18,23 @@ use num_enum::FromPrimitive;
 use smallvec::smallvec;
 
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> bluer::Result<()> {
+fn main() -> anyhow::Result<()> {
+    rfcomm::run(run)
+}
+
+async fn run() -> anyhow::Result<()> {
     // handle command line arguments
     let addr = std::env::args().nth(1).expect("need device address as argument");
     let addr = Address::from_str(&addr)?;
 
     // set up session
     let session = Session::new().await?;
-    let adapter = session.default_adapter().await?;
 
     // get device
-    let dev = adapter.device(addr)?;
+    let dev = session.device(addr)?;
 
     // get RFCOMM stream
-    let stream = {
-        // register GFPS profile
-        let profile = Profile {
-            uuid: gfps::msg::UUID,
-            role: Some(Role::Client),
-            require_authentication: Some(false),
-            require_authorization: Some(false),
-            auto_connect: Some(false),
-            ..Default::default()
-        };
-
-        let mut profile_handle = session.register_profile(profile).await?;
-
-        // connect profile
-        connect_device_to_profile(&mut profile_handle, &dev).await?
-    };
+    let stream = dev.connect(gfps::msg::UUID).await?;
 
     // set up message stream
     let codec = Codec::new();
@@ -206,35 +192,6 @@ async fn main() -> bluer::Result<()> {
                 stream.send(&msg).await?;
 
                 timeout = tokio::time::Instant::now() + tokio::time::Duration::from_secs(10);
-            },
-        }
-    }
-}
-
-async fn connect_device_to_profile(profile: &mut ProfileHandle, dev: &Device)
-    -> bluer::Result<bluer::rfcomm::Stream>
-{
-    loop {
-        tokio::select! {
-            res = async {
-                let _ = dev.connect().await;
-                dev.connect_profile(&gfps::msg::UUID).await
-            } => {
-                if let Err(err) = res {
-                    println!("Connecting GFPS profile failed: {:?}", err);
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
-            },
-            req = profile.next() => {
-                let req = req.expect("no connection request received");
-
-                if req.device() == dev.address() {
-                    // accept our device
-                    break req.accept();
-                } else {
-                    // reject unknown devices
-                    req.reject(ReqError::Rejected);
-                }
             },
         }
     }
