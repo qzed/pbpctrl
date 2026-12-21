@@ -8,9 +8,9 @@ use std::io::Write;
 use std::pin::Pin;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, CommandFactory};
-use futures::{Future, StreamExt};
+use futures::{Future, Sink, Stream, StreamExt};
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -18,10 +18,11 @@ use tracing_subscriber::util::SubscriberInitExt;
 use maestro::protocol::{utils, addr};
 use maestro::protocol::addr::Peer;
 use maestro::protocol::types::{
-    settings_rsp, BatteryState, DosimeterSummary, EartipFitTestResult, HardwareConfig, HardwareInfo,
-    HardwareVersion, HeadGestureResult, HeadGestureType,
+    settings_rsp, BatteryState, DeviceBatteryInfo, DosimeterSummary, EartipFitTestResult, HardwareConfig, HardwareInfo,
+    HardwareVersion, HeadGestureResult, HeadGestureType, RuntimeInfo,
 };
 use maestro::pwrpc::client::{Client, ClientHandle};
+use maestro::pwrpc::types::RpcPacket;
 use maestro::protocol::codec::Codec;
 use maestro::service::{DosimeterService, EartipFitTestService, HeadGestureService, MaestroService, MultipointService};
 use maestro::service::settings::{self, Setting, SettingValue};
@@ -101,6 +102,9 @@ async fn main() -> Result<()> {
             },
         },
         Command::Monitor { command } => match command {
+            MonitorCommand::Runtime => {
+                cmd_monitor_runtime(&session, &dev, client, channel).await
+            },
             MonitorCommand::HeadGestures => {
                 run_to_completion(client, cmd_monitor_head_gestures(handle, channel)).await
             },
@@ -902,9 +906,6 @@ fn format_eartip_result(result: Result<EartipFitTestResult>) -> String {
     format!("{verdict} (fit: {fit:.1}, noise: {noise:.1})")
 }
 
-/// Detect and print head gestures.
-///
-/// Note: This handles Ctrl-C by itself, as we always need to end the detection.
 async fn cmd_source_show(handle: ClientHandle, channel: u32) -> Result<()> {
     let mut service = MultipointService::new(handle, channel);
     let mut call = service.subscribe_to_quiet_mode_status()?;
@@ -954,6 +955,219 @@ async fn cmd_source_take(handle: ClientHandle, channel: u32) -> Result<()> {
     result.and(reset)
 }
 
+/// Connection to a device, transmitting RPC packets.
+trait MaestroStream:
+    Sink<RpcPacket, Error = std::io::Error> + Stream<Item = std::io::Result<RpcPacket>> + Unpin {}
+
+impl<T> MaestroStream for T
+where
+    T: Sink<RpcPacket, Error = std::io::Error> + Stream<Item = std::io::Result<RpcPacket>> + Unpin {}
+
+/// Reconnect to the device after the connection has been lost.
+///
+/// Returns the new client and its channel.
+async fn reconnect(
+    session: &bluer::Session,
+    dev: &bluer::Device,
+) -> Result<(Client<impl MaestroStream>, u32)> {
+    const MAX_TRIES: u32 = 20;
+    const RETRY_DELAY: Duration = Duration::from_secs(3);
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    for i in 1..=MAX_TRIES {
+        // The buds tend to refuse new connections for a couple of seconds after
+        // a connection has been reset.
+        tokio::time::sleep(RETRY_DELAY).await;
+
+        let connect = async {
+            let stream = bt::connect_maestro_rfcomm(session, dev).await?;
+            let mut client = Client::new(Codec::new().wrap(stream));
+            let channel = utils::resolve_channel(&mut client).await?;
+            anyhow::Ok((client, channel))
+        };
+
+        match tokio::time::timeout(TIMEOUT, connect).await {
+            Ok(Ok(connection)) => return Ok(connection),
+            Ok(Err(err)) => tracing::debug!("failed to reconnect ({i}/{MAX_TRIES}): {err:#}"),
+            Err(_) => tracing::debug!("failed to reconnect ({i}/{MAX_TRIES}): timed out"),
+        }
+    }
+
+    anyhow::bail!("failed to reconnect")
+}
+
+/// Print runtime information whenever it changes.
+async fn cmd_monitor_runtime<S, E>(
+    session: &bluer::Session,
+    dev: &bluer::Device,
+    client: Client<S>,
+    channel: u32,
+) -> Result<()>
+where
+    S: Sink<RpcPacket>,
+    S: Stream<Item = Result<RpcPacket, E>> + Unpin,
+    maestro::pwrpc::Error: From<E>,
+    maestro::pwrpc::Error: From<S::Error>,
+{
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+
+    // Last known state, kept across reconnects.
+    let mut state = RuntimeState::default();
+
+    eprintln!("Waiting for changes, press Ctrl-C to stop...");
+
+    let task = monitor_runtime(client.handle(), channel, &mut state, ctrl_c.as_mut());
+    let mut result = run_to_completion(client, task).await;
+
+    // The buds can reset the connection at any time, e.g., when putting one of
+    // them into the case.
+    loop {
+        match result {
+            Err(err) if is_connection_error(&err) => {
+                tracing::debug!("connection lost: {err:#}");
+                eprintln!("Connection lost, reconnecting...");
+            },
+            result => return result,
+        }
+
+        let (client, channel) = tokio::select! {
+            res = reconnect(session, dev) => res?,
+            sig = ctrl_c.as_mut() => return sig.map_err(Into::into),
+        };
+
+        eprintln!("Reconnected.");
+
+        let task = monitor_runtime(client.handle(), channel, &mut state, ctrl_c.as_mut());
+        result = run_to_completion(client, task).await;
+    }
+}
+
+async fn monitor_runtime(
+    handle: ClientHandle,
+    channel: u32,
+    state: &mut RuntimeState,
+    ctrl_c: Pin<&mut impl Future<Output = std::io::Result<()>>>,
+) -> Result<()> {
+    let mut service = MaestroService::new(handle, channel);
+    let mut settings_service = service.clone();
+
+    let mut runtime_call = service.subscribe_to_runtime_info()?;
+    let mut settings_call = settings_service.subscribe_to_settings_changes()?;
+
+    let monitor = async {
+        // Not all devices support this, so ignore any errors. If the connection
+        // has been lost, we will get another error below.
+        match service.read_setting(settings::id::CurrentAncrState).await {
+            Ok(anc) => state.update_anc(anc)?,
+            Err(err) => tracing::debug!("failed to read ANC state: {err}"),
+        }
+
+        let mut runtime = runtime_call.stream();
+        let mut settings = settings_call.stream().fuse();
+
+        loop {
+            tokio::select! {
+                info = runtime.next() => match info {
+                    Some(info) => state.update_runtime(&info?)?,
+                    None => break,
+                },
+                Some(event) = settings.next() => {
+                    let Ok(event) = event.inspect_err(|err| tracing::debug!("settings changes: {err}")) else {
+                        continue;
+                    };
+
+                    let Some(settings_rsp::ValueOneof::Value(event)) = event.value_oneof else {
+                        continue;
+                    };
+
+                    if let Some(SettingValue::CurrentAncrState(anc)) = event.value_oneof.map(Into::into) {
+                        state.update_anc(anc)?;
+                    }
+                },
+            }
+        }
+
+        Err(maestro::pwrpc::Error::aborted("the buds stopped reporting changes").into())
+    };
+
+    tokio::select! {
+        res = monitor => res,
+        sig = ctrl_c => sig.map_err(Into::into),
+    }
+}
+
+/// Last reported runtime information, used to only print changes.
+#[derive(Default)]
+struct RuntimeState {
+    values: Vec<(&'static str, String)>,
+}
+
+impl RuntimeState {
+    fn update_runtime(&mut self, info: &RuntimeInfo) -> Result<()> {
+        // Keep the last values if the respective part is not included.
+        if let Some(battery) = &info.battery_info {
+            self.update("case battery", format_battery(battery.case.as_ref()))?;
+            self.update("left bud battery", format_battery(battery.left.as_ref()))?;
+            self.update("right bud battery", format_battery(battery.right.as_ref()))?;
+        }
+
+        if let Some(placement) = &info.placement {
+            let place = |in_case| if in_case { "in case" } else { "out of case" };
+
+            self.update("left bud", place(placement.left_bud_in_case))?;
+            self.update("right bud", place(placement.right_bud_in_case))?;
+            self.update("low-latency mode", if placement.low_latency_mode { "enabled" } else { "disabled" })?;
+        }
+
+        Ok(())
+    }
+
+    fn update_anc(&mut self, state: settings::AncState) -> Result<()> {
+        self.update("anc", state.to_string())
+    }
+
+    fn update(&mut self, name: &'static str, value: impl Into<String>) -> Result<()> {
+        let value = value.into();
+
+        if self.set(name, &value) {
+            print_event(format_args!("{name}: {value}"))?;
+        }
+
+        Ok(())
+    }
+
+    /// Store the given value. Returns whether it has changed.
+    fn set(&mut self, name: &'static str, value: &str) -> bool {
+        match self.values.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, last)) if last == value => return false,
+            Some((_, last)) => *last = value.into(),
+            None => self.values.push((name, value.into())),
+        }
+
+        true
+    }
+}
+
+fn format_battery(battery: Option<&DeviceBatteryInfo>) -> String {
+    match battery {
+        Some(battery) => format!("{}% ({})", battery.level, battery_state_name(battery.state)),
+        None => "unknown".into(),
+    }
+}
+
+/// Print a single line for an event.
+///
+/// This is intended to be used with pipes. In contrast to `println!()`, this
+/// returns an error if the reading end has been closed, so that we can clean up.
+fn print_event(event: impl std::fmt::Display) -> Result<()> {
+    writeln!(std::io::stdout(), "{event}")
+        .map_err(|err| anyhow::anyhow!("failed to write output: {err}"))
+}
+
+/// Detect and print head gestures.
+///
+/// Note: This handles Ctrl-C by itself, as we always need to end the detection.
 async fn cmd_monitor_head_gestures(handle: ClientHandle, channel: u32) -> Result<()> {
     const END_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -997,15 +1211,11 @@ async fn cmd_monitor_mic_mute<S, E>(
     channel: u32,
 ) -> Result<()>
 where
-    S: futures::Sink<maestro::pwrpc::types::RpcPacket>,
-    S: futures::Stream<Item = Result<maestro::pwrpc::types::RpcPacket, E>> + Unpin,
+    S: Sink<RpcPacket>,
+    S: Stream<Item = Result<RpcPacket, E>> + Unpin,
     maestro::pwrpc::Error: From<E>,
     maestro::pwrpc::Error: From<S::Error>,
 {
-    const MAX_TRIES: u32 = 20;
-    const RETRY_DELAY: Duration = Duration::from_secs(3);
-    const TIMEOUT: Duration = Duration::from_secs(10);
-
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
 
@@ -1027,31 +1237,8 @@ where
             result => return result,
         }
 
-        let reconnect = async {
-            for i in 1..=MAX_TRIES {
-                // The buds tend to refuse new connections for a couple of
-                // seconds after a connection has been reset.
-                tokio::time::sleep(RETRY_DELAY).await;
-
-                let connect = async {
-                    let stream = bt::connect_maestro_rfcomm(session, dev).await?;
-                    let mut client = Client::new(Codec::new().wrap(stream));
-                    let channel = utils::resolve_channel(&mut client).await?;
-                    anyhow::Ok((client, channel))
-                };
-
-                match tokio::time::timeout(TIMEOUT, connect).await {
-                    Ok(Ok(connection)) => return Ok(connection),
-                    Ok(Err(err)) => tracing::debug!("failed to reconnect ({i}/{MAX_TRIES}): {err:#}"),
-                    Err(_) => tracing::debug!("failed to reconnect ({i}/{MAX_TRIES}): timed out"),
-                }
-            }
-
-            anyhow::bail!("failed to reconnect, taps are no longer reported")
-        };
-
         let (client, channel) = tokio::select! {
-            res = reconnect => res?,
+            res = reconnect(session, dev) => res.context("taps are no longer reported")?,
             sig = ctrl_c.as_mut() => return sig.map_err(Into::into),
         };
 
@@ -1147,11 +1334,7 @@ async fn monitor_mic_mute(
 /// Print the microphone mute state if it has changed.
 fn report_mic_mute(last: &mut Option<bool>, muted: bool) -> Result<()> {
     if *last != Some(muted) {
-        // This is intended to be used with pipes. Handle errors so that we can
-        // clean up if the reading end has been closed.
-        writeln!(std::io::stdout(), "{}", if muted { "muted" } else { "unmuted" })
-            .map_err(|err| anyhow::anyhow!("failed to write output: {err}"))?;
-
+        print_event(if muted { "muted" } else { "unmuted" })?;
         *last = Some(muted);
     }
 
@@ -1273,8 +1456,8 @@ async fn cmd_anc_cycle(handle: ClientHandle, channel: u32, forward: bool) -> Res
 
 pub async fn run<S, E, F>(client: Client<S>, task: F) -> Result<()>
 where
-    S: futures::Sink<maestro::pwrpc::types::RpcPacket>,
-    S: futures::Stream<Item = Result<maestro::pwrpc::types::RpcPacket, E>> + Unpin,
+    S: Sink<RpcPacket>,
+    S: Stream<Item = Result<RpcPacket, E>> + Unpin,
     maestro::pwrpc::Error: From<E>,
     maestro::pwrpc::Error: From<S::Error>,
     F: Future<Output=Result<(), anyhow::Error>>,
@@ -1295,8 +1478,8 @@ where
 /// to handle this by itself.
 pub async fn run_to_completion<S, E, F>(mut client: Client<S>, task: F) -> Result<()>
 where
-    S: futures::Sink<maestro::pwrpc::types::RpcPacket>,
-    S: futures::Stream<Item = Result<maestro::pwrpc::types::RpcPacket, E>> + Unpin,
+    S: Sink<RpcPacket>,
+    S: Stream<Item = Result<RpcPacket, E>> + Unpin,
     maestro::pwrpc::Error: From<E>,
     maestro::pwrpc::Error: From<S::Error>,
     F: Future<Output=Result<(), anyhow::Error>>,
@@ -1321,6 +1504,18 @@ where
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_runtime_state() {
+        let mut state = RuntimeState::default();
+
+        assert!(state.set("anc", "off"));
+        assert!(!state.set("anc", "off"));
+        assert!(state.set("left bud", "off"));
+        assert!(state.set("anc", "active"));
+        assert!(!state.set("anc", "active"));
+        assert!(!state.set("left bud", "off"));
+    }
 
     #[test]
     fn test_format_unix_time() {

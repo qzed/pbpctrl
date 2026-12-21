@@ -88,6 +88,13 @@ pub enum TestCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum MonitorCommand {
+    /// Print battery, placement, and noise-cancelling changes
+    ///
+    /// Prints the current values, followed by one line for each change. Keeps
+    /// the connection open and reconnects if it is lost. All other messages are
+    /// printed to stderr.
+    Runtime,
+
     /// Print head gestures (nodding and shaking) as they are detected
     ///
     /// Put in both buds and nod or shake your head. This does not require any

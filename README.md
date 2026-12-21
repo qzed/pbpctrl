@@ -69,6 +69,7 @@ After this, battery status should be provided via UPower.
 
 Note that this, however, will only provide a single battery meter for both buds combined, and none for the case.
 For more detailed information, use `pbpctrl show battery`.
+Use `pbpctrl monitor runtime` to continuously print changes, including whether the buds are in the case and the noise-cancelling mode.
 This also allows reading of the case battery as long as one bud is placed in the case (note that the case does not have a Bluetooth receiver itself).
 
 
