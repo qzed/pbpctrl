@@ -106,6 +106,9 @@ pub enum GetSetting {
     /// Get automatic transparency mode state (enabled/disabled)
     SpeechDetection,
 
+    /// Get case sounds state (enabled/disabled)
+    CaseSounds,
+
     /// Get head gesture state (enabled/disabled)
     HeadGestures,
 }
@@ -268,6 +271,16 @@ pub enum SetSetting {
     /// Enable/disable automatic transparency mode via speech detection
     SpeechDetection {
         /// Whether to enable or disable the automatic transparency mode via speech detection
+        #[arg(action=clap::ArgAction::Set)]
+        value: bool,
+    },
+
+    /// Enable/disable case sounds
+    ///
+    /// Case sounds are played by the case for, e.g., charging status and
+    /// battery level.
+    CaseSounds {
+        /// Whether to enable or disable case sounds
         #[arg(action=clap::ArgAction::Set)]
         value: bool,
     },

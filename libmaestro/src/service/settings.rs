@@ -27,6 +27,7 @@ pub enum SettingId {
     SumToMono = 19,
     VolumeExposureNotifications = 21,
     SpeechDetection = 22,
+    CaseSounds = 27,
     HeadGestures = 29,
 
     #[num_enum(catch_all)]
@@ -53,6 +54,7 @@ pub enum SettingValue {
     SumToMono(bool),
     VolumeExposureNotifications(bool),
     SpeechDetection(bool),
+    CaseSounds(bool),
     HeadGestures(HeadGestureState),
 }
 
@@ -76,6 +78,7 @@ impl SettingValue {
             SettingValue::SumToMono(_) => SettingId::SumToMono,
             SettingValue::VolumeExposureNotifications(_) => SettingId::VolumeExposureNotifications,
             SettingValue::SpeechDetection(_) => SettingId::SpeechDetection,
+            SettingValue::CaseSounds(_) => SettingId::CaseSounds,
             SettingValue::HeadGestures(_) => SettingId::HeadGestures,
         }
     }
@@ -103,6 +106,7 @@ impl From<types::setting_value::ValueOneof> for SettingValue {
             ValueOneof::SumToMono(x) => SettingValue::SumToMono(x),
             ValueOneof::VolumeExposureNotifications(x) => SettingValue::VolumeExposureNotifications(x),
             ValueOneof::SpeechDetection(x) => SettingValue::SpeechDetection(x),
+            ValueOneof::CaseSounds(x) => SettingValue::CaseSounds(x),
             ValueOneof::HeadGestures(x) => SettingValue::HeadGestures(HeadGestureState::from_primitive(x)),
         }
     }
@@ -130,6 +134,7 @@ impl From<SettingValue> for types::setting_value::ValueOneof {
             SettingValue::SumToMono(x) => ValueOneof::SumToMono(x),
             SettingValue::VolumeExposureNotifications(x) => ValueOneof::VolumeExposureNotifications(x),
             SettingValue::SpeechDetection(x) => ValueOneof::SpeechDetection(x),
+            SettingValue::CaseSounds(x) => ValueOneof::CaseSounds(x),
             SettingValue::HeadGestures(x) => ValueOneof::HeadGestures(x.into()),
         }
     }
@@ -594,6 +599,7 @@ pub mod id {
     pub struct SumToMono;
     pub struct VolumeExposureNotifications;
     pub struct SpeechDetection;
+    pub struct CaseSounds;
     pub struct HeadGestures;
 
     impl Setting for AutoOtaEnable {
@@ -846,6 +852,21 @@ pub mod id {
         fn from_var(var: SettingValue) -> Option<Self::Type> {
             match var {
                 SettingValue::SpeechDetection(x) => Some(x),
+                _ => None,
+            }
+        }
+    }
+
+    impl Setting for CaseSounds {
+        type Type = bool;
+
+        fn id(&self) -> SettingId {
+            SettingId::CaseSounds
+        }
+
+        fn from_var(var: SettingValue) -> Option<Self::Type> {
+            match var {
+                SettingValue::CaseSounds(x) => Some(x),
                 _ => None,
             }
         }

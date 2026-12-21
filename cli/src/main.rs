@@ -108,6 +108,9 @@ async fn main() -> Result<()> {
             GetSetting::SpeechDetection => {
                 run(client, cmd_get_setting(handle, channel, settings::id::SpeechDetection)).await
             },
+            GetSetting::CaseSounds => {
+                run(client, cmd_get_setting(handle, channel, settings::id::CaseSounds)).await
+            },
             GetSetting::HeadGestures => {
                 run(client, cmd_get_setting(handle, channel, settings::id::HeadGestures)).await
             },
@@ -213,6 +216,10 @@ async fn main() -> Result<()> {
             },
             SetSetting::SpeechDetection { value } => {
                 let value = SettingValue::SpeechDetection(value);
+                run(client, cmd_set_setting(handle, channel, value)).await
+            },
+            SetSetting::CaseSounds { value } => {
+                let value = SettingValue::CaseSounds(value);
                 run(client, cmd_set_setting(handle, channel, value)).await
             },
             SetSetting::HeadGestures { value } => {
