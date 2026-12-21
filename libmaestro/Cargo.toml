@@ -13,7 +13,7 @@ bytes = "1.10.1"
 futures = "0.3.31"
 num_enum = "0.7.3"
 prost = "0.14.1"
-tokio = { version = "1.44.2", features = ["macros"] }
+tokio = { version = "1.44.2", features = ["macros", "time"] }
 tokio-util = { version = "0.7.14", features = ["codec"] }
 tracing = "0.1.41"
 uuid = "1.16.0"
@@ -26,5 +26,5 @@ anyhow = "1.0.98"
 bluer = { version = "0.17.3", features = ["bluetoothd", "rfcomm"] }
 futures = "0.3.31"
 pretty-hex = "0.4.1"
-tokio = { version = "1.44.2", features = ["rt", "macros", "signal", "io-util", "time"] }
+tokio = { version = "1.44.2", features = ["rt", "macros", "signal", "io-util", "time", "test-util"] }
 tracing-subscriber = "0.3.19"
