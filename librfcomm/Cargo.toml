@@ -1,0 +1,34 @@
+[package]
+name = "rfcomm"
+authors = ["Maximilian Luz <m@mxnluz.io>"]
+version = "0.1.0"
+edition = "2024"
+license = "MIT/Apache-2.0"
+description = "Bluetooth Classic RFCOMM connections for Linux and macOS"
+repository = "https://github.com/qzed/pbpctrl"
+
+[dependencies]
+tokio = { version = "1.44.2", features = ["rt", "sync", "time"] }
+tracing = "0.1.41"
+uuid = "1.16.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bluer = { version = "0.17.3", features = ["bluetoothd", "rfcomm"] }
+futures = "0.3.31"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3.1"
+objc2 = "0.6.5"
+objc2-core-bluetooth = { version = "0.3.2", default-features = false, features = ["std", "CBManager"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFDate", "CFRunLoop"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSEnumerator", "NSString"] }
+objc2-io-bluetooth = "0.3.2"
+
+[dev-dependencies]
+anyhow = "1.0.98"
+tokio = { version = "1.44.2", features = ["io-util", "macros"] }
+tracing-subscriber = "0.3.19"
+
+[[test]]
+name = "run"
+harness = false

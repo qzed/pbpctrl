@@ -5,4 +5,5 @@ members = [
     "cli",
     "libgfps",
     "libmaestro",
+    "librfcomm",
 ]
