@@ -13,8 +13,9 @@ use bluer::{Address, Session};
 use maestro::protocol::codec::Codec;
 use maestro::protocol::utils;
 use maestro::pwrpc::client::{Client, ClientHandle};
+use maestro::pwrpc::Status;
 use maestro::service::MaestroService;
-use maestro::service::settings::{self, SettingId};
+use maestro::service::settings::{self, Setting, SettingId};
 
 
 #[tokio::main(flavor = "current_thread")]
@@ -90,74 +91,29 @@ async fn read_settings(handle: ClientHandle, channel: u32) -> anyhow::Result<()>
     println!("Read via types:");
 
     // read some typed settings via proxy structs
-    let value = service.read_setting(settings::id::AutoOtaEnable).await?;
-    println!("  Auto-OTA enabled:                    {}", value);
-
-    let value = service.read_setting(settings::id::OhdEnable).await?;
-    println!("  OHD enabled:                         {}", value);
-
-    let value = service.read_setting(settings::id::OobeIsFinished).await?;
-    println!("  OOBE finished:                       {}", value);
-
-    let value = service.read_setting(settings::id::GestureEnable).await?;
-    println!("  Gestures enabled:                    {}", value);
-
-    let value = service.read_setting(settings::id::DiagnosticsEnable).await?;
-    println!("  Diagnostics enabled:                 {}", value);
-
-    let value = service.read_setting(settings::id::OobeMode).await?;
-    println!("  OOBE mode:                           {}", value);
-
-    let value = service.read_setting(settings::id::GestureControl).await?;
-    println!("  Gesture control:                     {}", value);
-
-    let value = service.read_setting(settings::id::MultipointEnable).await?;
-    println!("  Multi-point enabled:                 {}", value);
-
-    let value = service.read_setting(settings::id::AncrGestureLoop).await?;
-    println!("  ANCR gesture loop:                   {}", value);
-
-    let value = service.read_setting(settings::id::CurrentAncrState).await?;
-    println!("  ANC status:                          {}", value);
-
-    let value = service.read_setting(settings::id::OttsMode).await?;
-    println!("  OTTS mode:                           {}", value);
-
-    let value = service.read_setting(settings::id::VolumeEqEnable).await?;
-    println!("  Volume-EQ enabled:                   {}", value);
-
-    let value = service.read_setting(settings::id::CurrentUserEq).await?;
-    println!("  Current user EQ:                     {}", value);
-
-    let value = service.read_setting(settings::id::VolumeAsymmetry).await?;
-    println!("  Volume balance/asymmetry:            {}", value);
-
-    let value = service.read_setting(settings::id::SumToMono).await?;
-    println!("  Mono output:                         {}", value);
-
-    let value = service.read_setting(settings::id::VolumeExposureNotifications).await?;
-    println!("  Volume level exposure notifications: {}", value);
-
-    let value = service.read_setting(settings::id::SpeechDetection).await?;
-    println!("  Speech detection:                    {}", value);
-
-    let value = service.read_setting(settings::id::CaseSounds).await?;
-    println!("  Case sounds:                         {}", value);
-
-    let value = service.read_setting(settings::id::BudReturnSound).await?;
-    println!("  Bud return sound:                    {}", value);
-
-    let value = service.read_setting(settings::id::HeadGestures).await?;
-    println!("  Head gestures:                       {}", value);
-
-    let value = service.read_setting(settings::id::BedtimeMode).await?;
-    println!("  Bedtime mode:                        {}", value);
-
-    let value = service.read_setting(settings::id::LiveTranslateAnc).await?;
-    println!("  Live translate ANC:                  {}", value);
-
-    let value = service.read_setting(settings::id::TapToMute).await?;
-    println!("  Tap to mute:                         {}", value);
+    print_setting(&mut service, "Auto-OTA enabled", settings::id::AutoOtaEnable).await?;
+    print_setting(&mut service, "OHD enabled", settings::id::OhdEnable).await?;
+    print_setting(&mut service, "OOBE finished", settings::id::OobeIsFinished).await?;
+    print_setting(&mut service, "Gestures enabled", settings::id::GestureEnable).await?;
+    print_setting(&mut service, "Diagnostics enabled", settings::id::DiagnosticsEnable).await?;
+    print_setting(&mut service, "OOBE mode", settings::id::OobeMode).await?;
+    print_setting(&mut service, "Gesture control", settings::id::GestureControl).await?;
+    print_setting(&mut service, "Multi-point enabled", settings::id::MultipointEnable).await?;
+    print_setting(&mut service, "ANCR gesture loop", settings::id::AncrGestureLoop).await?;
+    print_setting(&mut service, "ANC status", settings::id::CurrentAncrState).await?;
+    print_setting(&mut service, "OTTS mode", settings::id::OttsMode).await?;
+    print_setting(&mut service, "Volume-EQ enabled", settings::id::VolumeEqEnable).await?;
+    print_setting(&mut service, "Current user EQ", settings::id::CurrentUserEq).await?;
+    print_setting(&mut service, "Volume balance/asymmetry", settings::id::VolumeAsymmetry).await?;
+    print_setting(&mut service, "Mono output", settings::id::SumToMono).await?;
+    print_setting(&mut service, "Volume level exposure notifications", settings::id::VolumeExposureNotifications).await?;
+    print_setting(&mut service, "Speech detection", settings::id::SpeechDetection).await?;
+    print_setting(&mut service, "Case sounds", settings::id::CaseSounds).await?;
+    print_setting(&mut service, "Bud return sound", settings::id::BudReturnSound).await?;
+    print_setting(&mut service, "Head gestures", settings::id::HeadGestures).await?;
+    print_setting(&mut service, "Bedtime mode", settings::id::BedtimeMode).await?;
+    print_setting(&mut service, "Live translate ANC", settings::id::LiveTranslateAnc).await?;
+    print_setting(&mut service, "Tap to mute", settings::id::TapToMute).await?;
 
     // read settings via variant
     println!();
@@ -165,6 +121,26 @@ async fn read_settings(handle: ClientHandle, channel: u32) -> anyhow::Result<()>
 
     let value = service.read_setting(SettingId::GestureEnable).await?;
     println!("  Gesture enable: {:?}", value);
+
+    Ok(())
+}
+
+/// Read and print a single setting.
+///
+/// Not all devices support all settings. Reading an unsupported setting fails
+/// with status "unknown", so do not treat that as error.
+async fn print_setting<T>(service: &mut MaestroService, name: &str, setting: T) -> anyhow::Result<()>
+where
+    T: Setting,
+    T::Type: std::fmt::Display,
+{
+    let name = format!("{name}:");
+
+    match service.read_setting(setting).await {
+        Ok(value) => println!("  {name:<36} {value}"),
+        Err(err) if err.code() == Status::Unknown => println!("  {name:<36} <not supported>"),
+        Err(err) => return Err(err.into()),
+    }
 
     Ok(())
 }
