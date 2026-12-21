@@ -28,6 +28,7 @@ pub enum SettingId {
     VolumeExposureNotifications = 21,
     SpeechDetection = 22,
     CaseSounds = 27,
+    BudReturnSound = 28,
     HeadGestures = 29,
 
     #[num_enum(catch_all)]
@@ -55,6 +56,7 @@ pub enum SettingValue {
     VolumeExposureNotifications(bool),
     SpeechDetection(bool),
     CaseSounds(bool),
+    BudReturnSound(bool),
     HeadGestures(HeadGestureState),
 }
 
@@ -79,6 +81,7 @@ impl SettingValue {
             SettingValue::VolumeExposureNotifications(_) => SettingId::VolumeExposureNotifications,
             SettingValue::SpeechDetection(_) => SettingId::SpeechDetection,
             SettingValue::CaseSounds(_) => SettingId::CaseSounds,
+            SettingValue::BudReturnSound(_) => SettingId::BudReturnSound,
             SettingValue::HeadGestures(_) => SettingId::HeadGestures,
         }
     }
@@ -107,6 +110,7 @@ impl From<types::setting_value::ValueOneof> for SettingValue {
             ValueOneof::VolumeExposureNotifications(x) => SettingValue::VolumeExposureNotifications(x),
             ValueOneof::SpeechDetection(x) => SettingValue::SpeechDetection(x),
             ValueOneof::CaseSounds(x) => SettingValue::CaseSounds(x),
+            ValueOneof::BudReturnSound(x) => SettingValue::BudReturnSound(x),
             ValueOneof::HeadGestures(x) => SettingValue::HeadGestures(HeadGestureState::from_primitive(x)),
         }
     }
@@ -135,6 +139,7 @@ impl From<SettingValue> for types::setting_value::ValueOneof {
             SettingValue::VolumeExposureNotifications(x) => ValueOneof::VolumeExposureNotifications(x),
             SettingValue::SpeechDetection(x) => ValueOneof::SpeechDetection(x),
             SettingValue::CaseSounds(x) => ValueOneof::CaseSounds(x),
+            SettingValue::BudReturnSound(x) => ValueOneof::BudReturnSound(x),
             SettingValue::HeadGestures(x) => ValueOneof::HeadGestures(x.into()),
         }
     }
@@ -600,6 +605,7 @@ pub mod id {
     pub struct VolumeExposureNotifications;
     pub struct SpeechDetection;
     pub struct CaseSounds;
+    pub struct BudReturnSound;
     pub struct HeadGestures;
 
     impl Setting for AutoOtaEnable {
@@ -867,6 +873,21 @@ pub mod id {
         fn from_var(var: SettingValue) -> Option<Self::Type> {
             match var {
                 SettingValue::CaseSounds(x) => Some(x),
+                _ => None,
+            }
+        }
+    }
+
+    impl Setting for BudReturnSound {
+        type Type = bool;
+
+        fn id(&self) -> SettingId {
+            SettingId::BudReturnSound
+        }
+
+        fn from_var(var: SettingValue) -> Option<Self::Type> {
+            match var {
+                SettingValue::BudReturnSound(x) => Some(x),
                 _ => None,
             }
         }

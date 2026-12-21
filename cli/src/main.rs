@@ -111,6 +111,9 @@ async fn main() -> Result<()> {
             GetSetting::CaseSounds => {
                 run(client, cmd_get_setting(handle, channel, settings::id::CaseSounds)).await
             },
+            GetSetting::BudReturnSound => {
+                run(client, cmd_get_setting(handle, channel, settings::id::BudReturnSound)).await
+            },
             GetSetting::HeadGestures => {
                 run(client, cmd_get_setting(handle, channel, settings::id::HeadGestures)).await
             },
@@ -220,6 +223,10 @@ async fn main() -> Result<()> {
             },
             SetSetting::CaseSounds { value } => {
                 let value = SettingValue::CaseSounds(value);
+                run(client, cmd_set_setting(handle, channel, value)).await
+            },
+            SetSetting::BudReturnSound { value } => {
+                let value = SettingValue::BudReturnSound(value);
                 run(client, cmd_set_setting(handle, channel, value)).await
             },
             SetSetting::HeadGestures { value } => {

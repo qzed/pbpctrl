@@ -138,9 +138,10 @@ message SettingValue {
         bool volume_exposure_notifications = 21;
         bool speech_detection = 22;
         // ids 23 and 31 exist, unknown length-delimited type (likely messages)
-        // ids 24, 26, 28, 30, and 32 exist, unknown varint type (bool, int, or enum)
+        // ids 24, 26, 30, and 32 exist, unknown varint type (bool, int, or enum)
         // reading id 25 returns non-zero status (code: 2)
         bool case_sounds = 27;                  // sounds for charging status, battery level, etc.
+        bool bud_return_sound = 28;             // played when returning a bud to the case
         int32 head_gestures = 29;               // 1: disabled, 2: enabled
     }
 }

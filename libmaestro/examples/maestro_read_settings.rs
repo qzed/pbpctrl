@@ -144,6 +144,9 @@ async fn read_settings(handle: ClientHandle, channel: u32) -> anyhow::Result<()>
     let value = service.read_setting(settings::id::CaseSounds).await?;
     println!("  Case sounds:                         {}", value);
 
+    let value = service.read_setting(settings::id::BudReturnSound).await?;
+    println!("  Bud return sound:                    {}", value);
+
     let value = service.read_setting(settings::id::HeadGestures).await?;
     println!("  Head gestures:                       {}", value);
 

@@ -109,6 +109,9 @@ pub enum GetSetting {
     /// Get case sounds state (enabled/disabled)
     CaseSounds,
 
+    /// Get bud return sound state (enabled/disabled)
+    BudReturnSound,
+
     /// Get head gesture state (enabled/disabled)
     HeadGestures,
 }
@@ -281,6 +284,15 @@ pub enum SetSetting {
     /// battery level.
     CaseSounds {
         /// Whether to enable or disable case sounds
+        #[arg(action=clap::ArgAction::Set)]
+        value: bool,
+    },
+
+    /// Enable/disable the bud return sound
+    ///
+    /// The bud return sound is played when a bud is put back into the case.
+    BudReturnSound {
+        /// Whether to enable or disable the bud return sound
         #[arg(action=clap::ArgAction::Set)]
         value: bool,
     },
