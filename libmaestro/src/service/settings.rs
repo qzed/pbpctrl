@@ -30,6 +30,7 @@ pub enum SettingId {
     CaseSounds = 27,
     BudReturnSound = 28,
     HeadGestures = 29,
+    BedtimeMode = 36,
     TapToMute = 38,
 
     #[num_enum(catch_all)]
@@ -59,6 +60,7 @@ pub enum SettingValue {
     CaseSounds(bool),
     BudReturnSound(bool),
     HeadGestures(HeadGestureState),
+    BedtimeMode(bool),
     TapToMute(bool),
 }
 
@@ -85,6 +87,7 @@ impl SettingValue {
             SettingValue::CaseSounds(_) => SettingId::CaseSounds,
             SettingValue::BudReturnSound(_) => SettingId::BudReturnSound,
             SettingValue::HeadGestures(_) => SettingId::HeadGestures,
+            SettingValue::BedtimeMode(_) => SettingId::BedtimeMode,
             SettingValue::TapToMute(_) => SettingId::TapToMute,
         }
     }
@@ -115,6 +118,7 @@ impl From<types::setting_value::ValueOneof> for SettingValue {
             ValueOneof::CaseSounds(x) => SettingValue::CaseSounds(x),
             ValueOneof::BudReturnSound(x) => SettingValue::BudReturnSound(x),
             ValueOneof::HeadGestures(x) => SettingValue::HeadGestures(HeadGestureState::from_primitive(x)),
+            ValueOneof::BedtimeMode(x) => SettingValue::BedtimeMode(x),
             ValueOneof::TapToMute(x) => SettingValue::TapToMute(x),
         }
     }
@@ -145,6 +149,7 @@ impl From<SettingValue> for types::setting_value::ValueOneof {
             SettingValue::CaseSounds(x) => ValueOneof::CaseSounds(x),
             SettingValue::BudReturnSound(x) => ValueOneof::BudReturnSound(x),
             SettingValue::HeadGestures(x) => ValueOneof::HeadGestures(x.into()),
+            SettingValue::BedtimeMode(x) => ValueOneof::BedtimeMode(x),
             SettingValue::TapToMute(x) => ValueOneof::TapToMute(x),
         }
     }
@@ -612,6 +617,7 @@ pub mod id {
     pub struct CaseSounds;
     pub struct BudReturnSound;
     pub struct HeadGestures;
+    pub struct BedtimeMode;
     pub struct TapToMute;
 
     impl Setting for AutoOtaEnable {
@@ -909,6 +915,21 @@ pub mod id {
         fn from_var(var: SettingValue) -> Option<Self::Type> {
             match var {
                 SettingValue::HeadGestures(x) => Some(x),
+                _ => None,
+            }
+        }
+    }
+
+    impl Setting for BedtimeMode {
+        type Type = bool;
+
+        fn id(&self) -> SettingId {
+            SettingId::BedtimeMode
+        }
+
+        fn from_var(var: SettingValue) -> Option<Self::Type> {
+            match var {
+                SettingValue::BedtimeMode(x) => Some(x),
                 _ => None,
             }
         }

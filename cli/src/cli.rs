@@ -115,6 +115,9 @@ pub enum GetSetting {
     /// Get head gesture state (enabled/disabled)
     HeadGestures,
 
+    /// Get Pixel Watch bedtime mode state (enabled/disabled)
+    BedtimeMode,
+
     /// Get tap-to-mute state (enabled/disabled)
     TapToMute,
 }
@@ -306,6 +309,16 @@ pub enum SetSetting {
     /// shaking your head.
     HeadGestures {
         /// Whether to enable or disable head gestures
+        #[arg(action=clap::ArgAction::Set)]
+        value: bool,
+    },
+
+    /// Enable/disable Pixel Watch bedtime mode
+    ///
+    /// If enabled, touch controls, on-head detection, and low battery chimes
+    /// are disabled while bedtime mode is active on a connected Pixel Watch.
+    BedtimeMode {
+        /// Whether to enable or disable bedtime mode
         #[arg(action=clap::ArgAction::Set)]
         value: bool,
     },

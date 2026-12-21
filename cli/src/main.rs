@@ -117,6 +117,9 @@ async fn main() -> Result<()> {
             GetSetting::HeadGestures => {
                 run(client, cmd_get_setting(handle, channel, settings::id::HeadGestures)).await
             },
+            GetSetting::BedtimeMode => {
+                run(client, cmd_get_setting(handle, channel, settings::id::BedtimeMode)).await
+            },
             GetSetting::TapToMute => {
                 run(client, cmd_get_setting(handle, channel, settings::id::TapToMute)).await
             },
@@ -234,6 +237,10 @@ async fn main() -> Result<()> {
             },
             SetSetting::HeadGestures { value } => {
                 let value = SettingValue::HeadGestures(value.into());
+                run(client, cmd_set_setting(handle, channel, value)).await
+            },
+            SetSetting::BedtimeMode { value } => {
+                let value = SettingValue::BedtimeMode(value);
                 run(client, cmd_set_setting(handle, channel, value)).await
             },
             SetSetting::TapToMute { value } => {
