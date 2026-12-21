@@ -120,6 +120,9 @@ async fn main() -> Result<()> {
             GetSetting::BedtimeMode => {
                 run(client, cmd_get_setting(handle, channel, settings::id::BedtimeMode)).await
             },
+            GetSetting::LiveTranslateAnc => {
+                run(client, cmd_get_setting(handle, channel, settings::id::LiveTranslateAnc)).await
+            },
             GetSetting::TapToMute => {
                 run(client, cmd_get_setting(handle, channel, settings::id::TapToMute)).await
             },
@@ -241,6 +244,10 @@ async fn main() -> Result<()> {
             },
             SetSetting::BedtimeMode { value } => {
                 let value = SettingValue::BedtimeMode(value);
+                run(client, cmd_set_setting(handle, channel, value)).await
+            },
+            SetSetting::LiveTranslateAnc { value } => {
+                let value = SettingValue::LiveTranslateAnc(value);
                 run(client, cmd_set_setting(handle, channel, value)).await
             },
             SetSetting::TapToMute { value } => {

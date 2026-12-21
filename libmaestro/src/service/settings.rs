@@ -31,6 +31,7 @@ pub enum SettingId {
     BudReturnSound = 28,
     HeadGestures = 29,
     BedtimeMode = 36,
+    LiveTranslateAnc = 37,
     TapToMute = 38,
 
     #[num_enum(catch_all)]
@@ -61,6 +62,7 @@ pub enum SettingValue {
     BudReturnSound(bool),
     HeadGestures(HeadGestureState),
     BedtimeMode(bool),
+    LiveTranslateAnc(bool),
     TapToMute(bool),
 }
 
@@ -88,6 +90,7 @@ impl SettingValue {
             SettingValue::BudReturnSound(_) => SettingId::BudReturnSound,
             SettingValue::HeadGestures(_) => SettingId::HeadGestures,
             SettingValue::BedtimeMode(_) => SettingId::BedtimeMode,
+            SettingValue::LiveTranslateAnc(_) => SettingId::LiveTranslateAnc,
             SettingValue::TapToMute(_) => SettingId::TapToMute,
         }
     }
@@ -119,6 +122,7 @@ impl From<types::setting_value::ValueOneof> for SettingValue {
             ValueOneof::BudReturnSound(x) => SettingValue::BudReturnSound(x),
             ValueOneof::HeadGestures(x) => SettingValue::HeadGestures(HeadGestureState::from_primitive(x)),
             ValueOneof::BedtimeMode(x) => SettingValue::BedtimeMode(x),
+            ValueOneof::LiveTranslate(x) => SettingValue::LiveTranslateAnc(x.auto_anc()),
             ValueOneof::TapToMute(x) => SettingValue::TapToMute(x),
         }
     }
@@ -150,6 +154,9 @@ impl From<SettingValue> for types::setting_value::ValueOneof {
             SettingValue::BudReturnSound(x) => ValueOneof::BudReturnSound(x),
             SettingValue::HeadGestures(x) => ValueOneof::HeadGestures(x.into()),
             SettingValue::BedtimeMode(x) => ValueOneof::BedtimeMode(x),
+            SettingValue::LiveTranslateAnc(x) => {
+                ValueOneof::LiveTranslate(types::LiveTranslateSettings { auto_anc: Some(x) })
+            },
             SettingValue::TapToMute(x) => ValueOneof::TapToMute(x),
         }
     }
@@ -618,6 +625,7 @@ pub mod id {
     pub struct BudReturnSound;
     pub struct HeadGestures;
     pub struct BedtimeMode;
+    pub struct LiveTranslateAnc;
     pub struct TapToMute;
 
     impl Setting for AutoOtaEnable {
@@ -930,6 +938,21 @@ pub mod id {
         fn from_var(var: SettingValue) -> Option<Self::Type> {
             match var {
                 SettingValue::BedtimeMode(x) => Some(x),
+                _ => None,
+            }
+        }
+    }
+
+    impl Setting for LiveTranslateAnc {
+        type Type = bool;
+
+        fn id(&self) -> SettingId {
+            SettingId::LiveTranslateAnc
+        }
+
+        fn from_var(var: SettingValue) -> Option<Self::Type> {
+            match var {
+                SettingValue::LiveTranslateAnc(x) => Some(x),
                 _ => None,
             }
         }

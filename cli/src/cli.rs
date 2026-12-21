@@ -118,6 +118,10 @@ pub enum GetSetting {
     /// Get Pixel Watch bedtime mode state (enabled/disabled)
     BedtimeMode,
 
+    /// Get automatic noise-cancelling for live translate state
+    /// (enabled/disabled)
+    LiveTranslateAnc,
+
     /// Get tap-to-mute state (enabled/disabled)
     TapToMute,
 }
@@ -319,6 +323,16 @@ pub enum SetSetting {
     /// are disabled while bedtime mode is active on a connected Pixel Watch.
     BedtimeMode {
         /// Whether to enable or disable bedtime mode
+        #[arg(action=clap::ArgAction::Set)]
+        value: bool,
+    },
+
+    /// Enable/disable automatic noise-cancelling for live translate
+    ///
+    /// If enabled, automatically switch to active noise-cancelling when the
+    /// conversation mode of live translate is active.
+    LiveTranslateAnc {
+        /// Whether to enable or disable automatic noise-cancelling
         #[arg(action=clap::ArgAction::Set)]
         value: bool,
     },

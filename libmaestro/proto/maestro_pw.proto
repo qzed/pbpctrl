@@ -144,6 +144,7 @@ message SettingValue {
         bool bud_return_sound = 28;             // played when returning a bud to the case
         int32 head_gestures = 29;               // 1: disabled, 2: enabled
         bool bedtime_mode = 36;                 // react to bedtime mode of connected Pixel Watch
+        LiveTranslateSettings live_translate = 37;
         bool tap_to_mute = 38;                  // tap to mute/unmute microphone during calls
     }
 }
@@ -171,6 +172,11 @@ enum RegularActionTarget {
     ACTION_TARGET_PLAY_PAUSE_TRACK = 4;
     ACTION_TARGET_ANC_CONTROL = 5;
     ACTION_TARGET_ASSISTANT_QUERY = 6;
+}
+
+message LiveTranslateSettings {
+    // Explicitly optional, as the official app always sends this, even if false.
+    optional bool auto_anc = 1;     // switch to active noise cancelling during live translate
 }
 
 message AncrGestureLoop {
