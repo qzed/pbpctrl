@@ -335,17 +335,17 @@ async fn cmd_show_software(handle: ClientHandle, channel: u32) -> Result<()> {
 
     let fw_unk_case = info.firmware.as_ref()
         .and_then(|fw| fw.case.as_ref())
-        .map(|fw| fw.unknown.as_str())
+        .map(|fw| fw.build_timestamp.as_str())
         .unwrap_or("unknown");
 
     let fw_unk_left = info.firmware.as_ref()
         .and_then(|fw| fw.left.as_ref())
-        .map(|fw| fw.unknown.as_str())
+        .map(|fw| fw.build_timestamp.as_str())
         .unwrap_or("unknown");
 
     let fw_unk_right = info.firmware.as_ref()
         .and_then(|fw| fw.right.as_ref())
-        .map(|fw| fw.unknown.as_str())
+        .map(|fw| fw.build_timestamp.as_str())
         .unwrap_or("unknown");
 
     println!("firmware:");

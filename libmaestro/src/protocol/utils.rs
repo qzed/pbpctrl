@@ -97,9 +97,9 @@ mod test {
 
     const TIMEOUT: Duration = Duration::from_secs(2);
 
-    fn software_info_packet(channel_id: u32, call_id: u32, status: Status, marker: i32) -> RpcPacket {
+    fn software_info_packet(channel_id: u32, call_id: u32, status: Status, marker: i64) -> RpcPacket {
         let path = PathRef::new("maestro_pw.Maestro/GetSoftwareInfo");
-        let info = SoftwareInfo { unknown2: marker, ..Default::default() };
+        let info = SoftwareInfo { timestamp_ms: marker, ..Default::default() };
 
         RpcPacket {
             r#type: PacketType::Response.into(),
@@ -148,7 +148,7 @@ mod test {
             }
         }).await.expect("software info request timed out");
 
-        assert_eq!(info.unknown2, 2);
+        assert_eq!(info.timestamp_ms, 2);
     }
 
     #[tokio::test]

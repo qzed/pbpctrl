@@ -8,10 +8,10 @@ import "google/protobuf/empty.proto";
 /* -- Maestro Service --------------------------------------------------------------------------- */
 
 message SoftwareInfo {
-    int32 unknown2 = 2;
+    int64 timestamp_ms = 2;     // unix time in ms, according to the clock of the buds
     FirmwareInfo firmware = 4;
-    fixed64 unknown5 = 5;
-    bool unknown6 = 6;
+    fixed64 random_id = 5;
+    bool is_secondary = 6;      // whether the bud sending this message is not the primary one
 }
 
 message FirmwareInfo {
@@ -22,16 +22,45 @@ message FirmwareInfo {
 }
 
 message FirmwareVersion {
-    string unknown = 1;
+    string build_timestamp = 1; // unix time in seconds (inferred from observed values)
     string version_string = 2;
 }
 
 message HardwareInfo {
-    int32 unknown1 = 1;
-    int32 unknown2 = 2;
-    int32 unknown5 = 5;
-    int32 unknown6 = 6;
+    int32 device_type = 1;      // 4, 5: Pixel Buds Pro (presumably), 6: Pixel Buds Pro 2
+    optional int32 sku = 2;     // likely identifies the color
+    optional HardwareVersion bud_version = 5;
+    optional HardwareVersion case_version = 6;
     SerialNumbers serial_number = 7;
+    string fatp_config_bud = 8;     // for the bud sending this message, same as in fatp_config
+    string fatp_config_case = 9;    // same as in fatp_config
+    HardwareConfig fatp_config = 10;    // final assembly, test, and packaging
+    HardwareConfig smt_config = 11;     // surface-mount technology
+}
+
+enum HardwareVersion {
+    HW_VER_NFF = 0;
+    HW_VER_P1 = 1;
+    HW_VER_P2_NFF = 2;
+    HW_VER_P2 = 3;
+    HW_VER_EVT_NFF = 4;
+    HW_VER_EVT = 5;
+    HW_VER_DVT = 6;
+    HW_VER_PVT = 7;
+    HW_VER_P1_1 = 8;
+    HW_VER_PRQ = 9;
+    HW_VER_EVT1_1 = 10;
+    HW_VER_EVT2_0 = 11;
+    HW_VER_UNKNOWN = -1;
+}
+
+// Only contains the values known to the bud sending this message, i.e. its own and possibly the ones
+// of the case. Query both buds separately to get all values.
+message HardwareConfig {
+    // Note: order differs from SerialNumbers
+    string left = 1;
+    string right = 2;
+    string case = 3;
 }
 
 message SerialNumbers {
@@ -41,7 +70,7 @@ message SerialNumbers {
 }
 
 message RuntimeInfo {
-    int64 timestamp_ms = 2;     // maybe unix time in ms (consistent ~60s difference to actual time)
+    int64 timestamp_ms = 2;     // unix time in ms, according to the clock of the buds
     int32 unknown3 = 3;
     BatteryInfo battery_info = 6;
     PlacementInfo placement = 7;
@@ -61,16 +90,18 @@ message DeviceBatteryInfo {
 enum BatteryState {
     BATTERY_STATE_UNKNOWN = 0;
     BATTERY_NOT_CHARGING = 1;
-    BATTERY_CHARGING = 2;
+    BATTERY_CHARGING = 2;           // wired, includes buds in the case
+    BATTERY_CHARGING_WIRELESS = 3;
 }
 
 message PlacementInfo {
     bool right_bud_in_case = 1;
     bool left_bud_in_case = 2;
+    bool low_latency_mode = 3;
 }
 
 message WallClockMsg {
-    // TODO
+    uint64 timestamp_ms = 1;    // unix time in ms
 }
 
 message ReadSettingMsg {
@@ -128,8 +159,29 @@ message TransientState {
 
 message LiveTranslateState {
     LiveTranslateStatus status = 1;
+    LiveTranslateConfig config = 2;
+    LiveTranslateChangeReason reason = 3;       // reason for the last change
+}
 
-    // TODO: message with two enums (2), reason for the last change (3)
+message LiveTranslateConfig {
+    LiveTranslateMode mode = 1;
+    int32 unknown2 = 2;                         // enum, 0 to 3
+}
+
+enum LiveTranslateMode {
+    LIVE_TRANSLATE_MODE_UNKNOWN = 0;
+    LIVE_TRANSLATE_MODE_PASSIVE = 1;
+    LIVE_TRANSLATE_MODE_CONVERSATIONAL = 2;
+}
+
+enum LiveTranslateChangeReason {
+    LIVE_TRANSLATE_CHANGE_REASON_UNKNOWN = 0;
+    LIVE_TRANSLATE_CHANGE_REASON_APP = 1;
+    LIVE_TRANSLATE_CHANGE_REASON_GESTURE = 2;
+    LIVE_TRANSLATE_CHANGE_REASON_OHD = 3;
+    LIVE_TRANSLATE_CHANGE_REASON_WATCHDOG_TIMEOUT = 4;
+    LIVE_TRANSLATE_CHANGE_REASON_BT_DISCONNECTED = 5;
+    LIVE_TRANSLATE_CHANGE_REASON_GEMINI = 6;
 }
 
 enum LiveTranslateStatus {
@@ -176,7 +228,7 @@ message SettingValue {
         bool multipoint_enable = 11;
         AncrGestureLoop ancr_gesture_loop = 12;
         AncState current_ancr_state = 13;
-        int32 otts_mode = 14;                   // might be bool
+        int32 otts_mode = 14;                   // bool in the official app
         bool volume_eq_enable = 15;
         EqBands current_user_eq = 16;
         int32 volume_asymmetry = 17;            // value goes from 0 t0 200 (incl.), even/odd indicates left/right
@@ -185,9 +237,10 @@ message SettingValue {
         // id 20 does not seem to exist (yet?)
         bool volume_exposure_notifications = 21;
         bool speech_detection = 22;
-        // ids 23 and 31 exist, unknown length-delimited type (likely messages)
-        // ids 24, 26, 30, and 32 exist, unknown varint type (bool, int, or enum)
-        // reading id 25 returns non-zero status (code: 2)
+        // ids 23, 31, and 35 exist, unknown messages (31: two floats and an integer)
+        // ids 24 and 26 exist, unknown enums
+        // ids 30, 32, 33, 34, and 39 exist, unknown bools
+        // reading id 25 (bool) returns non-zero status (code: 2)
         bool case_sounds = 27;                  // sounds for charging status, battery level, etc.
         bool bud_return_sound = 28;             // played when returning a bud to the case
         int32 head_gestures = 29;               // 1: disabled, 2: enabled
@@ -367,7 +420,13 @@ service HeadGesture {
 /* -- JitterBuffer Service ---------------------------------------------------------------------- */
 
 message SetJitterBufferSizePreferenceMsg {
-    // TODO
+    JitterBufferSizePreference preference = 1;
+}
+
+// Names are guesses. The official app only sends the second value if low-latency audio is in use.
+enum JitterBufferSizePreference {
+    JITTER_BUFFER_SIZE_DEFAULT = 0;
+    JITTER_BUFFER_SIZE_LOW_LATENCY = 1;
 }
 
 service JitterBuffer {

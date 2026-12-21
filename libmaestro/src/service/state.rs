@@ -58,6 +58,7 @@ impl From<StateValue> for ValueOneof {
         match value {
             StateValue::LiveTranslate(x) => ValueOneof::LiveTranslate(types::LiveTranslateState {
                 status: x.into(),
+                ..Default::default()
             }),
             StateValue::BedtimeMode(x) => ValueOneof::BedtimeMode(x),
             StateValue::MicMute(x) => ValueOneof::MicMute(types::MicMuteState {
