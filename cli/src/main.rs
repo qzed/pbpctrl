@@ -9,10 +9,10 @@ use futures::{Future, StreamExt};
 
 use maestro::protocol::{utils, addr};
 use maestro::protocol::addr::Peer;
-use maestro::protocol::types::DosimeterSummary;
+use maestro::protocol::types::{DosimeterSummary, EartipFitTestResult};
 use maestro::pwrpc::client::{Client, ClientHandle};
 use maestro::protocol::codec::Codec;
-use maestro::service::{DosimeterService, MaestroService};
+use maestro::service::{DosimeterService, EartipFitTestService, MaestroService};
 use maestro::service::settings::{self, Setting, SettingValue};
 
 use cli::*;
@@ -58,6 +58,20 @@ async fn main() -> Result<()> {
             ShowCommand::Runtime => run(client, cmd_show_runtime(handle, channel)).await,
             ShowCommand::Battery => run(client, cmd_show_battery(handle, channel)).await,
             ShowCommand::Hearing => run(client, cmd_show_hearing(handle, channel)).await,
+        },
+        Command::Test { command } => match command {
+            TestCommand::EartipSeal => {
+                let task = cmd_test_eartip_seal(handle, channel);
+                let result = run_to_completion(client, task).await;
+
+                // The buds may still be in test mode if anything went wrong,
+                // e.g., if the connection has been lost.
+                if result.is_err() {
+                    reset_test_mode(&session, &dev).await;
+                }
+
+                result
+            },
         },
         Command::Get { setting } => match setting {
             GetSetting::AutoOta => {
@@ -520,16 +534,176 @@ fn format_exposure(value: Option<f32>, limit: f32) -> String {
 async fn fetch_exposure(handle: ClientHandle, channel: u32, bud: Peer) -> Result<Option<DosimeterSummary>> {
     const TIMEOUT: Duration = Duration::from_secs(2);
 
-    let channel = addr::address_for_channel(channel)
-        .and_then(|addr| addr::channel_id(addr.source(), bud))
-        .ok_or_else(|| anyhow::anyhow!("no channel available for {bud:?}"))?;
-
-    let mut service = DosimeterService::new(handle, channel);
+    let mut service = DosimeterService::new(handle, channel_for_bud(channel, bud)?);
 
     match tokio::time::timeout(TIMEOUT, service.fetch_daily_summaries()).await {
         Ok(summary) => Ok(Some(summary?)),
         Err(_) => Ok(None),
     }
+}
+
+/// Get the channel for the given bud, based on the currently used one.
+fn channel_for_bud(channel: u32, bud: Peer) -> Result<u32> {
+    addr::address_for_channel(channel)
+        .and_then(|addr| addr::channel_id(addr.source(), bud))
+        .ok_or_else(|| anyhow::anyhow!("no channel available for {bud:?}"))
+}
+
+/// Run the eartip seal test.
+///
+/// Note: This handles Ctrl-C by itself, as we always need to end the test and
+/// restore the normal operating mode of the buds.
+async fn cmd_test_eartip_seal(handle: ClientHandle, channel: u32) -> Result<()> {
+    const MODE_DELAY: Duration = Duration::from_millis(1600);
+    const END_TIMEOUT: Duration = Duration::from_secs(2);
+
+    let mut service = MaestroService::new(handle.clone(), channel);
+    let mut left = EartipFitTestService::new(handle.clone(), channel_for_bud(channel, Peer::LeftBtCore)?);
+    let mut right = EartipFitTestService::new(handle, channel_for_bud(channel, Peer::RightBtCore)?);
+
+    println!("Testing eartip seal, this can take up to 40 seconds.");
+    println!("Make sure that music with a lot of bass is playing at around 50% volume and stay still...");
+    println!();
+
+    let test = async {
+        service.write_setting(SettingValue::OttsMode(1)).await?;
+        tokio::time::sleep(MODE_DELAY).await;
+
+        anyhow::Ok(tokio::join!(run_eartip_test(&mut left), run_eartip_test(&mut right)))
+    };
+
+    let result = tokio::select! {
+        res = test => res.map(Some),
+        sig = tokio::signal::ctrl_c() => sig.map(|_| None).map_err(Into::into),
+    };
+
+    // Always clean up. Tests that provided a result have already ended by
+    // themselves. Ending the test may fail if it is not running or if the bud is
+    // not connected, so ignore any errors for that.
+    let (left_done, right_done) = match &result {
+        Ok(Some((left, right))) => (left.is_ok(), right.is_ok()),
+        _ => (false, false),
+    };
+
+    if !left_done {
+        let _ = tokio::time::timeout(END_TIMEOUT, left.end_test()).await;
+    }
+    if !right_done {
+        let _ = tokio::time::timeout(END_TIMEOUT, right.end_test()).await;
+    }
+
+    tokio::time::timeout(END_TIMEOUT, service.write_setting(SettingValue::OttsMode(0))).await
+        .map_err(|_| anyhow::anyhow!("timed out ending test mode"))??;
+
+    let Some((left, right)) = result? else {
+        println!("Test cancelled.");
+        return Ok(());
+    };
+
+    println!("left bud:  {}", format_eartip_result(left));
+    println!("right bud: {}", format_eartip_result(right));
+
+    Ok(())
+}
+
+/// Reconnect and switch the buds back to their normal operating mode.
+async fn reset_test_mode(session: &bluer::Session, dev: &bluer::Device) {
+    const MAX_TRIES: u32 = 3;
+    const RETRY_DELAY: Duration = Duration::from_secs(3);
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    eprintln!("Test failed, reconnecting to end test mode...");
+
+    let reset = async {
+        for i in 1..=MAX_TRIES {
+            // The buds tend to refuse new connections for a couple of seconds
+            // after a connection has been reset.
+            tokio::time::sleep(RETRY_DELAY).await;
+
+            match tokio::time::timeout(TIMEOUT, try_reset_test_mode(session, dev)).await {
+                Ok(Ok(())) => return true,
+                Ok(Err(err)) => tracing::warn!("failed to end test mode ({i}/{MAX_TRIES}): {err:#}"),
+                Err(_) => tracing::warn!("failed to end test mode ({i}/{MAX_TRIES}): timed out"),
+            }
+        }
+
+        false
+    };
+
+    let success = tokio::select! {
+        success = reset => success,
+        _ = tokio::signal::ctrl_c() => false,
+    };
+
+    if success {
+        eprintln!("The buds are back in their normal mode.");
+    } else {
+        eprintln!("The buds may still be in test mode. Run the test again to reset this.");
+    }
+}
+
+async fn try_reset_test_mode(session: &bluer::Session, dev: &bluer::Device) -> Result<()> {
+    let stream = bt::connect_maestro_rfcomm(session, dev).await?;
+    let mut client = Client::new(Codec::new().wrap(stream));
+    let handle = client.handle();
+    let channel = utils::resolve_channel(&mut client).await?;
+
+    run_to_completion(client, cmd_set_setting(handle, channel, SettingValue::OttsMode(0))).await
+}
+
+async fn run_eartip_test(service: &mut EartipFitTestService) -> Result<EartipFitTestResult> {
+    const START_TIMEOUT: Duration = Duration::from_secs(10);
+    const RESULT_TIMEOUT: Duration = Duration::from_secs(40);
+
+    tokio::time::timeout(START_TIMEOUT, service.start_test()).await
+        .map_err(|_| anyhow::anyhow!("bud did not respond"))??;
+
+    let mut call = service.subscribe_to_results()?;
+
+    // The stream is closed once the test is complete. The last result is the
+    // final one.
+    let wait_for_result = async {
+        let mut stream = call.stream();
+        let mut last = None;
+
+        while let Some(result) = stream.next().await {
+            let result = result?;
+            tracing::debug!(?result, "received eartip test result");
+            last = Some(result);
+        }
+
+        last.ok_or_else(|| anyhow::anyhow!("test ended without result"))
+    };
+
+    tokio::time::timeout(RESULT_TIMEOUT, wait_for_result).await
+        .map_err(|_| anyhow::anyhow!("timed out waiting for result"))?
+}
+
+fn format_eartip_result(result: Result<EartipFitTestResult>) -> String {
+    // Default values used by the official app for the Pixel Buds Pro 2.
+    const FIT_MIN: f32 = 80.0;
+    const FIT_MAX: f32 = 200.0;
+    const NOISE_MAX: f32 = 40.0;
+    const INVALID: f32 = 255.0;
+
+    let result = match result {
+        Ok(result) => result,
+        Err(err) => return format!("failed ({err})"),
+    };
+
+    let (fit, noise) = (result.fit_score, result.noise_score);
+
+    let verdict = if fit >= INVALID || noise >= INVALID {
+        "no valid result"
+    } else if noise > NOISE_MAX {
+        "too noisy, try reseating the bud or a quieter environment, and run the test again"
+    } else if fit > FIT_MIN && fit <= FIT_MAX {
+        "good"
+    } else {
+        "needs adjustment, try reseating the bud or a different eartip"
+    };
+
+    format!("{verdict} (fit: {fit:.1}, noise: {noise:.1})")
 }
 
 async fn cmd_get_setting<T>(handle: ClientHandle, channel: u32, setting: T) -> Result<()>
@@ -588,7 +762,29 @@ async fn cmd_anc_cycle(handle: ClientHandle, channel: u32, forward: bool) -> Res
     Ok(())
 }
 
-pub async fn run<S, E, F>(mut client: Client<S>, task: F) -> Result<()>
+pub async fn run<S, E, F>(client: Client<S>, task: F) -> Result<()>
+where
+    S: futures::Sink<maestro::pwrpc::types::RpcPacket>,
+    S: futures::Stream<Item = Result<maestro::pwrpc::types::RpcPacket, E>> + Unpin,
+    maestro::pwrpc::Error: From<E>,
+    maestro::pwrpc::Error: From<S::Error>,
+    F: Future<Output=Result<(), anyhow::Error>>,
+{
+    run_to_completion(client, async {
+        tokio::select! {
+            res = task => res,
+            sig = tokio::signal::ctrl_c() => {
+                sig?;
+                tracing::trace!("client termination requested");
+                Ok(())
+            },
+        }
+    }).await
+}
+
+/// Same as `run()`, but does not abort the task on Ctrl-C. The task is expected
+/// to handle this by itself.
+pub async fn run_to_completion<S, E, F>(mut client: Client<S>, task: F) -> Result<()>
 where
     S: futures::Sink<maestro::pwrpc::types::RpcPacket>,
     S: futures::Stream<Item = Result<maestro::pwrpc::types::RpcPacket, E>> + Unpin,
@@ -605,10 +801,6 @@ where
             res?;
             tracing::trace!("task terminated successfully");
         }
-        sig = tokio::signal::ctrl_c() => {
-            sig?;
-            tracing::trace!("client termination requested");
-        },
     }
 
     client.terminate().await?;

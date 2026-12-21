@@ -35,6 +35,23 @@ pub enum Command {
         #[command(subcommand)]
         setting: SetSetting
     },
+
+    /// Run a test
+    Test {
+        #[command(subcommand)]
+        command: TestCommand
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TestCommand {
+    /// Check the seal of the eartips
+    ///
+    /// Put in both buds, start playing music at around 50% volume, and stay
+    /// still in a quiet environment while the test is running. Steady music with
+    /// a lot of bass works best. The test may fail if the music is too quiet.
+    /// Note: No audio is played by this command itself.
+    EartipSeal,
 }
 
 #[derive(Debug, Subcommand)]

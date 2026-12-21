@@ -257,25 +257,24 @@ service Multipoint {
 
 /* -- EartipFitTest Service --------------------------------------------------------------------- */
 
-message StartEartipFitTestMsg {
-    // TODO
-}
+// The test needs to be run separately for each bud, via its respective channel. To run it, first set
+// the otts_mode setting to true and start playing audio on the host, then start the test and wait for
+// the result. Afterwards, end the test and set otts_mode back to false.
 
-message EndEartipFitTestMsg {
-    // TODO
-}
+message StartEartipFitTestMsg {}
 
-message SubscribeToEartipFitTestResultsMsg {
-    // TODO
-}
+message EndEartipFitTestMsg {}
+
+message SubscribeToEartipFitTestResultsMsg {}
 
 message EartipFitTestResult {
-    // TODO
+    float fit_score = 1;        // good if in (80, 200], 255 or above if invalid
+    float noise_score = 2;      // good if at most 40 (Pixel Buds Pro 2), 255 or above if invalid
 }
 
 service EartipFitTest {
     rpc StartTest(StartEartipFitTestMsg) returns (google.protobuf.Empty) {}
-    rpc EndTest(StartEartipFitTestMsg) returns (google.protobuf.Empty) {}
+    rpc EndTest(EndEartipFitTestMsg) returns (google.protobuf.Empty) {}
     rpc SubscribeToResults(SubscribeToEartipFitTestResultsMsg) returns (stream EartipFitTestResult) {}
 }
 
