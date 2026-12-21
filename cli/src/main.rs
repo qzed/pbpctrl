@@ -25,6 +25,7 @@ use maestro::protocol::types::{
     settings_rsp, BatteryState, DeviceBatteryInfo, DosimeterSummary, EartipFitTestResult, HardwareConfig, HardwareInfo,
     HardwareVersion, HeadGestureResult, HeadGestureType, RuntimeInfo,
 };
+use maestro::pwrpc::Status;
 use maestro::pwrpc::client::{Client, ClientHandle};
 use maestro::pwrpc::types::RpcPacket;
 use maestro::protocol::codec::Codec;
@@ -35,6 +36,13 @@ use maestro::service::state::{self, MicMuteReason, MicMuteState, State, StateVal
 use cli::*;
 use json::ToJson;
 use sound::TestSound;
+
+
+/// Time limit for connecting to the buds.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Time limit for anything that the buds are expected to respond to immediately.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 
 #[tokio::main(flavor = "current_thread")]
@@ -81,7 +89,8 @@ async fn run_command(args: Args) -> Result<()> {
     };
 
     // set up profile
-    let stream = bt::connect_maestro_rfcomm(&session, &dev).await?;
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, bt::connect_maestro_rfcomm(&session, &dev)).await
+        .map_err(|_| anyhow::anyhow!("timed out connecting to the buds, try reconnecting them"))??;
 
     // set up codec
     let codec = Codec::new();
@@ -92,7 +101,11 @@ async fn run_command(args: Args) -> Result<()> {
     let handle = client.handle();
 
     // resolve channel
-    let channel = utils::resolve_channel(&mut client).await?;
+    let channel = utils::resolve_channel(&mut client).await
+        .map_err(|err| match err.code() {
+            Status::DeadlineExceeded => anyhow::anyhow!("the buds did not respond, try reconnecting them"),
+            _ => err.into(),
+        })?;
 
     match args.command {
         Command::Show { command } => match command {
@@ -804,7 +817,7 @@ async fn cmd_test_eartip_seal(handle: ClientHandle, channel: u32, play_sound: bo
     message("");
 
     let test = async {
-        service.write_setting(SettingValue::OttsMode(1)).await?;
+        with_timeout(service.write_setting(SettingValue::OttsMode(1))).await?;
         tokio::time::sleep(MODE_DELAY).await;
 
         anyhow::Ok(tokio::join!(run_eartip_test(&mut left), run_eartip_test(&mut right)))
@@ -1279,7 +1292,7 @@ async fn cmd_monitor_head_gestures(handle: ClientHandle, channel: u32, json: boo
     let mut service = HeadGestureService::new(handle, channel);
 
     let detect = async {
-        service.start_detection().await?;
+        with_timeout(service.start_detection()).await?;
         let mut call = service.subscribe_to_results()?;
 
         // Only print events to stdout when using JSON.
@@ -1462,7 +1475,7 @@ fn report_mic_mute(json: bool, last: &mut Option<bool>, muted: bool) -> Result<(
 }
 
 fn is_connection_error(err: &anyhow::Error) -> bool {
-    use maestro::pwrpc::{Error, Status};
+    use maestro::pwrpc::Error;
 
     err.chain().any(|cause| cause.is::<std::io::Error>())
         || err.downcast_ref::<Error>()
@@ -1534,7 +1547,7 @@ async fn cmd_set_state(handle: ClientHandle, channel: u32, state: StateValue) ->
 ///
 /// The buds respond with status "unknown" if they do not know a setting.
 fn describe_setting_error(err: maestro::pwrpc::Error) -> anyhow::Error {
-    let unsupported = err.code() == maestro::pwrpc::Status::Unknown;
+    let unsupported = err.code() == Status::Unknown;
     let err = anyhow::Error::from(err);
 
     if unsupported {
@@ -1580,6 +1593,19 @@ async fn cmd_anc_cycle(handle: ClientHandle, channel: u32, forward: bool) -> Res
     Ok(())
 }
 
+/// Fail if the given task does not complete in time.
+async fn with_timeout<E>(task: impl Future<Output = Result<(), E>>) -> Result<()>
+where
+    anyhow::Error: From<E>,
+{
+    tokio::time::timeout(RESPONSE_TIMEOUT, task).await
+        .map_err(|_| anyhow::anyhow!("the buds did not respond, try reconnecting them"))??;
+
+    Ok(())
+}
+
+/// Run a task that is expected to complete quickly. The task is aborted on
+/// Ctrl-C or if the buds do not respond in time.
 pub async fn run<S, E, F>(client: Client<S>, task: F) -> Result<()>
 where
     S: Sink<RpcPacket>,
@@ -1590,7 +1616,7 @@ where
 {
     run_to_completion(client, async {
         tokio::select! {
-            res = task => res,
+            res = with_timeout(task) => res,
             sig = tokio::signal::ctrl_c() => {
                 sig?;
                 tracing::trace!("client termination requested");
@@ -1600,8 +1626,8 @@ where
     }).await
 }
 
-/// Same as `run()`, but does not abort the task on Ctrl-C. The task is expected
-/// to handle this by itself.
+/// Same as `run()`, but does not abort the task on Ctrl-C and does not have any
+/// time limit. The task is expected to handle this by itself.
 pub async fn run_to_completion<S, E, F>(mut client: Client<S>, task: F) -> Result<()>
 where
     S: Sink<RpcPacket>,
@@ -1641,6 +1667,12 @@ mod test {
         assert!(state.set("anc", "active"));
         assert!(!state.set("anc", "active"));
         assert!(!state.set("left bud", "off"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_timeout() {
+        assert!(with_timeout(std::future::ready(anyhow::Ok(()))).await.is_ok());
+        assert!(with_timeout(std::future::pending::<Result<()>>()).await.is_err());
     }
 
     #[test]
