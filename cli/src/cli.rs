@@ -36,6 +36,12 @@ pub enum Command {
         setting: SetSetting
     },
 
+    /// Control which of the connected devices audio is played from
+    Source {
+        #[command(subcommand)]
+        command: SourceCommand
+    },
+
     /// Run a test
     Test {
         #[command(subcommand)]
@@ -47,6 +53,18 @@ pub enum Command {
         #[command(subcommand)]
         command: MonitorCommand
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SourceCommand {
+    /// Show whether audio is played from this or another connected device
+    Show,
+
+    /// Switch audio to this device
+    ///
+    /// The other device may pause its playback. This does not prevent it from
+    /// taking over again later on.
+    Take,
 }
 
 #[derive(Debug, Subcommand)]

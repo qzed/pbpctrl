@@ -22,7 +22,7 @@ use maestro::protocol::types::{
 };
 use maestro::pwrpc::client::{Client, ClientHandle};
 use maestro::protocol::codec::Codec;
-use maestro::service::{DosimeterService, EartipFitTestService, HeadGestureService, MaestroService};
+use maestro::service::{DosimeterService, EartipFitTestService, HeadGestureService, MaestroService, MultipointService};
 use maestro::service::settings::{self, Setting, SettingValue};
 use maestro::service::state::{self, MicMuteReason, MicMuteState, State, StateValue};
 
@@ -78,6 +78,12 @@ async fn main() -> Result<()> {
             ShowCommand::Runtime => run(client, cmd_show_runtime(handle, channel)).await,
             ShowCommand::Battery => run(client, cmd_show_battery(handle, channel)).await,
             ShowCommand::Hearing => run(client, cmd_show_hearing(handle, channel)).await,
+        },
+        Command::Source { command } => match command {
+            SourceCommand::Show => run(client, cmd_source_show(handle, channel)).await,
+            SourceCommand::Take => {
+                run_to_completion(client, cmd_source_take(handle, channel)).await
+            },
         },
         Command::Test { command } => match command {
             TestCommand::EartipSeal { no_sound } => {
@@ -761,6 +767,55 @@ fn format_eartip_result(result: Result<EartipFitTestResult>) -> String {
 /// Detect and print head gestures.
 ///
 /// Note: This handles Ctrl-C by itself, as we always need to end the detection.
+async fn cmd_source_show(handle: ClientHandle, channel: u32) -> Result<()> {
+    let mut service = MultipointService::new(handle, channel);
+    let mut call = service.subscribe_to_quiet_mode_status()?;
+
+    let status = call.stream().next().await
+        .ok_or_else(|| anyhow::anyhow!("stream terminated without item"))??;
+
+    println!("{}", if status.quiet { "other device" } else { "this device, or not playing" });
+    Ok(())
+}
+
+async fn cmd_source_take(handle: ClientHandle, channel: u32) -> Result<()> {
+    const SWITCH_TIMEOUT: Duration = Duration::from_secs(5);
+    const RESET_TIMEOUT: Duration = Duration::from_secs(2);
+
+    let mut service = MultipointService::new(handle.clone(), channel);
+
+    let switch = async {
+        let mut service = MultipointService::new(handle, channel);
+        let mut events = service.clone();
+        let mut call = events.subscribe_to_quiet_mode_status()?;
+
+        // This also switches audio to this device.
+        service.set_switching_allowed(false).await?;
+
+        let mut stream = call.stream();
+        while let Some(status) = stream.next().await {
+            if !status?.quiet {
+                return Ok(());
+            }
+        }
+
+        anyhow::bail!("the buds stopped reporting changes")
+    };
+
+    let result = tokio::select! {
+        res = tokio::time::timeout(SWITCH_TIMEOUT, switch) => res
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("the buds did not switch to this device"))),
+        sig = tokio::signal::ctrl_c() => sig.map_err(Into::into),
+    };
+
+    // Always allow switching again, but prefer reporting any previous error.
+    let reset = tokio::time::timeout(RESET_TIMEOUT, service.set_switching_allowed(true)).await
+        .map_err(|_| anyhow::anyhow!("timed out allowing other devices to take over again"))
+        .and_then(|res| res.map_err(Into::into));
+
+    result.and(reset)
+}
+
 async fn cmd_monitor_head_gestures(handle: ClientHandle, channel: u32) -> Result<()> {
     const END_TIMEOUT: Duration = Duration::from_secs(2);
 
