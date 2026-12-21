@@ -283,20 +283,25 @@ service JitterBuffer {
 
 /* -- Dosimeter Service ------------------------------------------------------------------------- */
 
+// Sound intensity is given relative to the 0 dB reference, i.e. as 10^(dB / 10). Exposure is the
+// accumulated sound intensity over time, in intensity * minutes. Both buds measure independently
+// and need to be queried separately, via their respective channels.
+
 message DosimeterSummaryEntry {
-    int32 unknown1 = 1;
-    float unknown6 = 6;
+    uint32 day = 1;             // day counter, same as DosimeterSummary.current_day
+    float exposure = 6;         // accumulated sound exposure for this day
 }
 
 message DosimeterSummary {
-    int32 unknown1 = 1;
-    repeated DosimeterSummaryEntry unknown2 = 2;
-    int32 unknown4 = 4;
-    float unknown5 = 5;
+    uint32 current_day = 1;     // day counter, not a calendar date
+    repeated DosimeterSummaryEntry entries = 2;     // may contain gaps and entries older than a week
+    uint32 unknown3 = 3;
+    uint32 unknown4 = 4;
+    float current_exposure = 5; // accumulated sound exposure for the current day
 }
 
 message DosimeterLiveDbMsg {
-    float intensity = 2;        // convert to dB via log10(x) * 10
+    float intensity = 2;        // convert to dB via log10(x) * 10, zero if silent
 }
 
 service Dosimeter {
