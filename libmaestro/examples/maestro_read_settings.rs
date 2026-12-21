@@ -16,6 +16,7 @@ use maestro::pwrpc::client::{Client, ClientHandle};
 use maestro::pwrpc::Status;
 use maestro::service::MaestroService;
 use maestro::service::settings::{self, Setting, SettingId};
+use maestro::service::state::StateId;
 
 
 #[tokio::main(flavor = "current_thread")]
@@ -114,6 +115,18 @@ async fn read_settings(handle: ClientHandle, channel: u32) -> anyhow::Result<()>
     print_setting(&mut service, "Bedtime mode", settings::id::BedtimeMode).await?;
     print_setting(&mut service, "Live translate ANC", settings::id::LiveTranslateAnc).await?;
     print_setting(&mut service, "Tap to mute", settings::id::TapToMute).await?;
+
+    // read transient state
+    println!();
+    println!("Transient state:");
+
+    for id in [StateId::LiveTranslate, StateId::BedtimeMode, StateId::MicMute, StateId::PhoneBooth] {
+        match service.read_state(id).await {
+            Ok(value) => println!("  {value:?}"),
+            Err(err) if err.code() == Status::Unknown => println!("  {id:?}: <not supported>"),
+            Err(err) => return Err(err.into()),
+        }
+    }
 
     // read settings via variant
     println!();

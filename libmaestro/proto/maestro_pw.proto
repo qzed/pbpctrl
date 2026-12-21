@@ -76,6 +76,7 @@ message WallClockMsg {
 message ReadSettingMsg {
     oneof value_oneof {
         AllegroSettingType settings_id = 4;
+        TransientState transient_state = 5;     // only selects the state to read, the value is ignored
     }
 }
 
@@ -104,13 +105,60 @@ enum AllegroSettingType {
 message WriteSettingMsg {
     oneof value_oneof {
         SettingValue setting = 4;
+        TransientState transient_state = 5;
     }
 }
 
 message SettingsRsp {
     oneof value_oneof {
         SettingValue value = 4;
+        TransientState transient_state = 5;
     }
+}
+
+// State that is not stored persistently, in contrast to settings. Accessed via the same RPCs.
+message TransientState {
+    oneof value_oneof {
+        LiveTranslateState live_translate = 1;
+        bool bedtime_mode = 2;                  // normally controlled via the Pixel Watch
+        MicMuteState mic_mute = 3;
+        PhoneBoothMode phone_booth = 4;
+    }
+}
+
+message LiveTranslateState {
+    LiveTranslateStatus status = 1;
+
+    // TODO: message with two enums (2), reason for the last change (3)
+}
+
+enum LiveTranslateStatus {
+    LIVE_TRANSLATE_STATUS_UNKNOWN = 0;
+    LIVE_TRANSLATE_STATUS_INACTIVE = 1;
+    LIVE_TRANSLATE_STATUS_START_PENDING = 2;
+    LIVE_TRANSLATE_STATUS_PAUSED = 3;
+    LIVE_TRANSLATE_STATUS_RUNNING = 4;
+}
+
+message MicMuteState {
+    bool call_controllable = 1;                 // whether the phone can mute the current call
+    bool muted = 2;
+    MicMuteChangeReason reason = 3;
+}
+
+enum MicMuteChangeReason {
+    MIC_MUTE_CHANGE_REASON_UNKNOWN = 0;
+    MIC_MUTE_CHANGE_REASON_APP = 1;
+    MIC_MUTE_CHANGE_REASON_GESTURE = 2;
+    MIC_MUTE_CHANGE_REASON_OHD = 3;
+}
+
+enum PhoneBoothMode {
+    PHONEBOOTH_MODE_UNKNOWN = 0;
+    PHONEBOOTH_MODE_ENABLE = 1;
+    PHONEBOOTH_MODE_ENABLE_WITH_HEARTBEAT = 2;
+    PHONEBOOTH_MODE_DISABLE = 3;
+    PHONEBOOTH_MODE_HEARTBEAT = 4;
 }
 
 message SettingValue {

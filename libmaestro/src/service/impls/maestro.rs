@@ -5,6 +5,7 @@ use crate::protocol::types::{
 use crate::pwrpc::client::{ClientHandle, ServerStreamRpc, StreamResponse, UnaryRpc};
 use crate::pwrpc::Error;
 use crate::service::settings::{Setting, SettingId, SettingValue};
+use crate::service::state::{State, StateId, StateValue};
 
 
 #[derive(Debug, Clone)]
@@ -86,7 +87,9 @@ impl MaestroService {
         let value = value.value_oneof
             .ok_or_else(|| Error::invalid_argument("did not receive any settings value"))?;
 
-        let settings_rsp::ValueOneof::Value(value) = value;
+        let settings_rsp::ValueOneof::Value(value) = value else {
+            return Err(Error::invalid_argument("did not receive any settings value"));
+        };
 
         let value = value.value_oneof
             .ok_or_else(|| Error::invalid_argument("did not receive any settings value"))?;
@@ -104,6 +107,52 @@ impl MaestroService {
             .ok_or_else(|| Error::invalid_argument("failed to decode settings value"))
     }
 
+    /// Change a transient state.
+    ///
+    /// Note: Only changing the bedtime mode state has been tested so far.
+    pub async fn write_state(&mut self, state: StateValue) -> Result<(), Error> {
+        let state = types::TransientState {
+            value_oneof: Some(state.into()),
+        };
+
+        let state = WriteSettingMsg {
+            value_oneof: Some(write_setting_msg::ValueOneof::TransientState(state)),
+        };
+
+        self.write_setting_raw(state).await
+    }
+
+    pub async fn read_state_var(&mut self, state: StateId) -> Result<StateValue, Error> {
+        let state = read_setting_msg::ValueOneof::TransientState(state.into());
+        let state = ReadSettingMsg { value_oneof: Some(state) };
+
+        let value = self.read_setting_raw(state).await?;
+
+        let value = value.value_oneof
+            .ok_or_else(|| Error::invalid_argument("did not receive any state value"))?;
+
+        let settings_rsp::ValueOneof::TransientState(value) = value else {
+            return Err(Error::invalid_argument("did not receive any state value"));
+        };
+
+        let value = value.value_oneof
+            .ok_or_else(|| Error::invalid_argument("did not receive any state value"))?;
+
+        Ok(value.into())
+    }
+
+    /// Read a transient state.
+    pub async fn read_state<T>(&mut self, state: T) -> Result<T::Type, Error>
+    where
+        T: State,
+    {
+        let value = self.read_state_var(state.id()).await?;
+
+        T::from_var(value)
+            .ok_or_else(|| Error::invalid_argument("failed to decode state value"))
+    }
+
+    /// Subscribe to changes of both settings and transient state.
     pub fn subscribe_to_settings_changes(&mut self) -> Result<StreamResponse<SettingsRsp>, Error> {
         self.rpc_sub_settings_changes.call(&mut self.client, self.channel_id, 0, ())
     }
