@@ -239,12 +239,32 @@ impl Device {
     }
 
     async fn try_connect(&self, target: Target) -> Result<Stream> {
+        const RETRY_DELAY: Duration = Duration::from_secs(1);
+        const MAX_TRIES: u32 = 3;
+
+        // Opening a channel should not take long once we are connected.
+        sdp::connect(self.address).await?;
+
         let channel = match target {
             Target::Service(uuid) => sdp::find_channel(self.address, uuid).await?,
             Target::Channel(channel) => channel,
         };
 
-        link::open(self.address, channel).await
+        // Devices may refuse to open a channel, for example for a couple of
+        // seconds after another one has been closed. The system does not tell us
+        // about this, so we cannot distinguish it from any other timeout. Try
+        // again a couple of times, similar to what BlueZ does.
+        for i in 1.. {
+            match link::open(self.address, channel).await {
+                Err(Error::Timeout) if i < MAX_TRIES => {
+                    tracing::warn!("opening channel timed out, trying again ({i}/{MAX_TRIES})");
+                    tokio::time::sleep(RETRY_DELAY).await;
+                }
+                result => return result,
+            }
+        }
+
+        unreachable!()
     }
 }
 

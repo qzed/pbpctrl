@@ -24,10 +24,11 @@ use crate::{Address, Error, Result};
 use super::{IOReturn, check, dispatch, dispatch_after, find_device, on_main};
 
 
-/// Time limit for opening a channel. The system does not have any and never
-/// responds in some cases, e.g., if the device does not know the channel or if it
-/// is used by another program.
-const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time limit for opening a channel, once connected to the device. This usually
+/// takes less than 1 s. The system does not have any limit and never responds in
+/// some cases, e.g., if the device refuses to open the channel or if the channel is
+/// used by another program.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Time limit for closing a channel. This usually takes less than 50 ms.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);

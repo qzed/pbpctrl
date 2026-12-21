@@ -83,10 +83,6 @@ fn channel(record: &IOBluetoothSDPServiceRecord) -> Option<u8> {
 
 /// Ask the device for the RFCOMM channel of a service.
 pub async fn find_channel(address: Address, uuid: Uuid) -> Result<u8> {
-    // Querying a device that is not connected connects to it, but never reports
-    // that the query is complete. So we have to connect to it first.
-    request(address, Request::Connect).await?;
-
     // The channel can change between connections, so do not rely on what is
     // already known to the system.
     let result = request(address, Request::Query).await;
@@ -109,6 +105,13 @@ pub async fn find_channel(address: Address, uuid: Uuid) -> Result<u8> {
         Some(channel) => Ok(channel),
         None => Err(result.err().unwrap_or(Error::ServiceNotFound(uuid))),
     }
+}
+
+/// Connect to the device, if it is not connected yet. Has to be done before
+/// [`find_channel()`]: Querying a device that is not connected connects to it, but
+/// never reports that the query is complete.
+pub async fn connect(address: Address) -> Result<()> {
+    request(address, Request::Connect).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
