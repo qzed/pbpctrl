@@ -58,16 +58,122 @@ async fn try_open_channel(mut handle: ClientHandle, channel_id: u32) -> Result<u
     let service_id = path.service().hash();
     let method_id = path.method().hash();
 
-    let req = Request {
+    let req = |call_id| Request {
         channel_id,
         service_id,
         method_id,
-        call_id: 0xffffffff,
+        call_id,
         message: (),
     };
 
-    let mut rsp: UnaryResponse<SoftwareInfo> = handle.open_unary(req)?;
+    // The call ID of the initial packet sent by the device varies: We have seen
+    // both 0xffffffff (e.g. Pixel Buds Pro 2) and 0 (Pixel Buds Pro with
+    // firmware 4.467). Therefore, listen for both.
+    let mut rsp_max: UnaryResponse<SoftwareInfo> = handle.open_unary(req(0xffffffff))?;
+    let mut rsp_zero: UnaryResponse<SoftwareInfo> = handle.open_unary(req(0))?;
 
-    rsp.result().await?;
+    tokio::select! {
+        res = rsp_max.result() => res?,
+        res = rsp_zero.result() => res?,
+    };
+
     Ok(channel_id)
+}
+
+
+#[cfg(test)]
+mod test {
+    use std::time::Duration;
+
+    use futures::{SinkExt, StreamExt};
+    use prost::Message;
+
+    use crate::protocol::codec::Codec;
+    use crate::pwrpc::Status;
+    use crate::pwrpc::types::PacketType;
+    use crate::service::MaestroService;
+
+    use super::*;
+
+    const TIMEOUT: Duration = Duration::from_secs(2);
+
+    fn software_info_packet(channel_id: u32, call_id: u32, status: Status, marker: i32) -> RpcPacket {
+        let path = PathRef::new("maestro_pw.Maestro/GetSoftwareInfo");
+        let info = SoftwareInfo { unknown2: marker, ..Default::default() };
+
+        RpcPacket {
+            r#type: PacketType::Response.into(),
+            channel_id,
+            service_id: path.service().hash(),
+            method_id: path.method().hash(),
+            payload: info.encode_to_vec(),
+            status: status.into(),
+            call_id,
+        }
+    }
+
+    /// Resolve the channel against a simulated device announcing itself with
+    /// the given call ID, then ensure that a subsequent regular call to the
+    /// same RPC method (using call ID 0) gets its own response.
+    async fn check_resolve_channel(channel_id: u32, call_id: u32) {
+        let (local, remote) = tokio::io::duplex(4096);
+        let mut client = Client::new(Codec::new().wrap(local));
+        let mut device = Codec::new().wrap(remote);
+
+        device.send(software_info_packet(channel_id, call_id, Status::Ok, 1)).await.unwrap();
+
+        let channel = tokio::time::timeout(TIMEOUT, resolve_channel(&mut client)).await
+            .expect("channel detection timed out")
+            .unwrap();
+
+        assert_eq!(channel, channel_id);
+
+        let mut service = MaestroService::new(client.handle(), channel);
+
+        let respond = async {
+            // The request must be the first thing we ever send to the device.
+            let request = device.next().await.unwrap().unwrap();
+            assert_eq!(request.r#type, i32::from(PacketType::Request));
+            assert_eq!(request.channel_id, channel_id);
+
+            device.send(software_info_packet(channel_id, request.call_id, Status::Ok, 2)).await.unwrap();
+            std::future::pending::<()>().await
+        };
+
+        let info = tokio::time::timeout(TIMEOUT, async {
+            tokio::select! {
+                res = service.get_software_info() => res.unwrap(),
+                res = client.run() => panic!("client terminated: {res:?}"),
+                _ = respond => unreachable!(),
+            }
+        }).await.expect("software info request timed out");
+
+        assert_eq!(info.unknown2, 2);
+    }
+
+    #[tokio::test]
+    async fn test_resolve_channel_call_id_max() {
+        check_resolve_channel(26, 0xffffffff).await;
+    }
+
+    #[tokio::test]
+    async fn test_resolve_channel_call_id_zero() {
+        check_resolve_channel(19, 0).await;
+    }
+
+    #[tokio::test]
+    async fn test_resolve_channel_error() {
+        for call_id in [0, 0xffffffff] {
+            let (local, remote) = tokio::io::duplex(4096);
+            let mut client = Client::new(Codec::new().wrap(local));
+            let mut device = Codec::new().wrap(remote);
+
+            device.send(software_info_packet(19, call_id, Status::Internal, 0)).await.unwrap();
+
+            let res = tokio::time::timeout(TIMEOUT, resolve_channel(&mut client)).await
+                .expect("channel detection timed out");
+
+            assert!(res.is_err());
+        }
+    }
 }
