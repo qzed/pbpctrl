@@ -27,6 +27,7 @@ pub enum SettingId {
     SumToMono = 19,
     VolumeExposureNotifications = 21,
     SpeechDetection = 22,
+    HeadGestures = 29,
 
     #[num_enum(catch_all)]
     Unknown(i32),
@@ -52,6 +53,7 @@ pub enum SettingValue {
     SumToMono(bool),
     VolumeExposureNotifications(bool),
     SpeechDetection(bool),
+    HeadGestures(HeadGestureState),
 }
 
 impl SettingValue {
@@ -74,6 +76,7 @@ impl SettingValue {
             SettingValue::SumToMono(_) => SettingId::SumToMono,
             SettingValue::VolumeExposureNotifications(_) => SettingId::VolumeExposureNotifications,
             SettingValue::SpeechDetection(_) => SettingId::SpeechDetection,
+            SettingValue::HeadGestures(_) => SettingId::HeadGestures,
         }
     }
 }
@@ -100,6 +103,7 @@ impl From<types::setting_value::ValueOneof> for SettingValue {
             ValueOneof::SumToMono(x) => SettingValue::SumToMono(x),
             ValueOneof::VolumeExposureNotifications(x) => SettingValue::VolumeExposureNotifications(x),
             ValueOneof::SpeechDetection(x) => SettingValue::SpeechDetection(x),
+            ValueOneof::HeadGestures(x) => SettingValue::HeadGestures(HeadGestureState::from_primitive(x)),
         }
     }
 }
@@ -126,6 +130,7 @@ impl From<SettingValue> for types::setting_value::ValueOneof {
             SettingValue::SumToMono(x) => ValueOneof::SumToMono(x),
             SettingValue::VolumeExposureNotifications(x) => ValueOneof::VolumeExposureNotifications(x),
             SettingValue::SpeechDetection(x) => ValueOneof::SpeechDetection(x),
+            SettingValue::HeadGestures(x) => ValueOneof::HeadGestures(x.into()),
         }
     }
 }
@@ -355,6 +360,38 @@ impl std::fmt::Display for AncState {
 }
 
 
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoPrimitive, FromPrimitive)]
+pub enum HeadGestureState {
+    Disabled = 1,
+    Enabled = 2,
+
+    #[num_enum(catch_all)]
+    Unknown(i32),
+}
+
+impl From<bool> for HeadGestureState {
+    fn from(enabled: bool) -> Self {
+        if enabled {
+            HeadGestureState::Enabled
+        } else {
+            HeadGestureState::Disabled
+        }
+    }
+}
+
+// Formatted as bool for consistency with all other on/off settings.
+impl std::fmt::Display for HeadGestureState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HeadGestureState::Disabled => write!(f, "false"),
+            HeadGestureState::Enabled => write!(f, "true"),
+            HeadGestureState::Unknown(x) => write!(f, "unknown ({x})"),
+        }
+    }
+}
+
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EqBands {
     low_bass: f32,
@@ -557,6 +594,7 @@ pub mod id {
     pub struct SumToMono;
     pub struct VolumeExposureNotifications;
     pub struct SpeechDetection;
+    pub struct HeadGestures;
 
     impl Setting for AutoOtaEnable {
         type Type = bool;
@@ -808,6 +846,21 @@ pub mod id {
         fn from_var(var: SettingValue) -> Option<Self::Type> {
             match var {
                 SettingValue::SpeechDetection(x) => Some(x),
+                _ => None,
+            }
+        }
+    }
+
+    impl Setting for HeadGestures {
+        type Type = HeadGestureState;
+
+        fn id(&self) -> SettingId {
+            SettingId::HeadGestures
+        }
+
+        fn from_var(var: SettingValue) -> Option<Self::Type> {
+            match var {
+                SettingValue::HeadGestures(x) => Some(x),
                 _ => None,
             }
         }

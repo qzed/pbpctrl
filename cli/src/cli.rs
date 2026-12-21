@@ -102,6 +102,9 @@ pub enum GetSetting {
 
     /// Get automatic transparency mode state (enabled/disabled)
     SpeechDetection,
+
+    /// Get head gesture state (enabled/disabled)
+    HeadGestures,
 }
 
 #[derive(Debug, Subcommand)]
@@ -262,6 +265,16 @@ pub enum SetSetting {
     /// Enable/disable automatic transparency mode via speech detection
     SpeechDetection {
         /// Whether to enable or disable the automatic transparency mode via speech detection
+        #[arg(action=clap::ArgAction::Set)]
+        value: bool,
+    },
+
+    /// Enable/disable head gestures (Pixel Buds Pro 2 only)
+    ///
+    /// Head gestures allow you to, e.g., accept or reject calls by nodding or
+    /// shaking your head.
+    HeadGestures {
+        /// Whether to enable or disable head gestures
         #[arg(action=clap::ArgAction::Set)]
         value: bool,
     },
