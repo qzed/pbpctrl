@@ -997,12 +997,12 @@ name = "pbpctrl"
 version = "0.1.9"
 dependencies = [
  "anyhow",
- "bluer",
  "clap",
  "clap_complete",
  "cpal",
  "futures",
  "maestro",
+ "rfcomm",
  "serde_json",
  "tokio",
  "tracing",
