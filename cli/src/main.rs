@@ -9,6 +9,9 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::{Parser, CommandFactory};
 use futures::{Future, StreamExt};
+use tracing_subscriber::filter::{LevelFilter, Targets};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 use maestro::protocol::{utils, addr};
 use maestro::protocol::addr::Peer;
@@ -25,7 +28,15 @@ use sound::TestSound;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
+    // Print log messages to stderr, so that the output can be used with pipes.
+    let filter = std::env::var("RUST_LOG").ok()
+        .and_then(|filter| filter.parse().ok())
+        .unwrap_or_else(|| Targets::new().with_default(LevelFilter::INFO));
+
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(filter)
+        .init();
 
     let args = Args::parse();
 
