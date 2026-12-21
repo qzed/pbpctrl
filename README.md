@@ -21,6 +21,7 @@ A [`pbpctrl`](https://mpr.makedeb.org/packages/pbpctrl) package is provided via 
 You will need to install the following dependencies:
 
 - Ubuntu: `libasound2-dev libdbus-1-dev pkg-config protobuf-compiler`
+- Fedora: `alsa-lib-devel dbus-devel gcc pkgconf-pkg-config protobuf-compiler protobuf-devel`
 - Arch Linux: Please refer to the dependencies (`depends` and `makedepends` fields) in [this PKGBUILD](https://aur.archlinux.org/cgit/aur.git/tree/PKGBUILD?h=pbpctrl).
 
 To build install the binary via cargo, run
