@@ -39,6 +39,28 @@ Pair and connect your Pixel Buds Pro before use.
 Run `pbpctrl help` for more information.
 
 
+## Scripting
+
+Use the `--json` option to get machine-readable output for any command:
+```sh
+$ pbpctrl --json get anc
+{"anc":"active"}
+$ pbpctrl --json show battery
+{"case":null,"left":{"level":64,"state":"not-charging"},"right":{"level":55,"state":"not-charging"}}
+```
+Values that are unknown or not available are `null`.
+If a command fails, an object with an `error` field is printed instead and the exit code is non-zero.
+Commands without any output, such as `set`, do not print anything if successful.
+
+The `monitor` commands print one object per line for each event.
+For example, use the following to get updates whenever the battery level, placement, or noise-cancelling mode changes:
+```sh
+$ pbpctrl --json monitor runtime
+{"anc":"active","battery":{"case":null,"left":{"level":64,"state":"not-charging"},"right":{"level":55,"state":"not-charging"}},"in_case":{"left":false,"right":false},"low_latency_mode":false}
+```
+Each line contains the full state, with values being `null` until they have been reported for the first time.
+
+
 ## Tap to Mute
 
 On Pixel phones, tapping a bud during a call mutes the microphone.

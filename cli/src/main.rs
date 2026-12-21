@@ -1,16 +1,20 @@
 mod bt;
 mod cli;
+mod json;
+mod time;
 
 #[cfg_attr(not(feature = "sound"), path = "sound_stub.rs")]
 mod sound;
 
 use std::io::Write;
 use std::pin::Pin;
+use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, CommandFactory};
 use futures::{Future, Sink, Stream, StreamExt};
+use serde_json::{json, Value};
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -29,11 +33,12 @@ use maestro::service::settings::{self, Setting, SettingValue};
 use maestro::service::state::{self, MicMuteReason, MicMuteState, State, StateValue};
 
 use cli::*;
+use json::ToJson;
 use sound::TestSound;
 
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+async fn main() -> ExitCode {
     // Print log messages to stderr, so that the output can be used with pipes.
     let filter = std::env::var("RUST_LOG").ok()
         .and_then(|filter| filter.parse().ok())
@@ -45,6 +50,22 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    let json = args.json;
+
+    let Err(err) = run_command(args).await else {
+        return ExitCode::SUCCESS;
+    };
+
+    // Fall back to stderr if we cannot write to stdout.
+    if !json || print_line(json::error(&err)).is_err() {
+        eprintln!("Error: {err:?}");
+    }
+
+    ExitCode::FAILURE
+}
+
+async fn run_command(args: Args) -> Result<()> {
+    let json = args.json;
 
     // set up session
     let session = bluer::Session::new().await?;
@@ -75,21 +96,21 @@ async fn main() -> Result<()> {
 
     match args.command {
         Command::Show { command } => match command {
-            ShowCommand::Software => run(client, cmd_show_software(handle, channel)).await,
-            ShowCommand::Hardware => run(client, cmd_show_hardware(handle, channel)).await,
-            ShowCommand::Runtime => run(client, cmd_show_runtime(handle, channel)).await,
-            ShowCommand::Battery => run(client, cmd_show_battery(handle, channel)).await,
-            ShowCommand::Hearing => run(client, cmd_show_hearing(handle, channel)).await,
+            ShowCommand::Software => run(client, cmd_show_software(handle, channel, json)).await,
+            ShowCommand::Hardware => run(client, cmd_show_hardware(handle, channel, json)).await,
+            ShowCommand::Runtime => run(client, cmd_show_runtime(handle, channel, json)).await,
+            ShowCommand::Battery => run(client, cmd_show_battery(handle, channel, json)).await,
+            ShowCommand::Hearing => run(client, cmd_show_hearing(handle, channel, json)).await,
         },
         Command::Source { command } => match command {
-            SourceCommand::Show => run(client, cmd_source_show(handle, channel)).await,
+            SourceCommand::Show => run(client, cmd_source_show(handle, channel, json)).await,
             SourceCommand::Take => {
                 run_to_completion(client, cmd_source_take(handle, channel)).await
             },
         },
         Command::Test { command } => match command {
             TestCommand::EartipSeal { no_sound } => {
-                let task = cmd_test_eartip_seal(handle, channel, !no_sound);
+                let task = cmd_test_eartip_seal(handle, channel, !no_sound, json);
                 let result = run_to_completion(client, task).await;
 
                 // The buds may still be in test mode if anything went wrong,
@@ -103,84 +124,84 @@ async fn main() -> Result<()> {
         },
         Command::Monitor { command } => match command {
             MonitorCommand::Runtime => {
-                cmd_monitor_runtime(&session, &dev, client, channel).await
+                cmd_monitor_runtime(&session, &dev, client, channel, json).await
             },
             MonitorCommand::HeadGestures => {
-                run_to_completion(client, cmd_monitor_head_gestures(handle, channel)).await
+                run_to_completion(client, cmd_monitor_head_gestures(handle, channel, json)).await
             },
             MonitorCommand::MicMute => {
-                cmd_monitor_mic_mute(&session, &dev, client, channel).await
+                cmd_monitor_mic_mute(&session, &dev, client, channel, json).await
             },
         },
         Command::Get { setting } => match setting {
             GetSetting::AutoOta => {
-                run(client, cmd_get_setting(handle, channel, settings::id::AutoOtaEnable)).await
+                run(client, cmd_get_setting(handle, channel, json, "auto_ota", settings::id::AutoOtaEnable)).await
             },
             GetSetting::Ohd => {
-                run(client, cmd_get_setting(handle, channel, settings::id::OhdEnable)).await
+                run(client, cmd_get_setting(handle, channel, json, "ohd", settings::id::OhdEnable)).await
             },
             GetSetting::OobeIsFinished => {
-                run(client, cmd_get_setting(handle, channel, settings::id::OobeIsFinished)).await
+                run(client, cmd_get_setting(handle, channel, json, "oobe_is_finished", settings::id::OobeIsFinished)).await
             },
             GetSetting::Gestures => {
-                run(client, cmd_get_setting(handle, channel, settings::id::GestureEnable)).await
+                run(client, cmd_get_setting(handle, channel, json, "gestures", settings::id::GestureEnable)).await
             },
             GetSetting::Diagnostics => {
-                run(client, cmd_get_setting(handle, channel, settings::id::DiagnosticsEnable)).await
+                run(client, cmd_get_setting(handle, channel, json, "diagnostics", settings::id::DiagnosticsEnable)).await
             }
             GetSetting::OobeMode => {
-                run(client, cmd_get_setting(handle, channel, settings::id::OobeMode)).await
+                run(client, cmd_get_setting(handle, channel, json, "oobe_mode", settings::id::OobeMode)).await
             },
             GetSetting::GestureControl => {
-                run(client, cmd_get_setting(handle, channel, settings::id::GestureControl)).await
+                run(client, cmd_get_setting(handle, channel, json, "gesture_control", settings::id::GestureControl)).await
             },
             GetSetting::Multipoint => {
-                run(client, cmd_get_setting(handle, channel, settings::id::MultipointEnable)).await
+                run(client, cmd_get_setting(handle, channel, json, "multipoint", settings::id::MultipointEnable)).await
             },
             GetSetting::AncGestureLoop => {
-                run(client, cmd_get_setting(handle, channel, settings::id::AncrGestureLoop)).await
+                run(client, cmd_get_setting(handle, channel, json, "anc_gesture_loop", settings::id::AncrGestureLoop)).await
             }
             GetSetting::Anc => {
-                run(client, cmd_get_setting(handle, channel, settings::id::CurrentAncrState)).await
+                run(client, cmd_get_setting(handle, channel, json, "anc", settings::id::CurrentAncrState)).await
             },
             GetSetting::VolumeEq => {
-                run(client, cmd_get_setting(handle, channel, settings::id::VolumeEqEnable)).await
+                run(client, cmd_get_setting(handle, channel, json, "volume_eq", settings::id::VolumeEqEnable)).await
             },
             GetSetting::Eq => {
-                run(client, cmd_get_setting(handle, channel, settings::id::CurrentUserEq)).await
+                run(client, cmd_get_setting(handle, channel, json, "eq", settings::id::CurrentUserEq)).await
             },
             GetSetting::Balance => {
-                run(client, cmd_get_setting(handle, channel, settings::id::VolumeAsymmetry)).await
+                run(client, cmd_get_setting(handle, channel, json, "balance", settings::id::VolumeAsymmetry)).await
             },
             GetSetting::Mono => {
-                run(client, cmd_get_setting(handle, channel, settings::id::SumToMono)).await
+                run(client, cmd_get_setting(handle, channel, json, "mono", settings::id::SumToMono)).await
             },
             GetSetting::VolumeExposureNotifications => {
-                run(client, cmd_get_setting(handle, channel, settings::id::VolumeExposureNotifications)).await
+                run(client, cmd_get_setting(handle, channel, json, "volume_exposure_notifications", settings::id::VolumeExposureNotifications)).await
             },
             GetSetting::SpeechDetection => {
-                run(client, cmd_get_setting(handle, channel, settings::id::SpeechDetection)).await
+                run(client, cmd_get_setting(handle, channel, json, "speech_detection", settings::id::SpeechDetection)).await
             },
             GetSetting::CaseSounds => {
-                run(client, cmd_get_setting(handle, channel, settings::id::CaseSounds)).await
+                run(client, cmd_get_setting(handle, channel, json, "case_sounds", settings::id::CaseSounds)).await
             },
             GetSetting::BudReturnSound => {
-                run(client, cmd_get_setting(handle, channel, settings::id::BudReturnSound)).await
+                run(client, cmd_get_setting(handle, channel, json, "bud_return_sound", settings::id::BudReturnSound)).await
             },
             GetSetting::HeadGestures => {
-                run(client, cmd_get_setting(handle, channel, settings::id::HeadGestures)).await
+                run(client, cmd_get_setting(handle, channel, json, "head_gestures", settings::id::HeadGestures)).await
             },
             GetSetting::BedtimeMode => {
-                run(client, cmd_get_setting(handle, channel, settings::id::BedtimeMode)).await
+                run(client, cmd_get_setting(handle, channel, json, "bedtime_mode", settings::id::BedtimeMode)).await
             },
             GetSetting::BedtimeModeActive => {
-                run(client, cmd_get_state(handle, channel, state::id::BedtimeMode)).await
+                run(client, cmd_get_state(handle, channel, json, "bedtime_mode_active", state::id::BedtimeMode)).await
             },
             GetSetting::LiveTranslateAnc => {
-                run(client, cmd_get_setting(handle, channel, settings::id::LiveTranslateAnc)).await
+                run(client, cmd_get_setting(handle, channel, json, "live_translate_anc", settings::id::LiveTranslateAnc)).await
             },
             GetSetting::TapToMute => {
-                run(client, cmd_get_setting(handle, channel, settings::id::TapToMute)).await
+                run(client, cmd_get_setting(handle, channel, json, "tap_to_mute", settings::id::TapToMute)).await
             },
         },
         Command::Set { setting } => match setting {
@@ -318,10 +339,14 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn cmd_show_software(handle: ClientHandle, channel: u32) -> Result<()> {
+async fn cmd_show_software(handle: ClientHandle, channel: u32, json: bool) -> Result<()> {
     let mut service = MaestroService::new(handle, channel);
 
     let info = service.get_software_info().await?;
+
+    if json {
+        return print_line(json::software(&info));
+    }
 
     let fw_ver_case = info.firmware.as_ref()
         .and_then(|fw| fw.case.as_ref())
@@ -364,7 +389,7 @@ async fn cmd_show_software(handle: ClientHandle, channel: u32) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_show_hardware(handle: ClientHandle, channel: u32) -> Result<()> {
+async fn cmd_show_hardware(handle: ClientHandle, channel: u32, json: bool) -> Result<()> {
     let mut service = MaestroService::new(handle.clone(), channel);
 
     let mut info = service.get_hardware_info().await?;
@@ -381,6 +406,10 @@ async fn cmd_show_hardware(handle: ClientHandle, channel: u32) -> Result<()> {
         info.smt_config = merge_hardware_config(info.smt_config, other.smt_config);
     }
 
+    if json {
+        return print_line(json::hardware(&info));
+    }
+
     let serial_case = info.serial_number.as_ref()
         .map(|ser| ser.case.as_str())
         .unwrap_or("unknown");
@@ -393,13 +422,11 @@ async fn cmd_show_hardware(handle: ClientHandle, channel: u32) -> Result<()> {
         .map(|ser| ser.right.as_str())
         .unwrap_or("unknown");
 
-    let device_type = match info.device_type {
-        4 | 5 => " (Pixel Buds Pro)",
-        6 => " (Pixel Buds Pro 2)",
-        _ => "",
-    };
-
-    println!("device type: {}{device_type}", info.device_type);
+    if let Some(model) = device_model(info.device_type) {
+        println!("device type: {} ({model})", info.device_type);
+    } else {
+        println!("device type: {}", info.device_type);
+    }
     if let Some(sku) = info.sku {
         println!("sku:         {sku}");
     } else {
@@ -428,13 +455,21 @@ async fn cmd_show_hardware(handle: ClientHandle, channel: u32) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_show_runtime(handle: ClientHandle, channel: u32) -> Result<()> {
+async fn cmd_show_runtime(handle: ClientHandle, channel: u32, json: bool) -> Result<()> {
     let mut service = MaestroService::new(handle, channel);
 
     let mut call = service.subscribe_to_runtime_info()?;
 
     let info = call.stream().next().await
         .ok_or_else(|| anyhow::anyhow!("stream terminated without item"))??;
+
+    let address = addr::address_for_channel(channel);
+    let peer_local = address.map(|a| a.source());
+    let peer_remote = address.map(|a| a.target());
+
+    if json {
+        return print_line(json::runtime(&info, peer_local, peer_remote));
+    }
 
     let bat_level_case = info.battery_info.as_ref()
         .and_then(|b| b.case.as_ref())
@@ -503,10 +538,6 @@ async fn cmd_show_runtime(handle: ClientHandle, channel: u32) -> Result<()> {
 
     println!("low-latency mode: {low_latency}");
 
-    let address = addr::address_for_channel(channel);
-    let peer_local = address.map(|a| a.source());
-    let peer_remote = address.map(|a| a.target());
-
     println!();
     println!("connection:");
     if let Some(peer) = peer_local {
@@ -521,6 +552,14 @@ async fn cmd_show_runtime(handle: ClientHandle, channel: u32) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn device_model(device_type: i32) -> Option<&'static str> {
+    match device_type {
+        4 | 5 => Some("Pixel Buds Pro"),
+        6 => Some("Pixel Buds Pro 2"),
+        _ => None,
+    }
 }
 
 fn battery_state_name(state: i32) -> &'static str {
@@ -579,45 +618,35 @@ fn print_hardware_config(config: Option<&HardwareConfig>) {
 }
 
 fn format_build_timestamp(timestamp: &str) -> String {
-    // Print anything that does not look like a unix timestamp as is.
-    match timestamp.parse::<u32>() {
-        Ok(secs) if secs >= 1_000_000_000 => format!("built {}", format_unix_time(secs.into())),
-        _ => timestamp.into(),
+    match parse_build_timestamp(timestamp) {
+        Some(secs) => format!("built {}", time::format_unix(secs)),
+        None => timestamp.into(),
     }
 }
 
+/// Parse the given build timestamp. Returns `None` if it does not look like a
+/// unix timestamp.
+fn parse_build_timestamp(timestamp: &str) -> Option<i64> {
+    timestamp.parse::<u32>().ok()
+        .filter(|secs| *secs >= 1_000_000_000)
+        .map(Into::into)
+}
+
 fn format_timestamp_ms(timestamp: i64) -> String {
-    format_unix_time(timestamp.div_euclid(1000))
+    time::format_unix(timestamp.div_euclid(1000))
 }
 
-/// Format the given unix time in seconds as UTC date and time.
-fn format_unix_time(secs: i64) -> String {
-    let days = secs.div_euclid(86400);
-    let time = secs.rem_euclid(86400);
-
-    // Convert days since 1970-01-01 to a date, with years starting in March so
-    // that leap days are at the end. See "days_from_civil" and its inverse at
-    // https://howardhinnant.github.io/date_algorithms.html.
-    let days = days + 719468;
-    let era = days.div_euclid(146097);
-    let doe = days.rem_euclid(146097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-
-    format!("{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC", time / 3600, time / 60 % 60, time % 60)
-}
-
-async fn cmd_show_battery(handle: ClientHandle, channel: u32) -> Result<()> {
+async fn cmd_show_battery(handle: ClientHandle, channel: u32, json: bool) -> Result<()> {
     let mut service = MaestroService::new(handle, channel);
 
     let mut call = service.subscribe_to_runtime_info()?;
 
     let info = call.stream().next().await
         .ok_or_else(|| anyhow::anyhow!("stream terminated without item"))??;
+
+    if json {
+        return print_line(json::battery(&info.battery_info.unwrap_or_default()));
+    }
 
     let bat_level_case = info.battery_info.as_ref()
         .and_then(|b| b.case.as_ref())
@@ -665,7 +694,7 @@ async fn cmd_show_battery(handle: ClientHandle, channel: u32) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_show_hearing(handle: ClientHandle, channel: u32) -> Result<()> {
+async fn cmd_show_hearing(handle: ClientHandle, channel: u32, json: bool) -> Result<()> {
     let mut service = DosimeterService::new(handle.clone(), channel);
 
     let mut call = service.subscribe_to_live_db()?;
@@ -678,6 +707,12 @@ async fn cmd_show_hearing(handle: ClientHandle, channel: u32) -> Result<()> {
         fetch_exposure(handle, channel, Peer::RightBtCore),
     );
 
+    let (left, right) = (left?, right?);
+
+    if json {
+        return print_line(json::hearing(&live, left.as_ref(), right.as_ref()));
+    }
+
     if let Some(db) = live.volume_db() {
         println!("volume: {db:.0} dB");
     } else {
@@ -688,7 +723,7 @@ async fn cmd_show_hearing(handle: ClientHandle, channel: u32) -> Result<()> {
 
     println!("exposure (relative to WHO recommended limit):");
 
-    for (name, summary) in [("left", left?), ("right", right?)] {
+    for (name, summary) in [("left", left), ("right", right)] {
         let daily = summary.as_ref().map(|s| s.daily_exposure());
         let weekly = summary.as_ref().map(|s| s.weekly_exposure());
 
@@ -704,12 +739,16 @@ fn format_exposure(value: Option<f32>, limit: f32) -> String {
     match value {
         Some(value) => {
             let pa2h = value * DosimeterSummary::EXPOSURE_TO_PA2H;
-            let percent = value / limit * 100.0;
+            let percent = exposure_percent(value, limit);
 
             format!("{pa2h:.6} Pa²h ({percent:.1}%)")
         },
         None => "unknown".to_string(),
     }
+}
+
+fn exposure_percent(value: f32, limit: f32) -> f32 {
+    value / limit * 100.0
 }
 
 /// Fetch the exposure summary from the given bud. Returns `None` if the bud
@@ -736,7 +775,7 @@ fn channel_for_bud(channel: u32, bud: Peer) -> Result<u32> {
 ///
 /// Note: This handles Ctrl-C by itself, as we always need to end the test and
 /// restore the normal operating mode of the buds.
-async fn cmd_test_eartip_seal(handle: ClientHandle, channel: u32, play_sound: bool) -> Result<()> {
+async fn cmd_test_eartip_seal(handle: ClientHandle, channel: u32, play_sound: bool, json: bool) -> Result<()> {
     const MODE_DELAY: Duration = Duration::from_millis(1600);
     const END_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -744,22 +783,25 @@ async fn cmd_test_eartip_seal(handle: ClientHandle, channel: u32, play_sound: bo
     let mut left = EartipFitTestService::new(handle.clone(), channel_for_bud(channel, Peer::LeftBtCore)?);
     let mut right = EartipFitTestService::new(handle, channel_for_bud(channel, Peer::RightBtCore)?);
 
-    println!("Testing eartip seal, this can take up to 40 seconds.");
+    // Only print the result to stdout when using JSON.
+    let message = |text: &str| if json { eprintln!("{text}") } else { println!("{text}") };
+
+    message("Testing eartip seal, this can take up to 40 seconds.");
 
     let sound = if play_sound {
         TestSound::play()
-            .inspect_err(|err| println!("Could not play test sound: {err:#}."))
+            .inspect_err(|err| message(&format!("Could not play test sound: {err:#}.")))
             .ok()
     } else {
         None
     };
 
     if sound.is_some() {
-        println!("Make sure that the volume is at around 50% and stay still...");
+        message("Make sure that the volume is at around 50% and stay still...");
     } else {
-        println!("Make sure that music with a lot of bass is playing at around 50% volume and stay still...");
+        message("Make sure that music with a lot of bass is playing at around 50% volume and stay still...");
     }
-    println!();
+    message("");
 
     let test = async {
         service.write_setting(SettingValue::OttsMode(1)).await?;
@@ -796,9 +838,13 @@ async fn cmd_test_eartip_seal(handle: ClientHandle, channel: u32, play_sound: bo
         .map_err(|_| anyhow::anyhow!("timed out ending test mode"))??;
 
     let Some((left, right)) = result? else {
-        println!("Test cancelled.");
+        message("Test cancelled.");
         return Ok(());
     };
+
+    if json {
+        return print_line(json::eartip_seal(&left, &right));
+    }
 
     println!("left bud:  {}", format_eartip_result(left));
     println!("right bud: {}", format_eartip_result(right));
@@ -879,42 +925,65 @@ async fn run_eartip_test(service: &mut EartipFitTestService) -> Result<EartipFit
         .map_err(|_| anyhow::anyhow!("timed out waiting for result"))?
 }
 
-fn format_eartip_result(result: Result<EartipFitTestResult>) -> String {
-    // Default values used by the official app for the Pixel Buds Pro 2.
-    const FIT_MIN: f32 = 80.0;
-    const FIT_MAX: f32 = 200.0;
-    const NOISE_MAX: f32 = 40.0;
-    const INVALID: f32 = 255.0;
+type SealResult = Result<EartipFitTestResult>;
 
+enum EartipVerdict {
+    Good,
+    NeedsAdjustment,
+    TooNoisy,
+    Invalid,
+}
+
+impl From<&EartipFitTestResult> for EartipVerdict {
+    fn from(result: &EartipFitTestResult) -> Self {
+        // Default values used by the official app for the Pixel Buds Pro 2.
+        const FIT_MIN: f32 = 80.0;
+        const FIT_MAX: f32 = 200.0;
+        const NOISE_MAX: f32 = 40.0;
+        const INVALID: f32 = 255.0;
+
+        let (fit, noise) = (result.fit_score, result.noise_score);
+
+        if fit >= INVALID || noise >= INVALID {
+            Self::Invalid
+        } else if noise > NOISE_MAX {
+            Self::TooNoisy
+        } else if fit > FIT_MIN && fit <= FIT_MAX {
+            Self::Good
+        } else {
+            Self::NeedsAdjustment
+        }
+    }
+}
+
+fn format_eartip_result(result: SealResult) -> String {
     let result = match result {
         Ok(result) => result,
         Err(err) => return format!("failed ({err})"),
     };
 
-    let (fit, noise) = (result.fit_score, result.noise_score);
-
-    let verdict = if fit >= INVALID || noise >= INVALID {
-        "no valid result"
-    } else if noise > NOISE_MAX {
-        "too noisy, try reseating the bud or a quieter environment, and run the test again"
-    } else if fit > FIT_MIN && fit <= FIT_MAX {
-        "good"
-    } else {
-        "needs adjustment, try reseating the bud or a different eartip"
+    let verdict = match EartipVerdict::from(&result) {
+        EartipVerdict::Good => "good",
+        EartipVerdict::NeedsAdjustment => "needs adjustment, try reseating the bud or a different eartip",
+        EartipVerdict::TooNoisy => "too noisy, try reseating the bud or a quieter environment, and run the test again",
+        EartipVerdict::Invalid => "no valid result",
     };
 
-    format!("{verdict} (fit: {fit:.1}, noise: {noise:.1})")
+    format!("{verdict} (fit: {:.1}, noise: {:.1})", result.fit_score, result.noise_score)
 }
 
-async fn cmd_source_show(handle: ClientHandle, channel: u32) -> Result<()> {
+async fn cmd_source_show(handle: ClientHandle, channel: u32, json: bool) -> Result<()> {
     let mut service = MultipointService::new(handle, channel);
     let mut call = service.subscribe_to_quiet_mode_status()?;
 
     let status = call.stream().next().await
         .ok_or_else(|| anyhow::anyhow!("stream terminated without item"))??;
 
-    println!("{}", if status.quiet { "other device" } else { "this device, or not playing" });
-    Ok(())
+    if json {
+        print_line(json!({ "other_device_playing": status.quiet }))
+    } else {
+        print_line(if status.quiet { "other device" } else { "this device, or not playing" })
+    }
 }
 
 async fn cmd_source_take(handle: ClientHandle, channel: u32) -> Result<()> {
@@ -1002,6 +1071,7 @@ async fn cmd_monitor_runtime<S, E>(
     dev: &bluer::Device,
     client: Client<S>,
     channel: u32,
+    json: bool,
 ) -> Result<()>
 where
     S: Sink<RpcPacket>,
@@ -1013,7 +1083,7 @@ where
     tokio::pin!(ctrl_c);
 
     // Last known state, kept across reconnects.
-    let mut state = RuntimeState::default();
+    let mut state = RuntimeState::new(json);
 
     eprintln!("Waiting for changes, press Ctrl-C to stop...");
 
@@ -1098,14 +1168,38 @@ async fn monitor_runtime(
 }
 
 /// Last reported runtime information, used to only print changes.
-#[derive(Default)]
 struct RuntimeState {
+    json: Option<Value>,
     values: Vec<(&'static str, String)>,
 }
 
 impl RuntimeState {
+    fn new(json: bool) -> Self {
+        let state = json!({ "battery": null, "in_case": null, "low_latency_mode": null, "anc": null });
+
+        Self { json: json.then_some(state), values: Vec::new() }
+    }
+
+    // Note: When using JSON, always print the full state, so that programs do
+    // not have to keep track of it.
+
     fn update_runtime(&mut self, info: &RuntimeInfo) -> Result<()> {
         // Keep the last values if the respective part is not included.
+        if let Some(state) = &mut self.json {
+            let last = state.clone();
+
+            if let Some(battery) = &info.battery_info {
+                state["battery"] = json::battery(battery);
+            }
+
+            if let Some(placement) = &info.placement {
+                state["in_case"] = json::in_case(placement);
+                state["low_latency_mode"] = json!(placement.low_latency_mode);
+            }
+
+            return if *state != last { print_line(state) } else { Ok(()) };
+        }
+
         if let Some(battery) = &info.battery_info {
             self.update("case battery", format_battery(battery.case.as_ref()))?;
             self.update("left bud battery", format_battery(battery.left.as_ref()))?;
@@ -1123,15 +1217,26 @@ impl RuntimeState {
         Ok(())
     }
 
-    fn update_anc(&mut self, state: settings::AncState) -> Result<()> {
-        self.update("anc", state.to_string())
+    fn update_anc(&mut self, anc: settings::AncState) -> Result<()> {
+        if let Some(state) = &mut self.json {
+            let anc = anc.to_json();
+
+            if state["anc"] == anc {
+                return Ok(());
+            }
+
+            state["anc"] = anc;
+            return print_line(state);
+        }
+
+        self.update("anc", anc.to_string())
     }
 
     fn update(&mut self, name: &'static str, value: impl Into<String>) -> Result<()> {
         let value = value.into();
 
         if self.set(name, &value) {
-            print_event(format_args!("{name}: {value}"))?;
+            print_line(format_args!("{name}: {value}"))?;
         }
 
         Ok(())
@@ -1156,11 +1261,11 @@ fn format_battery(battery: Option<&DeviceBatteryInfo>) -> String {
     }
 }
 
-/// Print a single line for an event.
+/// Print a single line to stdout.
 ///
 /// This is intended to be used with pipes. In contrast to `println!()`, this
 /// returns an error if the reading end has been closed, so that we can clean up.
-fn print_event(event: impl std::fmt::Display) -> Result<()> {
+fn print_line(event: impl std::fmt::Display) -> Result<()> {
     writeln!(std::io::stdout(), "{event}")
         .map_err(|err| anyhow::anyhow!("failed to write output: {err}"))
 }
@@ -1168,7 +1273,7 @@ fn print_event(event: impl std::fmt::Display) -> Result<()> {
 /// Detect and print head gestures.
 ///
 /// Note: This handles Ctrl-C by itself, as we always need to end the detection.
-async fn cmd_monitor_head_gestures(handle: ClientHandle, channel: u32) -> Result<()> {
+async fn cmd_monitor_head_gestures(handle: ClientHandle, channel: u32, json: bool) -> Result<()> {
     const END_TIMEOUT: Duration = Duration::from_secs(2);
 
     let mut service = HeadGestureService::new(handle, channel);
@@ -1177,15 +1282,24 @@ async fn cmd_monitor_head_gestures(handle: ClientHandle, channel: u32) -> Result
         service.start_detection().await?;
         let mut call = service.subscribe_to_results()?;
 
-        println!("Nod or shake your head, press Ctrl-C to stop...");
-        println!();
+        // Only print events to stdout when using JSON.
+        if json {
+            eprintln!("Nod or shake your head, press Ctrl-C to stop...");
+        } else {
+            println!("Nod or shake your head, press Ctrl-C to stop...");
+            println!();
+        }
 
         let mut stream = call.stream();
         while let Some(result) = stream.next().await {
             let result = result?;
             tracing::debug!(?result, "received head gesture result");
 
-            println!("{}", format_head_gesture(&result));
+            if json {
+                print_line(json::head_gesture(&result))?;
+            } else {
+                print_line(format_head_gesture(&result))?;
+            }
         }
 
         anyhow::bail!("detection has been stopped by the buds")
@@ -1209,6 +1323,7 @@ async fn cmd_monitor_mic_mute<S, E>(
     dev: &bluer::Device,
     client: Client<S>,
     channel: u32,
+    json: bool,
 ) -> Result<()>
 where
     S: Sink<RpcPacket>,
@@ -1222,7 +1337,7 @@ where
     // Last known state, kept across reconnects.
     let mut muted = None;
 
-    let task = monitor_mic_mute(client.handle(), channel, &mut muted, ctrl_c.as_mut());
+    let task = monitor_mic_mute(client.handle(), channel, json, &mut muted, ctrl_c.as_mut());
     let mut result = run_to_completion(client, task).await;
 
     // The buds can reset the connection at any time, e.g., when handing off
@@ -1244,7 +1359,7 @@ where
 
         eprintln!("Reconnected.");
 
-        let task = monitor_mic_mute(client.handle(), channel, &mut muted, ctrl_c.as_mut());
+        let task = monitor_mic_mute(client.handle(), channel, json, &mut muted, ctrl_c.as_mut());
         result = run_to_completion(client, task).await;
     }
 }
@@ -1252,6 +1367,7 @@ where
 async fn monitor_mic_mute(
     handle: ClientHandle,
     channel: u32,
+    json: bool,
     muted: &mut Option<bool>,
     ctrl_c: Pin<&mut impl Future<Output = std::io::Result<()>>>,
 ) -> Result<()> {
@@ -1274,7 +1390,7 @@ async fn monitor_mic_mute(
             let current = service.read_state(state::id::MicMute).await?;
 
             if current.call_controllable {
-                report_mic_mute(muted, current.muted)?;
+                report_mic_mute(json, muted, current.muted)?;
             } else {
                 service.write_state(state(true, last)).await?;
             }
@@ -1307,7 +1423,7 @@ async fn monitor_mic_mute(
             tracing::debug!(?event, "received microphone mute state");
 
             if event.call_controllable {
-                report_mic_mute(muted, event.muted)?;
+                report_mic_mute(json, muted, event.muted)?;
             } else {
                 // Changed by another device, e.g., because a call on a
                 // connected phone has ended.
@@ -1332,9 +1448,13 @@ async fn monitor_mic_mute(
 }
 
 /// Print the microphone mute state if it has changed.
-fn report_mic_mute(last: &mut Option<bool>, muted: bool) -> Result<()> {
+fn report_mic_mute(json: bool, last: &mut Option<bool>, muted: bool) -> Result<()> {
     if *last != Some(muted) {
-        print_event(if muted { "muted" } else { "unmuted" })?;
+        if json {
+            print_line(json!({ "muted": muted }))?;
+        } else {
+            print_line(if muted { "muted" } else { "unmuted" })?;
+        }
         *last = Some(muted);
     }
 
@@ -1364,17 +1484,20 @@ fn format_head_gesture(result: &HeadGestureResult) -> String {
     }
 }
 
-async fn cmd_get_setting<T>(handle: ClientHandle, channel: u32, setting: T) -> Result<()>
+async fn cmd_get_setting<T>(handle: ClientHandle, channel: u32, json: bool, name: &str, setting: T) -> Result<()>
 where
     T: Setting,
-    T::Type: std::fmt::Display,
+    T::Type: std::fmt::Display + ToJson,
 {
     let mut service = MaestroService::new(handle, channel);
 
     let value = service.read_setting(setting).await.map_err(describe_setting_error)?;
-    println!("{value}");
 
-    Ok(())
+    if json {
+        print_line(json!({ name: value.to_json() }))
+    } else {
+        print_line(value)
+    }
 }
 
 async fn cmd_set_setting(handle: ClientHandle, channel: u32, setting: SettingValue) -> Result<()> {
@@ -1384,17 +1507,20 @@ async fn cmd_set_setting(handle: ClientHandle, channel: u32, setting: SettingVal
     Ok(())
 }
 
-async fn cmd_get_state<T>(handle: ClientHandle, channel: u32, state: T) -> Result<()>
+async fn cmd_get_state<T>(handle: ClientHandle, channel: u32, json: bool, name: &str, state: T) -> Result<()>
 where
     T: State,
-    T::Type: std::fmt::Display,
+    T::Type: std::fmt::Display + ToJson,
 {
     let mut service = MaestroService::new(handle, channel);
 
     let value = service.read_state(state).await.map_err(describe_setting_error)?;
-    println!("{value}");
 
-    Ok(())
+    if json {
+        print_line(json!({ name: value.to_json() }))
+    } else {
+        print_line(value)
+    }
 }
 
 async fn cmd_set_state(handle: ClientHandle, channel: u32, state: StateValue) -> Result<()> {
@@ -1507,7 +1633,7 @@ mod test {
 
     #[test]
     fn test_runtime_state() {
-        let mut state = RuntimeState::default();
+        let mut state = RuntimeState::new(false);
 
         assert!(state.set("anc", "off"));
         assert!(!state.set("anc", "off"));
@@ -1515,15 +1641,6 @@ mod test {
         assert!(state.set("anc", "active"));
         assert!(!state.set("anc", "active"));
         assert!(!state.set("left bud", "off"));
-    }
-
-    #[test]
-    fn test_format_unix_time() {
-        assert_eq!(format_unix_time(0), "1970-01-01 00:00:00 UTC");
-        assert_eq!(format_unix_time(-1), "1969-12-31 23:59:59 UTC");
-        assert_eq!(format_unix_time(951782400), "2000-02-29 00:00:00 UTC");
-        assert_eq!(format_unix_time(1709251199), "2024-02-29 23:59:59 UTC");
-        assert_eq!(format_unix_time(1790032283), "2026-09-21 23:11:23 UTC");
     }
 
     #[test]

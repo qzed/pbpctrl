@@ -12,6 +12,15 @@ pub struct Args {
     #[arg(short, long, global=true)]
     pub device: Option<Address>,
 
+    /// Print output and errors as JSON
+    ///
+    /// Prints a single object, or one object per line for each event when using
+    /// "monitor". Errors are printed as object with an "error" field. Commands
+    /// without output do not print anything if successful. All other messages
+    /// are printed to stderr.
+    #[arg(long, global=true)]
+    pub json: bool,
+
     #[command(subcommand)]
     pub command: Command
 }

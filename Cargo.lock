@@ -965,6 +965,7 @@ dependencies = [
  "cpal",
  "futures",
  "maestro",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
