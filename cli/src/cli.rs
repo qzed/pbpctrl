@@ -41,6 +41,12 @@ pub enum Command {
         #[command(subcommand)]
         command: TestCommand
     },
+
+    /// Continuously print events until stopped via Ctrl-C
+    Monitor {
+        #[command(subcommand)]
+        command: MonitorCommand
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -60,6 +66,16 @@ pub enum TestCommand {
         #[arg(long)]
         no_sound: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MonitorCommand {
+    /// Print head gestures (nodding and shaking) as they are detected
+    ///
+    /// Put in both buds and nod or shake your head. This does not require any
+    /// incoming call or notification. The count increases with each consecutive
+    /// movement, with a full nod or shake (e.g., down and up) counting as two.
+    HeadGestures,
 }
 
 #[derive(Debug, Subcommand)]

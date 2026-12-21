@@ -279,6 +279,40 @@ service EartipFitTest {
 }
 
 
+/* -- HeadGesture Service ----------------------------------------------------------------------- */
+
+// Detects head gestures independently of any calls or notifications. Used for the tutorial in the
+// official app.
+
+message StartHeadGestureDetectionMsg {}
+
+message EndHeadGestureDetectionMsg {}
+
+message SubscribeToHeadGestureResultsMsg {}
+
+enum HeadGestureType {
+    HEAD_GESTURE_UNKNOWN = 0;
+    HEAD_GESTURE_NOD = 1;
+    HEAD_GESTURE_SHAKE = 2;
+}
+
+message HeadGestureEvent {
+    HeadGestureType gesture = 1;
+    uint32 count = 2;               // number of consecutive movements, a full nod/shake counts as two
+}
+
+message HeadGestureResult {
+    HeadGestureType gesture = 1;    // used by the official app, not set by the Pixel Buds Pro 2
+    HeadGestureEvent event = 2;     // not used by the official app, set by the Pixel Buds Pro 2
+}
+
+service HeadGesture {
+    rpc StartDetection(StartHeadGestureDetectionMsg) returns (google.protobuf.Empty) {}
+    rpc SubscribeToResults(SubscribeToHeadGestureResultsMsg) returns (stream HeadGestureResult) {}
+    rpc EndDetection(EndHeadGestureDetectionMsg) returns (google.protobuf.Empty) {}
+}
+
+
 /* -- JitterBuffer Service ---------------------------------------------------------------------- */
 
 message SetJitterBufferSizePreferenceMsg {

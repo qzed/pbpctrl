@@ -12,10 +12,10 @@ use futures::{Future, StreamExt};
 
 use maestro::protocol::{utils, addr};
 use maestro::protocol::addr::Peer;
-use maestro::protocol::types::{DosimeterSummary, EartipFitTestResult};
+use maestro::protocol::types::{DosimeterSummary, EartipFitTestResult, HeadGestureResult, HeadGestureType};
 use maestro::pwrpc::client::{Client, ClientHandle};
 use maestro::protocol::codec::Codec;
-use maestro::service::{DosimeterService, EartipFitTestService, MaestroService};
+use maestro::service::{DosimeterService, EartipFitTestService, HeadGestureService, MaestroService};
 use maestro::service::settings::{self, Setting, SettingValue};
 
 use cli::*;
@@ -75,6 +75,11 @@ async fn main() -> Result<()> {
                 }
 
                 result
+            },
+        },
+        Command::Monitor { command } => match command {
+            MonitorCommand::HeadGestures => {
+                run_to_completion(client, cmd_monitor_head_gestures(handle, channel)).await
             },
         },
         Command::Get { setting } => match setting {
@@ -725,6 +730,60 @@ fn format_eartip_result(result: Result<EartipFitTestResult>) -> String {
     };
 
     format!("{verdict} (fit: {fit:.1}, noise: {noise:.1})")
+}
+
+/// Detect and print head gestures.
+///
+/// Note: This handles Ctrl-C by itself, as we always need to end the detection.
+async fn cmd_monitor_head_gestures(handle: ClientHandle, channel: u32) -> Result<()> {
+    const END_TIMEOUT: Duration = Duration::from_secs(2);
+
+    let mut service = HeadGestureService::new(handle, channel);
+
+    let detect = async {
+        service.start_detection().await?;
+        let mut call = service.subscribe_to_results()?;
+
+        println!("Nod or shake your head, press Ctrl-C to stop...");
+        println!();
+
+        let mut stream = call.stream();
+        while let Some(result) = stream.next().await {
+            let result = result?;
+            tracing::debug!(?result, "received head gesture result");
+
+            println!("{}", format_head_gesture(&result));
+        }
+
+        anyhow::bail!("detection has been stopped by the buds")
+    };
+
+    let result = tokio::select! {
+        res = detect => res,
+        sig = tokio::signal::ctrl_c() => sig.map_err(Into::into),
+    };
+
+    // Always clean up, but prefer reporting any previous error.
+    let end = tokio::time::timeout(END_TIMEOUT, service.end_detection()).await
+        .map_err(|_| anyhow::anyhow!("timed out ending detection"))
+        .and_then(|res| res.map_err(Into::into));
+
+    result.and(end)
+}
+
+fn format_head_gesture(result: &HeadGestureResult) -> String {
+    let gesture = result.event.as_ref().map_or(result.gesture, |event| event.gesture);
+
+    let name = match HeadGestureType::try_from(gesture) {
+        Ok(HeadGestureType::HeadGestureNod) => "nod".to_owned(),
+        Ok(HeadGestureType::HeadGestureShake) => "shake".to_owned(),
+        _ => format!("unknown gesture ({gesture})"),
+    };
+
+    match &result.event {
+        Some(event) => format!("{name} (count: {})", event.count),
+        None => name,
+    }
 }
 
 async fn cmd_get_setting<T>(handle: ClientHandle, channel: u32, setting: T) -> Result<()>
