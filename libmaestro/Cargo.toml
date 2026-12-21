@@ -25,6 +25,6 @@ prost-build = "0.14.1"
 anyhow = "1.0.98"
 bluer = { version = "0.17.3", features = ["bluetoothd", "rfcomm"] }
 futures = "0.3.31"
-pretty-hex = "0.4.1"
+pretty-hex = "0.5.2"
 tokio = { version = "1.44.2", features = ["rt", "macros", "signal", "io-util", "time", "test-util"] }
 tracing-subscriber = "0.3.19"
