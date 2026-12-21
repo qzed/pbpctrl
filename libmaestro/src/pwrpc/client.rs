@@ -60,7 +60,7 @@ where
     pub async fn run(&mut self) -> Result<(), Error> {
         // Process the request queue first in case we are trying to catch some
         // early RPC responses via open() calls.
-        while let Ok(Some(request)) = self.queue_rx.try_next() {
+        while let Ok(request) = self.queue_rx.try_recv() {
             self.process_request(request).await?;
         }
 
@@ -96,11 +96,9 @@ where
         self.queue_rx.close();
 
         // Process all pending requests. Abort requests for new calls and
-        // send/forward any errors.
-        //
-        // SAFETY: try_next() can only return an error when the channel has not
-        // been closed yet.
-        while let Some(msg) = self.queue_rx.try_next().unwrap() {
+        // send/forward any errors. As the queue is closed, try_recv() returns an
+        // error once all remaining requests have been processed.
+        while let Ok(msg) = self.queue_rx.try_recv() {
             match msg {
                 CallRequest::New { sender, .. } => {
                     // Drop new requests. Instead, notify caller with status 'aborted'.
