@@ -17,6 +17,7 @@ use maestro::pwrpc::client::{Client, ClientHandle};
 use maestro::protocol::codec::Codec;
 use maestro::service::{DosimeterService, EartipFitTestService, HeadGestureService, MaestroService};
 use maestro::service::settings::{self, Setting, SettingValue};
+use maestro::service::state::{self, State, StateValue};
 
 use cli::*;
 use sound::TestSound;
@@ -143,6 +144,9 @@ async fn main() -> Result<()> {
             GetSetting::BedtimeMode => {
                 run(client, cmd_get_setting(handle, channel, settings::id::BedtimeMode)).await
             },
+            GetSetting::BedtimeModeActive => {
+                run(client, cmd_get_state(handle, channel, state::id::BedtimeMode)).await
+            },
             GetSetting::LiveTranslateAnc => {
                 run(client, cmd_get_setting(handle, channel, settings::id::LiveTranslateAnc)).await
             },
@@ -268,6 +272,10 @@ async fn main() -> Result<()> {
             SetSetting::BedtimeMode { value } => {
                 let value = SettingValue::BedtimeMode(value);
                 run(client, cmd_set_setting(handle, channel, value)).await
+            },
+            SetSetting::BedtimeModeActive { value } => {
+                let value = StateValue::BedtimeMode(value);
+                run(client, cmd_set_state(handle, channel, value)).await
             },
             SetSetting::LiveTranslateAnc { value } => {
                 let value = SettingValue::LiveTranslateAnc(value);
@@ -803,6 +811,26 @@ async fn cmd_set_setting(handle: ClientHandle, channel: u32, setting: SettingVal
     let mut service = MaestroService::new(handle, channel);
 
     service.write_setting(setting).await.map_err(describe_setting_error)?;
+    Ok(())
+}
+
+async fn cmd_get_state<T>(handle: ClientHandle, channel: u32, state: T) -> Result<()>
+where
+    T: State,
+    T::Type: std::fmt::Display,
+{
+    let mut service = MaestroService::new(handle, channel);
+
+    let value = service.read_state(state).await.map_err(describe_setting_error)?;
+    println!("{value}");
+
+    Ok(())
+}
+
+async fn cmd_set_state(handle: ClientHandle, channel: u32, state: StateValue) -> Result<()> {
+    let mut service = MaestroService::new(handle, channel);
+
+    service.write_state(state).await.map_err(describe_setting_error)?;
     Ok(())
 }
 
