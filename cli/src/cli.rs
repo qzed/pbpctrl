@@ -47,11 +47,19 @@ pub enum Command {
 pub enum TestCommand {
     /// Check the seal of the eartips
     ///
-    /// Put in both buds, start playing music at around 50% volume, and stay
-    /// still in a quiet environment while the test is running. Steady music with
-    /// a lot of bass works best. The test may fail if the music is too quiet.
-    /// Note: No audio is played by this command itself.
-    EartipSeal,
+    /// Put in both buds, make sure that they are the current audio output, set
+    /// the volume to around 50%, pause any other audio, and stay still in a
+    /// quiet environment while the test is running. This plays a bass-heavy
+    /// sound for the duration of the test, unless built without sound support.
+    ///
+    /// If no sound is played, start playing music before running the test.
+    /// Steady music with a lot of bass works best. The test may fail if the
+    /// music is too quiet.
+    EartipSeal {
+        /// Do not play the test sound (requires playing other audio instead)
+        #[arg(long)]
+        no_sound: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

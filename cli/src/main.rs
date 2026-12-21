@@ -1,6 +1,9 @@
 mod bt;
 mod cli;
 
+#[cfg_attr(not(feature = "sound"), path = "sound_stub.rs")]
+mod sound;
+
 use std::time::Duration;
 
 use anyhow::Result;
@@ -16,6 +19,7 @@ use maestro::service::{DosimeterService, EartipFitTestService, MaestroService};
 use maestro::service::settings::{self, Setting, SettingValue};
 
 use cli::*;
+use sound::TestSound;
 
 
 #[tokio::main(flavor = "current_thread")]
@@ -60,8 +64,8 @@ async fn main() -> Result<()> {
             ShowCommand::Hearing => run(client, cmd_show_hearing(handle, channel)).await,
         },
         Command::Test { command } => match command {
-            TestCommand::EartipSeal => {
-                let task = cmd_test_eartip_seal(handle, channel);
+            TestCommand::EartipSeal { no_sound } => {
+                let task = cmd_test_eartip_seal(handle, channel, !no_sound);
                 let result = run_to_completion(client, task).await;
 
                 // The buds may still be in test mode if anything went wrong,
@@ -553,7 +557,7 @@ fn channel_for_bud(channel: u32, bud: Peer) -> Result<u32> {
 ///
 /// Note: This handles Ctrl-C by itself, as we always need to end the test and
 /// restore the normal operating mode of the buds.
-async fn cmd_test_eartip_seal(handle: ClientHandle, channel: u32) -> Result<()> {
+async fn cmd_test_eartip_seal(handle: ClientHandle, channel: u32, play_sound: bool) -> Result<()> {
     const MODE_DELAY: Duration = Duration::from_millis(1600);
     const END_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -562,7 +566,20 @@ async fn cmd_test_eartip_seal(handle: ClientHandle, channel: u32) -> Result<()> 
     let mut right = EartipFitTestService::new(handle, channel_for_bud(channel, Peer::RightBtCore)?);
 
     println!("Testing eartip seal, this can take up to 40 seconds.");
-    println!("Make sure that music with a lot of bass is playing at around 50% volume and stay still...");
+
+    let sound = if play_sound {
+        TestSound::play()
+            .inspect_err(|err| println!("Could not play test sound: {err:#}."))
+            .ok()
+    } else {
+        None
+    };
+
+    if sound.is_some() {
+        println!("Make sure that the volume is at around 50% and stay still...");
+    } else {
+        println!("Make sure that music with a lot of bass is playing at around 50% volume and stay still...");
+    }
     println!();
 
     let test = async {
@@ -576,6 +593,10 @@ async fn cmd_test_eartip_seal(handle: ClientHandle, channel: u32) -> Result<()> 
         res = test => res.map(Some),
         sig = tokio::signal::ctrl_c() => sig.map(|_| None).map_err(Into::into),
     };
+
+    if let Some(sound) = sound {
+        sound.stop().await;
+    }
 
     // Always clean up. Tests that provided a result have already ended by
     // themselves. Ending the test may fail if it is not running or if the bud is

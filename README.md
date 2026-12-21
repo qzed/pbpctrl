@@ -20,13 +20,15 @@ A [`pbpctrl`](https://mpr.makedeb.org/packages/pbpctrl) package is provided via 
 
 You will need to install the following dependencies:
 
-- Ubuntu: `libdbus-1-dev pkg-config protobuf-compiler`
+- Ubuntu: `libasound2-dev libdbus-1-dev pkg-config protobuf-compiler`
 - Arch Linux: Please refer to the dependencies (`depends` and `makedepends` fields) in [this PKGBUILD](https://aur.archlinux.org/cgit/aur.git/tree/PKGBUILD?h=pbpctrl).
 
 To build install the binary via cargo, run
 ```sh
 cargo install pbpctrl --git https://github.com/qzed/pbpctrl/
 ```
+Building with sound support (used for the eartip seal check) requires ALSA.
+Use the `--no-default-features` option to build without it.
 Use the `--tag` option if you want to install a specific tag instead of the latest `main` branch.
 
 
