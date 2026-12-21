@@ -1,6 +1,6 @@
 # `pbpctrl`
 
-Control Google Pixel Buds Pro from the Linux command line. Might or might not work on other Pixel Buds devices.
+Control Google Pixel Buds Pro from the command line on Linux and macOS. Might or might not work on other Pixel Buds devices.
 
 Allows reading of battery, hardware, software, and runtime information as well as reading and changing settings (ANC state, equalizer, ...). 
 
@@ -23,12 +23,13 @@ You will need to install the following dependencies:
 - Ubuntu: `libasound2-dev libdbus-1-dev pkg-config protobuf-compiler`
 - Fedora: `alsa-lib-devel dbus-devel gcc pkgconf-pkg-config protobuf-compiler protobuf-devel`
 - Arch Linux: Please refer to the dependencies (`depends` and `makedepends` fields) in [this PKGBUILD](https://aur.archlinux.org/cgit/aur.git/tree/PKGBUILD?h=pbpctrl).
+- macOS: `protobuf` (e.g. via Homebrew: `brew install protobuf`)
 
 To build install the binary via cargo, run
 ```sh
 cargo install pbpctrl --git https://github.com/qzed/pbpctrl/
 ```
-Building with sound support (used for the eartip seal check) requires ALSA.
+Building with sound support (used for the eartip seal check) requires ALSA on Linux.
 Use the `--no-default-features` option to build without it.
 Use the `--tag` option if you want to install a specific tag instead of the latest `main` branch.
 
@@ -37,6 +38,10 @@ Use the `--tag` option if you want to install a specific tag instead of the late
 
 Pair and connect your Pixel Buds Pro before use.
 Run `pbpctrl help` for more information.
+
+On macOS, the terminal app you run `pbpctrl` from needs permission to use Bluetooth.
+macOS asks for this when you first run it.
+You can change this later in System Settings under Privacy & Security → Bluetooth.
 
 
 ## Scripting
@@ -81,7 +86,7 @@ This requires the `tap-to-mute` setting to be enabled (`pbpctrl set tap-to-mute 
 ## Notes on Battery Information
 
 The Pixel Buds Pro support basic battery information via the AVCPR standard.
-Support for this is still experimental in BlueZ and needs to be enabled manually by editing `/etc/bluetooth/main.conf` and setting
+On Linux, support for this is still experimental in BlueZ and needs to be enabled manually by editing `/etc/bluetooth/main.conf` and setting
 ```
 [General]
 Experimental = true

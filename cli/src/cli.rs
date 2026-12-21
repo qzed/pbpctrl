@@ -1,4 +1,4 @@
-use bluer::Address;
+use rfcomm::Address;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use maestro::service::settings;

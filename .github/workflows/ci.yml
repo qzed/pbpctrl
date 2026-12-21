@@ -18,15 +18,25 @@ env:
 jobs:
   lint:
     name: Clippy
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
     steps:
     - name: Checkout code
       uses: actions/checkout@v3
 
-    - name: Install dependencies
+    - name: Install dependencies (Linux)
+      if: runner.os == 'Linux'
       run: |
         sudo apt-get -y update
         sudo apt-get -y install libasound2-dev libdbus-1-dev protobuf-compiler
+
+    - name: Install dependencies (macOS)
+      if: runner.os == 'macOS'
+      run: brew install protobuf
 
     - name: Install rust
       run: |
@@ -38,20 +48,26 @@ jobs:
 
   test:
     name: Test
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
 
     strategy:
       matrix:
+        os: [ubuntu-latest, macos-latest]
         toolchain: [stable, nightly]
 
     steps:
     - name: Checkout code
       uses: actions/checkout@v3
 
-    - name: Install dependencies
+    - name: Install dependencies (Linux)
+      if: runner.os == 'Linux'
       run: |
         sudo apt-get -y update
         sudo apt-get -y install libasound2-dev libdbus-1-dev protobuf-compiler
+
+    - name: Install dependencies (macOS)
+      if: runner.os == 'macOS'
+      run: brew install protobuf
 
     - name: Install rust
       run: rustup update ${{ matrix.toolchain }} && rustup default ${{ matrix.toolchain }}

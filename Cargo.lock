@@ -380,6 +380,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags",
+ "block2",
+ "libc",
  "objc2",
 ]
 
@@ -543,11 +545,12 @@ dependencies = [
 name = "gfps"
 version = "0.1.3"
 dependencies = [
- "bluer",
+ "anyhow",
  "bytes",
  "futures",
  "num_enum",
  "pretty-hex",
+ "rfcomm",
  "smallvec",
  "tokio",
  "tokio-util",
@@ -737,12 +740,12 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "arrayvec",
- "bluer",
  "bytes",
  "futures",
  "num_enum",
  "prost",
  "prost-build",
+ "rfcomm",
  "tokio",
  "tokio-util",
  "tracing",
@@ -924,6 +927,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-core-bluetooth"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79b30b9eacc37434a61377866f68b27acef9fa5496f25cc9ca8b2549032e0394"
+dependencies = [
+ "objc2",
+ "objc2-foundation",
+]
+
+[[package]]
 name = "objc2-core-foundation"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -956,6 +969,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-io-bluetooth"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "558b52e7b77f6a68e1e2cc700ff2266779ede47bacb260a33d363b9a623cc761"
+dependencies = [
+ "libc",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-foundation",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -972,12 +997,12 @@ name = "pbpctrl"
 version = "0.1.9"
 dependencies = [
  "anyhow",
- "bluer",
  "clap",
  "clap_complete",
  "cpal",
  "futures",
  "maestro",
+ "rfcomm",
  "serde_json",
  "tokio",
  "tracing",
@@ -1155,6 +1180,25 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "rfcomm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bluer",
+ "dispatch2",
+ "futures",
+ "objc2",
+ "objc2-core-bluetooth",
+ "objc2-core-foundation",
+ "objc2-foundation",
+ "objc2-io-bluetooth",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
 
 [[package]]
 name = "rustc_version"

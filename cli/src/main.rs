@@ -45,8 +45,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     // Print log messages to stderr, so that the output can be used with pipes.
     let filter = std::env::var("RUST_LOG").ok()
         .and_then(|filter| filter.parse().ok())
@@ -60,7 +59,7 @@ async fn main() -> ExitCode {
     let args = Args::parse();
     let json = args.json;
 
-    let Err(err) = run_command(args).await else {
+    let Err(err) = rfcomm::run(move || run_command(args)) else {
         return ExitCode::SUCCESS;
     };
 
@@ -76,21 +75,30 @@ async fn run_command(args: Args) -> Result<()> {
     let json = args.json;
 
     // set up session
-    let session = bluer::Session::new().await?;
-    let adapter = session.default_adapter().await?;
+    let session = rfcomm::Session::new().await?;
 
     // set up device
     let dev = if let Some(address) = args.device {
         tracing::debug!("using provided address: {}", address);
-        adapter.device(address)?
+        session.device(address)?
     } else {
         tracing::debug!("no device specified, searching for compatible one");
-        bt::find_maestro_device(&adapter).await?
+        bt::find_maestro_device(&session).await?
     };
 
     // set up profile
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, bt::connect_maestro_rfcomm(&session, &dev)).await
-        .map_err(|_| anyhow::anyhow!("timed out connecting to the buds, try reconnecting them"))??;
+    let stream = tokio::select! {
+        stream = tokio::time::timeout(CONNECT_TIMEOUT, dev.connect(maestro::UUID)) => {
+            stream.map_err(|_| anyhow::anyhow!("timed out connecting to the buds, try reconnecting them"))??
+        },
+        // Stop connecting properly instead of being terminated. On macOS, the
+        // latter may block the connection for all programs until the buds
+        // disconnect.
+        sig = tokio::signal::ctrl_c() => {
+            sig?;
+            anyhow::bail!("interrupted while connecting");
+        },
+    };
 
     // set up codec
     let codec = Codec::new();
@@ -129,7 +137,7 @@ async fn run_command(args: Args) -> Result<()> {
                 // The buds may still be in test mode if anything went wrong,
                 // e.g., if the connection has been lost.
                 if result.is_err() {
-                    reset_test_mode(&session, &dev).await;
+                    reset_test_mode(&dev).await;
                 }
 
                 result
@@ -137,13 +145,13 @@ async fn run_command(args: Args) -> Result<()> {
         },
         Command::Monitor { command } => match command {
             MonitorCommand::Runtime => {
-                cmd_monitor_runtime(&session, &dev, client, channel, json).await
+                cmd_monitor_runtime(&dev, client, channel, json).await
             },
             MonitorCommand::HeadGestures => {
                 run_to_completion(client, cmd_monitor_head_gestures(handle, channel, json)).await
             },
             MonitorCommand::MicMute => {
-                cmd_monitor_mic_mute(&session, &dev, client, channel, json).await
+                cmd_monitor_mic_mute(&dev, client, channel, json).await
             },
         },
         Command::Get { setting } => match setting {
@@ -866,7 +874,7 @@ async fn cmd_test_eartip_seal(handle: ClientHandle, channel: u32, play_sound: bo
 }
 
 /// Reconnect and switch the buds back to their normal operating mode.
-async fn reset_test_mode(session: &bluer::Session, dev: &bluer::Device) {
+async fn reset_test_mode(dev: &rfcomm::Device) {
     const MAX_TRIES: u32 = 3;
     const RETRY_DELAY: Duration = Duration::from_secs(3);
     const TIMEOUT: Duration = Duration::from_secs(10);
@@ -879,7 +887,7 @@ async fn reset_test_mode(session: &bluer::Session, dev: &bluer::Device) {
             // after a connection has been reset.
             tokio::time::sleep(RETRY_DELAY).await;
 
-            match tokio::time::timeout(TIMEOUT, try_reset_test_mode(session, dev)).await {
+            match tokio::time::timeout(TIMEOUT, try_reset_test_mode(dev)).await {
                 Ok(Ok(())) => return true,
                 Ok(Err(err)) => tracing::warn!("failed to end test mode ({i}/{MAX_TRIES}): {err:#}"),
                 Err(_) => tracing::warn!("failed to end test mode ({i}/{MAX_TRIES}): timed out"),
@@ -901,8 +909,8 @@ async fn reset_test_mode(session: &bluer::Session, dev: &bluer::Device) {
     }
 }
 
-async fn try_reset_test_mode(session: &bluer::Session, dev: &bluer::Device) -> Result<()> {
-    let stream = bt::connect_maestro_rfcomm(session, dev).await?;
+async fn try_reset_test_mode(dev: &rfcomm::Device) -> Result<()> {
+    let stream = dev.connect(maestro::UUID).await?;
     let mut client = Client::new(Codec::new().wrap(stream));
     let handle = client.handle();
     let channel = utils::resolve_channel(&mut client).await?;
@@ -1048,10 +1056,7 @@ where
 /// Reconnect to the device after the connection has been lost.
 ///
 /// Returns the new client and its channel.
-async fn reconnect(
-    session: &bluer::Session,
-    dev: &bluer::Device,
-) -> Result<(Client<impl MaestroStream>, u32)> {
+async fn reconnect(dev: &rfcomm::Device) -> Result<(Client<impl MaestroStream>, u32)> {
     const MAX_TRIES: u32 = 20;
     const RETRY_DELAY: Duration = Duration::from_secs(3);
     const TIMEOUT: Duration = Duration::from_secs(10);
@@ -1062,7 +1067,7 @@ async fn reconnect(
         tokio::time::sleep(RETRY_DELAY).await;
 
         let connect = async {
-            let stream = bt::connect_maestro_rfcomm(session, dev).await?;
+            let stream = dev.connect(maestro::UUID).await?;
             let mut client = Client::new(Codec::new().wrap(stream));
             let channel = utils::resolve_channel(&mut client).await?;
             anyhow::Ok((client, channel))
@@ -1080,8 +1085,7 @@ async fn reconnect(
 
 /// Print runtime information whenever it changes.
 async fn cmd_monitor_runtime<S, E>(
-    session: &bluer::Session,
-    dev: &bluer::Device,
+    dev: &rfcomm::Device,
     client: Client<S>,
     channel: u32,
     json: bool,
@@ -1115,7 +1119,7 @@ where
         }
 
         let (client, channel) = tokio::select! {
-            res = reconnect(session, dev) => res?,
+            res = reconnect(dev) => res?,
             sig = ctrl_c.as_mut() => return sig.map_err(Into::into),
         };
 
@@ -1332,8 +1336,7 @@ async fn cmd_monitor_head_gestures(handle: ClientHandle, channel: u32, json: boo
 }
 
 async fn cmd_monitor_mic_mute<S, E>(
-    session: &bluer::Session,
-    dev: &bluer::Device,
+    dev: &rfcomm::Device,
     client: Client<S>,
     channel: u32,
     json: bool,
@@ -1366,7 +1369,7 @@ where
         }
 
         let (client, channel) = tokio::select! {
-            res = reconnect(session, dev) => res.context("taps are no longer reported")?,
+            res = reconnect(dev) => res.context("taps are no longer reported")?,
             sig = ctrl_c.as_mut() => return sig.map_err(Into::into),
         };
 

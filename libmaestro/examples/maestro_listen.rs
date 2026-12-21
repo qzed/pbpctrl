@@ -7,7 +7,7 @@ mod common;
 
 use std::str::FromStr;
 
-use bluer::{Address, Session};
+use rfcomm::{Address, Session};
 use futures::StreamExt;
 
 use maestro::protocol::codec::Codec;
@@ -16,8 +16,11 @@ use maestro::pwrpc::client::{Client, ClientHandle};
 use maestro::service::{MaestroService, DosimeterService};
 
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), anyhow::Error> {
+fn main() -> Result<(), anyhow::Error> {
+    rfcomm::run(run)
+}
+
+async fn run() -> Result<(), anyhow::Error> {
     tracing_subscriber::fmt::init();
 
     // handle command line arguments
@@ -26,28 +29,17 @@ async fn main() -> Result<(), anyhow::Error> {
 
     // set up session
     let session = Session::new().await?;
-    let adapter = session.default_adapter().await?;
-
-    println!("Using adapter '{}'", adapter.name());
 
     // get device
-    let dev = adapter.device(addr)?;
-    let uuids = {
-        let mut uuids = Vec::from_iter(dev.uuids().await?
-            .unwrap_or_default()
-            .into_iter());
-
-        uuids.sort_unstable();
-        uuids
-    };
+    let dev = session.device(addr)?;
+    let info = dev.info().await?;
 
     println!("Found device:");
-    println!("  alias:     {}", dev.alias().await?);
+    println!("  name:      {}", info.name.as_deref().unwrap_or("unknown"));
     println!("  address:   {}", dev.address());
-    println!("  paired:    {}", dev.is_paired().await?);
-    println!("  connected: {}", dev.is_connected().await?);
+    println!("  connected: {}", info.connected);
     println!("  UUIDs:");
-    for uuid in uuids {
+    for uuid in info.services {
         println!("    {}", uuid);
     }
     println!();
@@ -55,7 +47,7 @@ async fn main() -> Result<(), anyhow::Error> {
     // try to reconnect if connection is reset
     loop {
         println!("Connecting to Maestro profile");
-        let stream = common::connect_maestro_rfcomm(&session, &dev).await?;
+        let stream = dev.connect(maestro::UUID).await?;
 
         println!("Profile connected");
 
@@ -83,17 +75,14 @@ async fn main() -> Result<(), anyhow::Error> {
                     Err(e) => {
                         tracing::error!("client task terminated with error");
 
-                        let cause = e.root_cause();
-                        if let Some(cause) = cause.downcast_ref::<std::io::Error>() {
-                            if cause.raw_os_error() == Some(104) {
-                                // The Pixel Buds Pro can hand off processing between each
-                                // other. On a switch, the connection is reset. Wait a bit
-                                // and then try to reconnect.
-                                println!();
-                                println!("Connection reset. Attempting to reconnect...");
-                                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                                continue;
-                            }
+                        if is_connection_lost(&e) {
+                            // The Pixel Buds Pro can hand off processing between each
+                            // other. On a switch, the connection is reset (Linux) or
+                            // closed (macOS). Wait a bit and then try to reconnect.
+                            println!();
+                            println!("Connection closed. Attempting to reconnect...");
+                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                            continue;
                         }
 
                         return Err(e);
@@ -114,6 +103,17 @@ async fn main() -> Result<(), anyhow::Error> {
             },
         }
     }
+}
+
+fn is_connection_lost(err: &anyhow::Error) -> bool {
+    let is_reset = err.chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|cause| cause.kind() == std::io::ErrorKind::ConnectionReset);
+
+    let is_closed = err.downcast_ref::<maestro::pwrpc::Error>()
+        .is_some_and(|err| err.code() == maestro::pwrpc::Status::Aborted);
+
+    is_reset || is_closed
 }
 
 async fn run_listener(handle: ClientHandle, channel: u32) -> anyhow::Result<()> {
