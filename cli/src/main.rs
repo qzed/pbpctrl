@@ -4,6 +4,8 @@ mod cli;
 #[cfg_attr(not(feature = "sound"), path = "sound_stub.rs")]
 mod sound;
 
+use std::io::Write;
+use std::pin::Pin;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -15,12 +17,14 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 use maestro::protocol::{utils, addr};
 use maestro::protocol::addr::Peer;
-use maestro::protocol::types::{DosimeterSummary, EartipFitTestResult, HeadGestureResult, HeadGestureType};
+use maestro::protocol::types::{
+    settings_rsp, DosimeterSummary, EartipFitTestResult, HeadGestureResult, HeadGestureType,
+};
 use maestro::pwrpc::client::{Client, ClientHandle};
 use maestro::protocol::codec::Codec;
 use maestro::service::{DosimeterService, EartipFitTestService, HeadGestureService, MaestroService};
 use maestro::service::settings::{self, Setting, SettingValue};
-use maestro::service::state::{self, State, StateValue};
+use maestro::service::state::{self, MicMuteReason, MicMuteState, State, StateValue};
 
 use cli::*;
 use sound::TestSound;
@@ -92,6 +96,9 @@ async fn main() -> Result<()> {
         Command::Monitor { command } => match command {
             MonitorCommand::HeadGestures => {
                 run_to_completion(client, cmd_monitor_head_gestures(handle, channel)).await
+            },
+            MonitorCommand::MicMute => {
+                cmd_monitor_mic_mute(&session, &dev, client, channel).await
             },
         },
         Command::Get { setting } => match setting {
@@ -788,6 +795,182 @@ async fn cmd_monitor_head_gestures(handle: ClientHandle, channel: u32) -> Result
         .and_then(|res| res.map_err(Into::into));
 
     result.and(end)
+}
+
+async fn cmd_monitor_mic_mute<S, E>(
+    session: &bluer::Session,
+    dev: &bluer::Device,
+    client: Client<S>,
+    channel: u32,
+) -> Result<()>
+where
+    S: futures::Sink<maestro::pwrpc::types::RpcPacket>,
+    S: futures::Stream<Item = Result<maestro::pwrpc::types::RpcPacket, E>> + Unpin,
+    maestro::pwrpc::Error: From<E>,
+    maestro::pwrpc::Error: From<S::Error>,
+{
+    const MAX_TRIES: u32 = 20;
+    const RETRY_DELAY: Duration = Duration::from_secs(3);
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+
+    // Last known state, kept across reconnects.
+    let mut muted = None;
+
+    let task = monitor_mic_mute(client.handle(), channel, &mut muted, ctrl_c.as_mut());
+    let mut result = run_to_completion(client, task).await;
+
+    // The buds can reset the connection at any time, e.g., when handing off
+    // processing between each other. Missing a tap due to that could leave the
+    // microphone unmuted unexpectedly, so try to reconnect.
+    loop {
+        match result {
+            Err(err) if is_connection_error(&err) => {
+                tracing::debug!("connection lost: {err:#}");
+                eprintln!("Connection lost, taps are not reported until reconnected...");
+            },
+            result => return result,
+        }
+
+        let reconnect = async {
+            for i in 1..=MAX_TRIES {
+                // The buds tend to refuse new connections for a couple of
+                // seconds after a connection has been reset.
+                tokio::time::sleep(RETRY_DELAY).await;
+
+                let connect = async {
+                    let stream = bt::connect_maestro_rfcomm(session, dev).await?;
+                    let mut client = Client::new(Codec::new().wrap(stream));
+                    let channel = utils::resolve_channel(&mut client).await?;
+                    anyhow::Ok((client, channel))
+                };
+
+                match tokio::time::timeout(TIMEOUT, connect).await {
+                    Ok(Ok(connection)) => return Ok(connection),
+                    Ok(Err(err)) => tracing::debug!("failed to reconnect ({i}/{MAX_TRIES}): {err:#}"),
+                    Err(_) => tracing::debug!("failed to reconnect ({i}/{MAX_TRIES}): timed out"),
+                }
+            }
+
+            anyhow::bail!("failed to reconnect, taps are no longer reported")
+        };
+
+        let (client, channel) = tokio::select! {
+            res = reconnect => res?,
+            sig = ctrl_c.as_mut() => return sig.map_err(Into::into),
+        };
+
+        eprintln!("Reconnected.");
+
+        let task = monitor_mic_mute(client.handle(), channel, &mut muted, ctrl_c.as_mut());
+        result = run_to_completion(client, task).await;
+    }
+}
+
+async fn monitor_mic_mute(
+    handle: ClientHandle,
+    channel: u32,
+    muted: &mut Option<bool>,
+    ctrl_c: Pin<&mut impl Future<Output = std::io::Result<()>>>,
+) -> Result<()> {
+    const END_TIMEOUT: Duration = Duration::from_secs(2);
+
+    let state = |call_controllable, muted| {
+        StateValue::MicMute(MicMuteState { call_controllable, muted, reason: MicMuteReason::App })
+    };
+
+    let mut service = MaestroService::new(handle.clone(), channel);
+
+    let monitor = async {
+        let mut service = MaestroService::new(handle, channel);
+        let mut events = service.clone();
+        let mut call = events.subscribe_to_settings_changes()?;
+
+        if let Some(last) = *muted {
+            // The buds keep their state when the connection is lost. If so,
+            // use that, as there may have been taps while disconnected.
+            let current = service.read_state(state::id::MicMute).await?;
+
+            if current.call_controllable {
+                report_mic_mute(muted, current.muted)?;
+            } else {
+                service.write_state(state(true, last)).await?;
+            }
+        } else {
+            let enabled = service.read_setting(settings::id::TapToMute).await
+                .map_err(describe_setting_error)?;
+
+            if !enabled {
+                eprintln!("Tap to mute is disabled, use 'pbpctrl set tap-to-mute true' to enable it.");
+            }
+
+            // The buds only report taps if they know that the call can be
+            // muted.
+            service.write_state(state(true, false)).await?;
+            *muted = Some(false);
+
+            eprintln!("Tap a bud to mute or unmute, press Ctrl-C to stop...");
+        }
+
+        let mut stream = call.stream();
+        while let Some(event) = stream.next().await {
+            let Some(settings_rsp::ValueOneof::TransientState(event)) = event?.value_oneof else {
+                continue;
+            };
+
+            let Some(StateValue::MicMute(event)) = event.value_oneof.map(Into::into) else {
+                continue;
+            };
+
+            tracing::debug!(?event, "received microphone mute state");
+
+            if event.call_controllable {
+                report_mic_mute(muted, event.muted)?;
+            } else {
+                // Changed by another device, e.g., because a call on a
+                // connected phone has ended.
+                service.write_state(state(true, muted.unwrap_or(false))).await?;
+            }
+        }
+
+        Err(maestro::pwrpc::Error::aborted("the buds stopped reporting changes").into())
+    };
+
+    let result = tokio::select! {
+        res = monitor => res,
+        sig = ctrl_c => sig.map_err(Into::into),
+    };
+
+    // Always clean up, but prefer reporting any previous error.
+    let end = tokio::time::timeout(END_TIMEOUT, service.write_state(state(false, false))).await
+        .map_err(|_| anyhow::anyhow!("timed out resetting the microphone mute state"))
+        .and_then(|res| res.map_err(Into::into));
+
+    result.and(end)
+}
+
+/// Print the microphone mute state if it has changed.
+fn report_mic_mute(last: &mut Option<bool>, muted: bool) -> Result<()> {
+    if *last != Some(muted) {
+        // This is intended to be used with pipes. Handle errors so that we can
+        // clean up if the reading end has been closed.
+        writeln!(std::io::stdout(), "{}", if muted { "muted" } else { "unmuted" })
+            .map_err(|err| anyhow::anyhow!("failed to write output: {err}"))?;
+
+        *last = Some(muted);
+    }
+
+    Ok(())
+}
+
+fn is_connection_error(err: &anyhow::Error) -> bool {
+    use maestro::pwrpc::{Error, Status};
+
+    err.chain().any(|cause| cause.is::<std::io::Error>())
+        || err.downcast_ref::<Error>()
+            .is_some_and(|err| matches!(err.code(), Status::Aborted | Status::Unavailable))
 }
 
 fn format_head_gesture(result: &HeadGestureResult) -> String {

@@ -76,6 +76,17 @@ pub enum MonitorCommand {
     /// incoming call or notification. The count increases with each consecutive
     /// movement, with a full nod or shake (e.g., down and up) counting as two.
     HeadGestures,
+
+    /// Print microphone mute changes made by tapping a bud during a call
+    ///
+    /// Prints "muted" or "unmuted" on each change, starting out as unmuted.
+    /// Requires the tap-to-mute setting to be enabled. All other messages are
+    /// printed to stderr.
+    ///
+    /// Note: The buds only report the tap and do not mute the microphone by
+    /// themselves. See the README for an example on how to do this. Only run
+    /// this command during calls.
+    MicMute,
 }
 
 #[derive(Debug, Subcommand)]

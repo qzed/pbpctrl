@@ -39,6 +39,23 @@ Pair and connect your Pixel Buds Pro before use.
 Run `pbpctrl help` for more information.
 
 
+## Tap to Mute
+
+On Pixel phones, tapping a bud during a call mutes the microphone.
+The buds only report the tap, muting has to be done by the connected device.
+Use `pbpctrl monitor mic-mute` during a call to get these reports, for example to mute the default microphone via PulseAudio or PipeWire:
+```sh
+pbpctrl monitor mic-mute | while read -r state; do
+    case "$state" in
+        muted) pactl set-source-mute @DEFAULT_SOURCE@ 1 ;;
+        unmuted) pactl set-source-mute @DEFAULT_SOURCE@ 0 ;;
+    esac
+done
+```
+Note that call apps may still show you as unmuted, and that the microphone stays muted if you stop this while muted.
+This requires the `tap-to-mute` setting to be enabled (`pbpctrl set tap-to-mute true`).
+
+
 ## Notes on Battery Information
 
 The Pixel Buds Pro support basic battery information via the AVCPR standard.
