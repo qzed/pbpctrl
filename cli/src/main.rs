@@ -734,7 +734,7 @@ where
 {
     let mut service = MaestroService::new(handle, channel);
 
-    let value = service.read_setting(setting).await?;
+    let value = service.read_setting(setting).await.map_err(describe_setting_error)?;
     println!("{value}");
 
     Ok(())
@@ -743,8 +743,22 @@ where
 async fn cmd_set_setting(handle: ClientHandle, channel: u32, setting: SettingValue) -> Result<()> {
     let mut service = MaestroService::new(handle, channel);
 
-    service.write_setting(setting).await?;
+    service.write_setting(setting).await.map_err(describe_setting_error)?;
     Ok(())
+}
+
+/// Add a description for errors caused by accessing unsupported settings.
+///
+/// The buds respond with status "unknown" if they do not know a setting.
+fn describe_setting_error(err: maestro::pwrpc::Error) -> anyhow::Error {
+    let unsupported = err.code() == maestro::pwrpc::Status::Unknown;
+    let err = anyhow::Error::from(err);
+
+    if unsupported {
+        err.context("this setting does not seem to be supported by your device")
+    } else {
+        err
+    }
 }
 
 async fn cmd_anc_cycle(handle: ClientHandle, channel: u32, forward: bool) -> Result<()> {
