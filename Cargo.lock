@@ -741,7 +741,6 @@ dependencies = [
  "bytes",
  "futures",
  "num_enum",
- "pretty-hex",
  "prost",
  "prost-build",
  "tokio",
