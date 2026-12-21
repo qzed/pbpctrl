@@ -30,6 +30,7 @@ pub enum SettingId {
     CaseSounds = 27,
     BudReturnSound = 28,
     HeadGestures = 29,
+    TapToMute = 38,
 
     #[num_enum(catch_all)]
     Unknown(i32),
@@ -58,6 +59,7 @@ pub enum SettingValue {
     CaseSounds(bool),
     BudReturnSound(bool),
     HeadGestures(HeadGestureState),
+    TapToMute(bool),
 }
 
 impl SettingValue {
@@ -83,6 +85,7 @@ impl SettingValue {
             SettingValue::CaseSounds(_) => SettingId::CaseSounds,
             SettingValue::BudReturnSound(_) => SettingId::BudReturnSound,
             SettingValue::HeadGestures(_) => SettingId::HeadGestures,
+            SettingValue::TapToMute(_) => SettingId::TapToMute,
         }
     }
 }
@@ -112,6 +115,7 @@ impl From<types::setting_value::ValueOneof> for SettingValue {
             ValueOneof::CaseSounds(x) => SettingValue::CaseSounds(x),
             ValueOneof::BudReturnSound(x) => SettingValue::BudReturnSound(x),
             ValueOneof::HeadGestures(x) => SettingValue::HeadGestures(HeadGestureState::from_primitive(x)),
+            ValueOneof::TapToMute(x) => SettingValue::TapToMute(x),
         }
     }
 }
@@ -141,6 +145,7 @@ impl From<SettingValue> for types::setting_value::ValueOneof {
             SettingValue::CaseSounds(x) => ValueOneof::CaseSounds(x),
             SettingValue::BudReturnSound(x) => ValueOneof::BudReturnSound(x),
             SettingValue::HeadGestures(x) => ValueOneof::HeadGestures(x.into()),
+            SettingValue::TapToMute(x) => ValueOneof::TapToMute(x),
         }
     }
 }
@@ -607,6 +612,7 @@ pub mod id {
     pub struct CaseSounds;
     pub struct BudReturnSound;
     pub struct HeadGestures;
+    pub struct TapToMute;
 
     impl Setting for AutoOtaEnable {
         type Type = bool;
@@ -903,6 +909,21 @@ pub mod id {
         fn from_var(var: SettingValue) -> Option<Self::Type> {
             match var {
                 SettingValue::HeadGestures(x) => Some(x),
+                _ => None,
+            }
+        }
+    }
+
+    impl Setting for TapToMute {
+        type Type = bool;
+
+        fn id(&self) -> SettingId {
+            SettingId::TapToMute
+        }
+
+        fn from_var(var: SettingValue) -> Option<Self::Type> {
+            match var {
+                SettingValue::TapToMute(x) => Some(x),
                 _ => None,
             }
         }

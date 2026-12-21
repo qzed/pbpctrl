@@ -117,6 +117,9 @@ async fn main() -> Result<()> {
             GetSetting::HeadGestures => {
                 run(client, cmd_get_setting(handle, channel, settings::id::HeadGestures)).await
             },
+            GetSetting::TapToMute => {
+                run(client, cmd_get_setting(handle, channel, settings::id::TapToMute)).await
+            },
         },
         Command::Set { setting } => match setting {
             SetSetting::AutoOta { value } => {
@@ -231,6 +234,10 @@ async fn main() -> Result<()> {
             },
             SetSetting::HeadGestures { value } => {
                 let value = SettingValue::HeadGestures(value.into());
+                run(client, cmd_set_setting(handle, channel, value)).await
+            },
+            SetSetting::TapToMute { value } => {
+                let value = SettingValue::TapToMute(value);
                 run(client, cmd_set_setting(handle, channel, value)).await
             },
         },

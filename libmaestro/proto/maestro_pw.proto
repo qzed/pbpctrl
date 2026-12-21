@@ -143,6 +143,7 @@ message SettingValue {
         bool case_sounds = 27;                  // sounds for charging status, battery level, etc.
         bool bud_return_sound = 28;             // played when returning a bud to the case
         int32 head_gestures = 29;               // 1: disabled, 2: enabled
+        bool tap_to_mute = 38;                  // tap to mute/unmute microphone during calls
     }
 }
 

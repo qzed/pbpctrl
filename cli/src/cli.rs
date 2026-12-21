@@ -114,6 +114,9 @@ pub enum GetSetting {
 
     /// Get head gesture state (enabled/disabled)
     HeadGestures,
+
+    /// Get tap-to-mute state (enabled/disabled)
+    TapToMute,
 }
 
 #[derive(Debug, Subcommand)]
@@ -303,6 +306,17 @@ pub enum SetSetting {
     /// shaking your head.
     HeadGestures {
         /// Whether to enable or disable head gestures
+        #[arg(action=clap::ArgAction::Set)]
+        value: bool,
+    },
+
+    /// Enable/disable tap-to-mute
+    ///
+    /// If enabled, a single tap on either bud mutes or unmutes the microphone
+    /// during a call. Note: This also needs to be supported by the connected
+    /// device and the app used for the call.
+    TapToMute {
+        /// Whether to enable or disable tap-to-mute
         #[arg(action=clap::ArgAction::Set)]
         value: bool,
     },

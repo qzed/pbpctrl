@@ -150,6 +150,9 @@ async fn read_settings(handle: ClientHandle, channel: u32) -> anyhow::Result<()>
     let value = service.read_setting(settings::id::HeadGestures).await?;
     println!("  Head gestures:                       {}", value);
 
+    let value = service.read_setting(settings::id::TapToMute).await?;
+    println!("  Tap to mute:                         {}", value);
+
     // read settings via variant
     println!();
     println!("Read via variants:");
