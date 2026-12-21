@@ -719,7 +719,7 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
 name = "maestro"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "arrayvec",
@@ -956,7 +956,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "pbpctrl"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "bluer",
