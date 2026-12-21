@@ -290,11 +290,14 @@ service Maestro {
 /* -- Multipoint Service ------------------------------------------------------------------------ */
 
 message QuietModeStatusEvent {
-    int32 source = 1;
+    bool quiet = 1;             // true if audio is currently played from another host
 }
 
+// Always use the address of this host. Sending the address of another host has caused the buds to
+// drop the connection to this one.
 message ForceMultipointSwitchMsg {
-    // TODO
+    int32 host = 1;             // address of the sending host: 10 for Maestro A, 13 for Maestro B
+    bool allow_switching = 2;   // false: switch to this host (and presumably stay there), true: reset
 }
 
 service Multipoint {
