@@ -165,7 +165,10 @@ async fn run_listener_settings(mut service: MaestroService) -> anyhow::Result<()
 async fn run_listener_dosimeter(mut service: DosimeterService) -> anyhow::Result<()> {
     let mut call = service.subscribe_to_live_db()?;
     while let Some(msg) = call.stream().next().await {
-        println!("volume: {:#?} dB", (msg.unwrap().intensity.log10() * 10.0).round());
+        match msg?.volume_db() {
+            Some(db) => println!("volume: {db:.0} dB"),
+            None => println!("volume: silent"),
+        }
     }
 
     Ok(())

@@ -50,6 +50,9 @@ pub enum ShowCommand {
 
     /// Show battery status.
     Battery,
+
+    /// Show hearing wellness information (current volume and sound exposure).
+    Hearing,
 }
 
 #[derive(Debug, Subcommand)]

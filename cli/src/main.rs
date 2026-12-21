@@ -1,14 +1,18 @@
 mod bt;
 mod cli;
 
+use std::time::Duration;
+
 use anyhow::Result;
 use clap::{Parser, CommandFactory};
 use futures::{Future, StreamExt};
 
 use maestro::protocol::{utils, addr};
+use maestro::protocol::addr::Peer;
+use maestro::protocol::types::DosimeterSummary;
 use maestro::pwrpc::client::{Client, ClientHandle};
 use maestro::protocol::codec::Codec;
-use maestro::service::MaestroService;
+use maestro::service::{DosimeterService, MaestroService};
 use maestro::service::settings::{self, Setting, SettingValue};
 
 use cli::*;
@@ -53,6 +57,7 @@ async fn main() -> Result<()> {
             ShowCommand::Hardware => run(client, cmd_show_hardware(handle, channel)).await,
             ShowCommand::Runtime => run(client, cmd_show_runtime(handle, channel)).await,
             ShowCommand::Battery => run(client, cmd_show_battery(handle, channel)).await,
+            ShowCommand::Hearing => run(client, cmd_show_hearing(handle, channel)).await,
         },
         Command::Get { setting } => match setting {
             GetSetting::AutoOta => {
@@ -426,6 +431,70 @@ async fn cmd_show_battery(handle: ClientHandle, channel: u32) -> Result<()> {
     }
 
     Ok(())
+}
+
+async fn cmd_show_hearing(handle: ClientHandle, channel: u32) -> Result<()> {
+    let mut service = DosimeterService::new(handle.clone(), channel);
+
+    let mut call = service.subscribe_to_live_db()?;
+    let live = call.stream().next().await
+        .ok_or_else(|| anyhow::anyhow!("stream terminated without item"))??;
+
+    // Each bud tracks its own exposure, so we need to query them separately.
+    let (left, right) = tokio::join!(
+        fetch_exposure(handle.clone(), channel, Peer::LeftBtCore),
+        fetch_exposure(handle, channel, Peer::RightBtCore),
+    );
+
+    if let Some(db) = live.volume_db() {
+        println!("volume: {db:.0} dB");
+    } else {
+        println!("volume: silent");
+    }
+
+    println!();
+
+    println!("exposure (relative to WHO recommended limit):");
+
+    for (name, summary) in [("left", left?), ("right", right?)] {
+        let daily = summary.as_ref().map(|s| s.daily_exposure());
+        let weekly = summary.as_ref().map(|s| s.weekly_exposure());
+
+        println!("  {name} bud:");
+        println!("    last 24 hours: {}", format_exposure(daily, DosimeterSummary::DAILY_EXPOSURE_LIMIT));
+        println!("    last 7 days:   {}", format_exposure(weekly, DosimeterSummary::WEEKLY_EXPOSURE_LIMIT));
+    }
+
+    Ok(())
+}
+
+fn format_exposure(value: Option<f32>, limit: f32) -> String {
+    match value {
+        Some(value) => {
+            let pa2h = value * DosimeterSummary::EXPOSURE_TO_PA2H;
+            let percent = value / limit * 100.0;
+
+            format!("{pa2h:.6} Pa²h ({percent:.1}%)")
+        },
+        None => "unknown".to_string(),
+    }
+}
+
+/// Fetch the exposure summary from the given bud. Returns `None` if the bud
+/// does not respond, e.g., because it is in the case.
+async fn fetch_exposure(handle: ClientHandle, channel: u32, bud: Peer) -> Result<Option<DosimeterSummary>> {
+    const TIMEOUT: Duration = Duration::from_secs(2);
+
+    let channel = addr::address_for_channel(channel)
+        .and_then(|addr| addr::channel_id(addr.source(), bud))
+        .ok_or_else(|| anyhow::anyhow!("no channel available for {bud:?}"))?;
+
+    let mut service = DosimeterService::new(handle, channel);
+
+    match tokio::time::timeout(TIMEOUT, service.fetch_daily_summaries()).await {
+        Ok(summary) => Ok(Some(summary?)),
+        Err(_) => Ok(None),
+    }
 }
 
 async fn cmd_get_setting<T>(handle: ClientHandle, channel: u32, setting: T) -> Result<()>
