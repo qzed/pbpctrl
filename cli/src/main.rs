@@ -18,7 +18,8 @@ use tracing_subscriber::util::SubscriberInitExt;
 use maestro::protocol::{utils, addr};
 use maestro::protocol::addr::Peer;
 use maestro::protocol::types::{
-    settings_rsp, DosimeterSummary, EartipFitTestResult, HeadGestureResult, HeadGestureType,
+    settings_rsp, BatteryState, DosimeterSummary, EartipFitTestResult, HardwareConfig, HardwareInfo,
+    HardwareVersion, HeadGestureResult, HeadGestureType,
 };
 use maestro::pwrpc::client::{Client, ClientHandle};
 use maestro::protocol::codec::Codec;
@@ -333,33 +334,48 @@ async fn cmd_show_software(handle: ClientHandle, channel: u32) -> Result<()> {
         .map(|fw| fw.version_string.as_str())
         .unwrap_or("unknown");
 
-    let fw_unk_case = info.firmware.as_ref()
+    let fw_build_case = info.firmware.as_ref()
         .and_then(|fw| fw.case.as_ref())
-        .map(|fw| fw.build_timestamp.as_str())
-        .unwrap_or("unknown");
+        .map(|fw| format_build_timestamp(&fw.build_timestamp))
+        .unwrap_or_else(|| "unknown".into());
 
-    let fw_unk_left = info.firmware.as_ref()
+    let fw_build_left = info.firmware.as_ref()
         .and_then(|fw| fw.left.as_ref())
-        .map(|fw| fw.build_timestamp.as_str())
-        .unwrap_or("unknown");
+        .map(|fw| format_build_timestamp(&fw.build_timestamp))
+        .unwrap_or_else(|| "unknown".into());
 
-    let fw_unk_right = info.firmware.as_ref()
+    let fw_build_right = info.firmware.as_ref()
         .and_then(|fw| fw.right.as_ref())
-        .map(|fw| fw.build_timestamp.as_str())
-        .unwrap_or("unknown");
+        .map(|fw| format_build_timestamp(&fw.build_timestamp))
+        .unwrap_or_else(|| "unknown".into());
 
     println!("firmware:");
-    println!("  case:      {fw_ver_case} ({fw_unk_case})");
-    println!("  left bud:  {fw_ver_left} ({fw_unk_left})");
-    println!("  right bud: {fw_ver_right} ({fw_unk_right})");
+    println!("  case:      {fw_ver_case} ({fw_build_case})");
+    println!("  left bud:  {fw_ver_left} ({fw_build_left})");
+    println!("  right bud: {fw_ver_right} ({fw_build_right})");
+    println!();
+    println!("clock:     {}", format_timestamp_ms(info.timestamp_ms));
+    println!("random id: {:#018x}", info.random_id);
 
     Ok(())
 }
 
 async fn cmd_show_hardware(handle: ClientHandle, channel: u32) -> Result<()> {
-    let mut service = MaestroService::new(handle, channel);
+    let mut service = MaestroService::new(handle.clone(), channel);
 
-    let info = service.get_hardware_info().await?;
+    let mut info = service.get_hardware_info().await?;
+
+    // Each bud only knows its own configuration and potentially the one of the
+    // case, so we also need to ask the other one.
+    let other = match addr::address_for_channel(channel).map(|addr| addr.target()) {
+        Some(Peer::LeftBtCore) => Peer::RightBtCore,
+        _ => Peer::LeftBtCore,
+    };
+
+    if let Some(other) = fetch_hardware_info(handle, channel, other).await? {
+        info.fatp_config = merge_hardware_config(info.fatp_config, other.fatp_config);
+        info.smt_config = merge_hardware_config(info.smt_config, other.smt_config);
+    }
 
     let serial_case = info.serial_number.as_ref()
         .map(|ser| ser.case.as_str())
@@ -372,6 +388,33 @@ async fn cmd_show_hardware(handle: ClientHandle, channel: u32) -> Result<()> {
     let serial_right = info.serial_number.as_ref()
         .map(|ser| ser.right.as_str())
         .unwrap_or("unknown");
+
+    let device_type = match info.device_type {
+        4 | 5 => " (Pixel Buds Pro)",
+        6 => " (Pixel Buds Pro 2)",
+        _ => "",
+    };
+
+    println!("device type: {}{device_type}", info.device_type);
+    if let Some(sku) = info.sku {
+        println!("sku:         {sku}");
+    } else {
+        println!("sku:         unknown");
+    }
+    println!();
+
+    println!("hardware version:");
+    println!("  case:      {}", hardware_version_name(info.case_version));
+    println!("  buds:      {}", hardware_version_name(info.bud_version));
+    println!();
+
+    println!("fatp config:");
+    print_hardware_config(info.fatp_config.as_ref());
+    println!();
+
+    println!("smt config:");
+    print_hardware_config(info.smt_config.as_ref());
+    println!();
 
     println!("serial numbers:");
     println!("  case:      {serial_case}");
@@ -395,7 +438,7 @@ async fn cmd_show_runtime(handle: ClientHandle, channel: u32) -> Result<()> {
 
     let bat_state_case = info.battery_info.as_ref()
         .and_then(|b| b.case.as_ref())
-        .map(|b| if b.state == 2 { "charging" } else if b.state == 1 { "not charging" } else { "unknown" })
+        .map(|b| battery_state_name(b.state))
         .unwrap_or("unknown");
 
     let bat_level_left = info.battery_info.as_ref()
@@ -404,7 +447,7 @@ async fn cmd_show_runtime(handle: ClientHandle, channel: u32) -> Result<()> {
 
     let bat_state_left = info.battery_info.as_ref()
         .and_then(|b| b.left.as_ref())
-        .map(|b| if b.state == 2 { "charging" } else if b.state == 1 { "not charging" } else { "unknown" })
+        .map(|b| battery_state_name(b.state))
         .unwrap_or("unknown");
 
     let bat_level_right = info.battery_info.as_ref()
@@ -413,7 +456,7 @@ async fn cmd_show_runtime(handle: ClientHandle, channel: u32) -> Result<()> {
 
     let bat_state_right = info.battery_info.as_ref()
         .and_then(|b| b.right.as_ref())
-        .map(|b| if b.state == 2 { "charging" } else if b.state == 1 { "not charging" } else { "unknown" })
+        .map(|b| battery_state_name(b.state))
         .unwrap_or("unknown");
 
     let place_left = info.placement.as_ref()
@@ -424,7 +467,7 @@ async fn cmd_show_runtime(handle: ClientHandle, channel: u32) -> Result<()> {
         .map(|p| if p.right_bud_in_case { "in case" } else { "out of case" })
         .unwrap_or("unknown");
 
-    println!("clock: {} ms", info.timestamp_ms);
+    println!("clock: {}", format_timestamp_ms(info.timestamp_ms));
     println!();
 
     println!("battery:");
@@ -448,6 +491,13 @@ async fn cmd_show_runtime(handle: ClientHandle, channel: u32) -> Result<()> {
     println!("placement:");
     println!("  left bud:  {place_left}");
     println!("  right bud: {place_right}");
+    println!();
+
+    let low_latency = info.placement.as_ref()
+        .map(|p| if p.low_latency_mode { "enabled" } else { "disabled" })
+        .unwrap_or("unknown");
+
+    println!("low-latency mode: {low_latency}");
 
     let address = addr::address_for_channel(channel);
     let peer_local = address.map(|a| a.source());
@@ -469,6 +519,94 @@ async fn cmd_show_runtime(handle: ClientHandle, channel: u32) -> Result<()> {
     Ok(())
 }
 
+fn battery_state_name(state: i32) -> &'static str {
+    match BatteryState::try_from(state) {
+        Ok(BatteryState::BatteryNotCharging) => "not charging",
+        Ok(BatteryState::BatteryCharging) => "charging",
+        Ok(BatteryState::BatteryChargingWireless) => "charging wirelessly",
+        Ok(BatteryState::Unknown) | Err(_) => "unknown",
+    }
+}
+
+fn hardware_version_name(version: Option<i32>) -> String {
+    match version.map(HardwareVersion::try_from) {
+        Some(Ok(HardwareVersion::HwVerUnknown)) | None => "unknown".into(),
+        Some(Ok(version)) => version.as_str_name().trim_start_matches("HW_VER_").into(),
+        Some(Err(err)) => format!("unknown ({})", err.0),
+    }
+}
+
+/// Fetch the hardware info from the given bud. Returns `None` if the bud does
+/// not respond, e.g. because it is not connected.
+async fn fetch_hardware_info(handle: ClientHandle, channel: u32, bud: Peer) -> Result<Option<HardwareInfo>> {
+    const TIMEOUT: Duration = Duration::from_secs(2);
+
+    let mut service = MaestroService::new(handle, channel_for_bud(channel, bud)?);
+
+    match tokio::time::timeout(TIMEOUT, service.get_hardware_info()).await {
+        Ok(info) => Ok(Some(info?)),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Fill in values missing in the first config with the ones from the second.
+fn merge_hardware_config(a: Option<HardwareConfig>, b: Option<HardwareConfig>) -> Option<HardwareConfig> {
+    let (a, b) = match (a, b) {
+        (Some(a), Some(b)) => (a, b),
+        (a, b) => return a.or(b),
+    };
+
+    let merge = |a: String, b: String| if a.is_empty() { b } else { a };
+
+    Some(HardwareConfig {
+        left: merge(a.left, b.left),
+        right: merge(a.right, b.right),
+        case: merge(a.case, b.case),
+    })
+}
+
+fn print_hardware_config(config: Option<&HardwareConfig>) {
+    let config = config.cloned().unwrap_or_default();
+    let value = |value: String| if value.is_empty() { "unknown".into() } else { value };
+
+    println!("  case:      {}", value(config.case));
+    println!("  left bud:  {}", value(config.left));
+    println!("  right bud: {}", value(config.right));
+}
+
+fn format_build_timestamp(timestamp: &str) -> String {
+    // Print anything that does not look like a unix timestamp as is.
+    match timestamp.parse::<u32>() {
+        Ok(secs) if secs >= 1_000_000_000 => format!("built {}", format_unix_time(secs.into())),
+        _ => timestamp.into(),
+    }
+}
+
+fn format_timestamp_ms(timestamp: i64) -> String {
+    format_unix_time(timestamp.div_euclid(1000))
+}
+
+/// Format the given unix time in seconds as UTC date and time.
+fn format_unix_time(secs: i64) -> String {
+    let days = secs.div_euclid(86400);
+    let time = secs.rem_euclid(86400);
+
+    // Convert days since 1970-01-01 to a date, with years starting in March so
+    // that leap days are at the end. See "days_from_civil" and its inverse at
+    // https://howardhinnant.github.io/date_algorithms.html.
+    let days = days + 719468;
+    let era = days.div_euclid(146097);
+    let doe = days.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+
+    format!("{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC", time / 3600, time / 60 % 60, time % 60)
+}
+
 async fn cmd_show_battery(handle: ClientHandle, channel: u32) -> Result<()> {
     let mut service = MaestroService::new(handle, channel);
 
@@ -483,7 +621,7 @@ async fn cmd_show_battery(handle: ClientHandle, channel: u32) -> Result<()> {
 
     let bat_state_case = info.battery_info.as_ref()
         .and_then(|b| b.case.as_ref())
-        .map(|b| if b.state == 2 { "charging" } else if b.state == 1 { "not charging" } else { "unknown" })
+        .map(|b| battery_state_name(b.state))
         .unwrap_or("unknown");
 
     let bat_level_left = info.battery_info.as_ref()
@@ -492,7 +630,7 @@ async fn cmd_show_battery(handle: ClientHandle, channel: u32) -> Result<()> {
 
     let bat_state_left = info.battery_info.as_ref()
         .and_then(|b| b.left.as_ref())
-        .map(|b| if b.state == 2 { "charging" } else if b.state == 1 { "not charging" } else { "unknown" })
+        .map(|b| battery_state_name(b.state))
         .unwrap_or("unknown");
 
     let bat_level_right = info.battery_info.as_ref()
@@ -501,7 +639,7 @@ async fn cmd_show_battery(handle: ClientHandle, channel: u32) -> Result<()> {
 
     let bat_state_right = info.battery_info.as_ref()
         .and_then(|b| b.right.as_ref())
-        .map(|b| if b.state == 2 { "charging" } else if b.state == 1 { "not charging" } else { "unknown" })
+        .map(|b| battery_state_name(b.state))
         .unwrap_or("unknown");
 
     if let Some(lvl) = bat_level_case {
@@ -1178,4 +1316,26 @@ where
 
     tracing::trace!("client terminated successfully");
     Ok(())
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_format_unix_time() {
+        assert_eq!(format_unix_time(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(format_unix_time(-1), "1969-12-31 23:59:59 UTC");
+        assert_eq!(format_unix_time(951782400), "2000-02-29 00:00:00 UTC");
+        assert_eq!(format_unix_time(1709251199), "2024-02-29 23:59:59 UTC");
+        assert_eq!(format_unix_time(1790032283), "2026-09-21 23:11:23 UTC");
+    }
+
+    #[test]
+    fn test_format_build_timestamp() {
+        assert_eq!(format_build_timestamp("1790032283"), "built 2026-09-21 23:11:23 UTC");
+        assert_eq!(format_build_timestamp("1234"), "1234");
+        assert_eq!(format_build_timestamp("abc"), "abc");
+        assert_eq!(format_build_timestamp(""), "");
+    }
 }
