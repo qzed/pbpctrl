@@ -10,9 +10,10 @@ use std::collections::VecDeque;
 use futures::{Stream, StreamExt};
 use maestro::protocol::addr::{self, Peer};
 use maestro::protocol::types::{
-    settings_rsp, HardwareConfig, HardwareInfo, RuntimeInfo, SettingsRsp, SoftwareInfo,
+    settings_rsp, DosimeterLiveDbMsg, HardwareConfig, HardwareInfo, QuietModeStatusEvent,
+    RuntimeInfo, SettingsRsp, SoftwareInfo,
 };
-use maestro::pwrpc::client::{ClientHandle, StreamResponse};
+use maestro::pwrpc::client::ClientHandle;
 use maestro::pwrpc::Status;
 use maestro::service::{DosimeterService, MaestroService, MultipointService};
 use maestro::protocol::types::DosimeterSummary;
@@ -21,6 +22,7 @@ use maestro::service::state::{self, StateValue as TransientState};
 use tokio::sync::OnceCell;
 
 use crate::settings::{InvalidValue, SettingId, SettingValue};
+use crate::shared::{Shared, Subscription};
 use crate::states::{StateId, StateValue};
 use crate::types::{Battery, EqBand, Event, Model, EQ_BANDS, EQ_GAIN_RANGE};
 
@@ -120,10 +122,38 @@ pub struct Service {
     state: Arc<State>,
 }
 
-#[derive(Debug, Default)]
 struct State {
     model: OnceCell<Model>,
     supported: OnceCell<Vec<SettingId>>,
+
+    // The buds end a subscription when subscribing to the same stream again,
+    // so each stream is shared.
+    runtime_info: Shared<RuntimeInfo>,
+    settings_changes: Shared<SettingsRsp>,
+    quiet_mode_status: Shared<QuietModeStatusEvent>,
+    live_db: Shared<DosimeterLiveDbMsg>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            model: OnceCell::new(),
+            supported: OnceCell::new(),
+            runtime_info: Shared::new(true),
+            settings_changes: Shared::new(false),
+            quiet_mode_status: Shared::new(true),
+            live_db: Shared::new(true),
+        }
+    }
+}
+
+impl fmt::Debug for State {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("State")
+            .field("model", &self.model)
+            .field("supported", &self.supported)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Service {
@@ -205,9 +235,36 @@ impl Service {
 
     /// Current runtime info: battery, placement, and low latency mode.
     pub async fn runtime_info(&self) -> Result<RuntimeInfo, Error> {
-        // The buds send the current state right after subscribing.
-        let call = self.maestro().subscribe_to_runtime_info()?;
-        self.call(first(call)).await
+        self.timed(first(self.subscribe_to_runtime_info()?)).await
+    }
+
+    /// Runtime info, starting with the current one. Shared by all
+    /// subscribers: subscribing to a stream of the buds directly ends the
+    /// subscriptions of this service.
+    pub fn subscribe_to_runtime_info(&self) -> Result<Subscription<RuntimeInfo>, Error> {
+        self.state.runtime_info.subscribe(|| self.maestro().subscribe_to_runtime_info())
+    }
+
+    /// Changes of settings and transient states. Shared like
+    /// [`Self::subscribe_to_runtime_info`].
+    pub fn subscribe_to_settings_changes(&self) -> Result<Subscription<SettingsRsp>, Error> {
+        self.state.settings_changes.subscribe(|| self.maestro().subscribe_to_settings_changes())
+    }
+
+    /// Whether another connected device is playing, starting with the
+    /// current status. Shared like [`Self::subscribe_to_runtime_info`].
+    pub fn subscribe_to_quiet_mode_status(&self) -> Result<Subscription<QuietModeStatusEvent>, Error> {
+        self.state.quiet_mode_status.subscribe(|| {
+            MultipointService::new(self.handle.clone(), self.channel).subscribe_to_quiet_mode_status()
+        })
+    }
+
+    /// Current sound levels, starting with the current ones. Shared like
+    /// [`Self::subscribe_to_runtime_info`].
+    pub fn subscribe_to_live_db(&self) -> Result<Subscription<DosimeterLiveDbMsg>, Error> {
+        self.state.live_db.subscribe(|| {
+            DosimeterService::new(self.handle.clone(), self.channel).subscribe_to_live_db()
+        })
     }
 
     /// Battery levels of the buds and the case.
@@ -232,9 +289,8 @@ impl Service {
     /// when the buds stop reporting, usually because the connection has been
     /// lost.
     pub fn events(&self) -> Result<impl Stream<Item = Result<Event, Error>> + Unpin + use<>, Error> {
-        let mut service = self.maestro();
-        let runtime = service.subscribe_to_runtime_info()?;
-        let settings = service.subscribe_to_settings_changes()?;
+        let runtime = self.subscribe_to_runtime_info()?;
+        let settings = self.subscribe_to_settings_changes()?;
 
         let state = Subscriptions {
             runtime,
@@ -327,14 +383,11 @@ impl Service {
                 Ok(value)
             },
             StateId::OtherDevicePlaying => {
-                // The buds send the current status right after subscribing.
-                let mut service = MultipointService::new(self.handle.clone(), self.channel);
-                let status = self.call(first(service.subscribe_to_quiet_mode_status()?)).await?;
+                let status = self.timed(first(self.subscribe_to_quiet_mode_status()?)).await?;
                 Ok(StateValue::OtherDevicePlaying(status.quiet))
             },
             StateId::Volume => {
-                let mut service = DosimeterService::new(self.handle.clone(), self.channel);
-                let live = self.call(first(service.subscribe_to_live_db()?)).await?;
+                let live = self.timed(first(self.subscribe_to_live_db()?)).await?;
                 live.volume_db().map(StateValue::Volume).ok_or(Error::Unavailable)
             },
             StateId::LeftDailyExposure
@@ -509,16 +562,21 @@ impl Service {
 
     /// Run a request with the time limit.
     pub(crate) async fn call<T>(&self, request: impl Future<Output = Result<T, maestro::pwrpc::Error>>) -> Result<T, Error> {
+        self.timed(async { request.await.map_err(Error::from) }).await
+    }
+
+    /// Wait for the result within the time limit for requests.
+    pub(crate) async fn timed<T>(&self, request: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
         tokio::time::timeout(self.timeout, request).await
             .map_err(|_| Error::NoResponse)?
-            .map_err(Error::from)
     }
 }
 
-/// First item of a stream, which the buds send right after subscribing.
-async fn first<T: prost::Message + Default>(mut call: StreamResponse<T>) -> Result<T, maestro::pwrpc::Error> {
-    call.stream().next().await
-        .unwrap_or_else(|| Err(maestro::pwrpc::Error::aborted("stream terminated without item")))
+/// First item of a subscription: the current state, which the buds send
+/// right after subscribing.
+async fn first<T>(mut subscription: Subscription<T>) -> Result<T, Error> {
+    subscription.next().await
+        .unwrap_or_else(|| Err(Error::Rpc(maestro::pwrpc::Error::aborted("stream terminated without item"))))
 }
 
 /// States read once when reading several, see [`Service::states`].
@@ -545,8 +603,8 @@ fn weekly_percent(summary: &DosimeterSummary) -> f32 {
 }
 
 struct Subscriptions {
-    runtime: StreamResponse<RuntimeInfo>,
-    settings: Option<StreamResponse<SettingsRsp>>,
+    runtime: Subscription<RuntimeInfo>,
+    settings: Option<Subscription<SettingsRsp>>,
     state: SubscriptionState,
 }
 
@@ -568,15 +626,15 @@ impl Subscriptions {
 
             let settings = async {
                 match &mut self.settings {
-                    Some(settings) => settings.stream().next().await,
+                    Some(settings) => settings.next().await,
                     None => std::future::pending().await,
                 }
             };
 
             tokio::select! {
-                info = async { self.runtime.stream().next().await } => match info? {
+                info = self.runtime.next() => match info? {
                     Ok(info) => self.state.on_runtime_info(&info),
-                    Err(err) => return Some(Err(err.into())),
+                    Err(err) => return Some(Err(err)),
                 },
                 rsp = settings => match rsp {
                     Some(Ok(rsp)) => self.state.on_settings(rsp),

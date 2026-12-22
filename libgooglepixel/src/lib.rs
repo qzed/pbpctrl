@@ -8,6 +8,7 @@ pub mod extras;
 pub mod generic;
 pub mod service;
 pub mod settings;
+pub mod shared;
 pub mod states;
 pub mod types;
 

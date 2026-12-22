@@ -16,11 +16,12 @@ use maestro::protocol::types::{
 use maestro::pwrpc::client::StreamResponse;
 use maestro::service::settings::SettingValue as RawSettingValue;
 use maestro::service::state::{self, MicMuteReason, MicMuteState, StateValue as TransientState};
-use maestro::service::{DosimeterService, EartipFitTestService, HeadGestureService, MultipointService};
+use maestro::service::{EartipFitTestService, HeadGestureService, MultipointService};
 use tokio_util::sync::CancellationToken;
 
 use crate::service::{Error, Service};
 use crate::settings::Group;
+use crate::shared::Subscription;
 use crate::sound;
 use crate::types::Model;
 
@@ -401,15 +402,13 @@ impl Service {
         let mut service = MultipointService::new(self.handle().clone(), self.channel());
 
         let switch = async {
-            let mut events = service.clone();
-            let mut call = events.subscribe_to_quiet_mode_status()?;
+            let mut status = self.subscribe_to_quiet_mode_status()?;
 
             // This also switches audio to this device.
             service.clone().set_switching_allowed(false).await?;
 
-            let mut stream = call.stream();
-            while let Some(status) = stream.next().await {
-                if !status?.quiet {
+            while let Some(event) = status.next().await {
+                if !event?.quiet {
                     return Ok(());
                 }
             }
@@ -525,7 +524,7 @@ impl Service {
         let mut service = HeadGestureService::new(self.handle().clone(), self.channel());
 
         self.call(service.start_detection()).await?;
-        let call = service.subscribe_to_results()?;
+        let call = owned(service.subscribe_to_results()?);
 
         let end = move || async move {
             tokio::time::timeout(END_TIMEOUT, service.end_detection()).await
@@ -548,8 +547,7 @@ impl Service {
         &self,
         stop: CancellationToken,
     ) -> Result<impl Stream<Item = Result<Option<f32>, Error>> + Send + use<>, Error> {
-        let mut service = DosimeterService::new(self.handle().clone(), self.channel());
-        let call = service.subscribe_to_live_db()?;
+        let call = self.subscribe_to_live_db()?;
 
         // Nothing to end, the subscription is closed when dropped.
         let end = || async { Ok(()) };
@@ -585,7 +583,7 @@ impl Service {
         stop: CancellationToken,
     ) -> Result<impl Stream<Item = Result<bool, Error>> + Send + use<>, Error> {
         let mut service = self.maestro();
-        let call = self.maestro().subscribe_to_settings_changes()?;
+        let call = self.subscribe_to_settings_changes()?;
 
         let current = self.call(service.read_state(state::id::MicMute)).await?;
         let initial = if current.call_controllable { current.muted } else { muted };
@@ -673,14 +671,25 @@ async fn run_eartip_test(service: &mut EartipFitTestService) -> Result<EartipFit
 /// Items of a subscription, mapped and filtered, until `stop` is cancelled
 /// or the subscription ends. Then runs `end` and ends the stream, with an
 /// error if `end` fails or the subscription ended by itself.
+/// Items of a subscription that is not shared.
+fn owned<T>(call: StreamResponse<T>) -> Subscription<T>
+where
+    T: prost::Message + Default + Send + 'static,
+{
+    Box::pin(futures::stream::unfold(call, |mut call| async move {
+        let item = call.stream().next().await?;
+        Some((item.map_err(Error::from), call))
+    }))
+}
+
 fn until_stopped<T, U, F, E, Fut>(
-    call: StreamResponse<T>,
+    call: Subscription<T>,
     stop: CancellationToken,
     end: E,
     map: F,
 ) -> impl Stream<Item = Result<U, Error>> + Send
 where
-    T: prost::Message + Default + Send + 'static,
+    T: Send + 'static,
     U: Send + 'static,
     F: FnMut(T) -> Option<U> + Send + 'static,
     E: FnOnce() -> Fut + Send + 'static,
@@ -693,13 +702,9 @@ where
             let (mut call, stop, end, mut map) = state?;
 
             let error = loop {
-                let next = {
-                    let mut stream = call.stream();
-
-                    tokio::select! {
-                        item = stream.next() => item,
-                        _ = stop.cancelled() => None,
-                    }
+                let next = tokio::select! {
+                    item = call.next() => item,
+                    _ = stop.cancelled() => None,
                 };
 
                 // Stopped, or the subscription ended by itself.
@@ -713,7 +718,7 @@ where
                         Some(item) => return Some((Ok(item), Some((call, stop, end, map)))),
                         None => continue,
                     },
-                    Some(Err(err)) => break Some(Error::from(err)),
+                    Some(Err(err)) => break Some(err),
                     None => break Some(Error::Rpc(maestro::pwrpc::Error::aborted("the buds stopped reporting"))),
                 }
             };
