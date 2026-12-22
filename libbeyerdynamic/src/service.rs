@@ -732,6 +732,10 @@ impl Service {
     /// mean that it has been applied yet. Some settings make the device close
     /// the connection afterwards, see [`SettingId::disconnects`].
     ///
+    /// Changing the ANC mode returns once the device reports the new mode,
+    /// after [`ANC_MODE_SETTLE_TIME`], except on the AVENTHO 300, which
+    /// reports it right away.
+    ///
     /// Selecting the custom EQ on the AMIRON 300 also selects the stored
     /// curve if a RACE channel is available (see [`Service::with_race`]), like
     /// the beyerdynamic app does. Without it, the buds play a flat curve.
@@ -837,7 +841,17 @@ impl Service {
             }
         }
 
-        *self.state.anc_mode_written.lock().unwrap() = Some(Instant::now());
+        let written = Instant::now();
+        *self.state.anc_mode_written.lock().unwrap() = Some(written);
+
+        // Return once the device reports the new mode, so that whatever comes
+        // next, e.g. changing the level of the new mode via another
+        // connection, sees it. Waiting does not read the mode, which would
+        // cancel the switch.
+        if self.model().await? != Model::Aventho300 {
+            tokio::time::sleep_until(written + ANC_MODE_SETTLE_TIME).await;
+        }
+
         Ok(())
     }
 
@@ -1017,20 +1031,21 @@ mod test {
             receive(&mut device, 0x01).await;
             respond(&mut device, 0x61, &[0x02]).await;
         };
+        let start = Instant::now();
         let (result, _) = tokio::join!(service.set(value), device_side);
         result.unwrap();
 
-        let written = Instant::now();
+        // Writing returns once the device reports the new mode.
+        assert!(start.elapsed() >= ANC_MODE_SETTLE_TIME);
+        let settled = Instant::now();
 
-        // Other commands are not delayed.
+        // Reading it is not delayed any further, nor are other commands.
         let (result, _) = tokio::join!(service.battery(), respond(&mut device, 0x06, &[0x5f, 0x5a, 0x19]));
         result.unwrap();
-        assert!(written.elapsed() < Duration::from_millis(100));
 
-        // Reading the ANC mode is.
         let (result, _) = tokio::join!(service.get(SettingId::AncMode), respond(&mut device, 0x60, &[0x02]));
         assert_eq!(result.unwrap(), SettingValue::AncMode(AncMode::Anc));
-        assert!(written.elapsed() >= ANC_MODE_SETTLE_TIME);
+        assert!(settled.elapsed() < Duration::from_millis(100));
     }
 
     #[tokio::test(start_paused = true)]
