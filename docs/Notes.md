@@ -302,7 +302,8 @@ Groups 1 and 2 have a second entry with more sections, for an audio path other t
 
 The EQ preset (command `45`) also selects a group: off and custom select group 1, bass boost selects group 2.
 The custom preset therefore plays a flat curve after switching presets, until group 7 is selected again.
-The app does this by saving the curve again whenever a custom preset is chosen (verified by switching to off and back to a custom preset in the app, which stored the same coefficients with the sample rates in a different order and selected group 7).
+The app does this by saving the curve again whenever a custom preset is chosen (verified by switching to off and back to a custom preset in the app, which stored the same coefficients and selected group 7).
+The order of the sample rates in `0xe42c` differs between saves by the app.
 
 #### Saving
 
