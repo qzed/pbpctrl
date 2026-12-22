@@ -604,6 +604,7 @@ name = "googlepixel"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cpal",
  "futures",
  "maestro",
  "num_enum",

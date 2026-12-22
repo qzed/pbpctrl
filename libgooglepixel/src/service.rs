@@ -58,6 +58,9 @@ pub enum Error {
 
     /// The value cannot be sent to the buds.
     InvalidValue,
+
+    /// The operation has been stopped before it completed.
+    Cancelled,
 }
 
 impl Error {
@@ -81,6 +84,7 @@ impl fmt::Display for Error {
             Self::Unsupported => write!(f, "not supported by the buds"),
             Self::Unavailable => write!(f, "not available right now"),
             Self::InvalidValue => write!(f, "invalid value"),
+            Self::Cancelled => write!(f, "cancelled"),
         }
     }
 }
@@ -436,7 +440,7 @@ impl Service {
     }
 
     /// Run a request with the time limit.
-    async fn call<T>(&self, request: impl Future<Output = Result<T, maestro::pwrpc::Error>>) -> Result<T, Error> {
+    pub(crate) async fn call<T>(&self, request: impl Future<Output = Result<T, maestro::pwrpc::Error>>) -> Result<T, Error> {
         tokio::time::timeout(self.timeout, request).await
             .map_err(|_| Error::NoResponse)?
             .map_err(Error::from)

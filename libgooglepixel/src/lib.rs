@@ -4,10 +4,14 @@
 //! detecting compatible devices, the model, and setting up the connection.
 //! Verified with the Pixel Buds Pro 2.
 
+pub mod extras;
 pub mod service;
 pub mod settings;
 pub mod states;
 pub mod types;
+
+#[cfg_attr(not(feature = "sound"), path = "sound_stub.rs")]
+mod sound;
 
 pub use maestro;
 pub use service::{Error, Service};
