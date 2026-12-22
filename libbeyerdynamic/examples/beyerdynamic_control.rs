@@ -9,11 +9,10 @@
 //!   voice-prompt <type> <on|off>        enable or disable a voice prompt type, e.g. anc-on
 //!   touch <side> <gesture> <action>     change a touch control (AMIRON 300), e.g. right long-press volume-up
 //!   media <play-pause|next|previous>    control media playback
-//!   eq <band> <gain>                    set the gain of a custom EQ band in dB (AVENTHO 300)
+//!   eq <gain>...                        store gains for all custom EQ bands in dB and select
+//!                                       the custom EQ
 //!   eq-preview <gain>...                apply gains for all custom EQ bands in dB without
 //!                                       storing them (AMIRON 300, custom EQ must be selected)
-//!   eq-save <gain>...                   store gains for all custom EQ bands in dB on both buds
-//!                                       and select the custom EQ (AMIRON 300)
 //!   eq-backup <file>                    save the stored custom EQ of both buds to a file
 //!                                       (AMIRON 300)
 //!   eq-restore <file>                   store a custom EQ saved with eq-backup on both buds
@@ -116,15 +115,16 @@ async fn command(service: &Service, race: &airoha::race::Handle, command: &str, 
 
             service.media_control(control).await?;
         },
-        ("eq", [band, gain]) => {
-            let band: u8 = band.parse().context("invalid band")?;
-            let gain: f32 = gain.parse().context("invalid gain")?;
+        ("eq", gains) if !gains.is_empty() => {
+            let gains = gains.iter()
+                .map(|g| g.parse::<f32>().context("invalid gain"))
+                .collect::<Result<Vec<_>>>()?;
 
-            service.set_custom_eq_gain(band, gain).await?;
+            service.set_custom_eq(&gains).await?;
 
-            let bands = service.custom_eq().await?;
-            let band = bands.get(band as usize).context("no such band")?;
-            println!("{band}");
+            for band in service.custom_eq().await? {
+                println!("{band}");
+            }
         },
         ("eq-preview", gains) if !gains.is_empty() => {
             let gains = gains.iter()
@@ -133,14 +133,6 @@ async fn command(service: &Service, race: &airoha::race::Handle, command: &str, 
 
             service.preview_custom_eq(&gains).await?;
             println!("Applied {gains:?}");
-        },
-        ("eq-save", gains) if !gains.is_empty() => {
-            let gains = gains.iter()
-                .map(|g| g.parse::<f32>().context("invalid gain"))
-                .collect::<Result<Vec<_>>>()?;
-
-            service.save_custom_eq(&gains).await?;
-            println!("Stored {gains:?}");
         },
         ("eq-backup", [file]) => {
             let partner = race.partner().await?.context("partner bud not connected")?;

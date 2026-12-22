@@ -24,10 +24,7 @@ async fn run() -> Result<()> {
 
     let (mut client, race) = common::connect(&address).await?;
     let service = Service::new(client.handle()).with_race(race);
-    let mut events = service.events()?;
-
-    // Required for the AVENTHO 300.
-    service.register_notifications().await?;
+    let mut events = service.events().await?;
 
     println!("Listening for events, press Ctrl-C to stop");
 

@@ -125,8 +125,8 @@ impl From<InvalidValue> for Error {
 
 /// Event sent by the device.
 ///
-/// The AMIRON 300 sends notifications without registration, the AVENTHO 300
-/// only after [`Service::register_notifications`]. Devices send battery and
+/// The AVENTHO 300 only sends notifications after registering for them, which
+/// [`Service::events`] does. Devices send battery and
 /// remaining time periodically, and settings when they are changed on the
 /// device itself (e.g. the ANC mode via touch controls). The AVENTHO 300 also
 /// reports ANC mode changes made via [`Service::set`].
@@ -179,8 +179,10 @@ impl Event {
 
 /// Access to a beyerdynamic device via a GAIA client.
 ///
-/// The AMIRON 300 does not respond to commands it does not support, so calls
-/// for them fail with a timeout. The AVENTHO 300 rejects them.
+/// Methods for features that the model does not support fail with
+/// [`Error::Unsupported`]. The AMIRON 300 does not respond to commands it does
+/// not support, so raw calls for them fail with a timeout. The AVENTHO 300
+/// rejects them.
 #[derive(Debug, Clone)]
 pub struct Service {
     handle: ClientHandle,
@@ -191,6 +193,7 @@ pub struct Service {
 #[derive(Debug, Default)]
 struct State {
     model: OnceCell<Model>,
+    feature_version: OnceCell<u8>,
     registered: OnceCell<()>,
     anc_mode_written: Mutex<Option<Instant>>,
 }
@@ -220,7 +223,7 @@ impl Service {
     /// Harmless on the AMIRON 300, which sends notifications regardless.
     ///
     /// Only registers once per service and its clones.
-    pub async fn register_notifications(&self) -> Result<(), Error> {
+    async fn register_notifications(&self) -> Result<(), Error> {
         // Do not wait for a response: The AVENTHO 300 responds with the wrong
         // command ID (0x07), the AMIRON 300 does not respond at all.
         self.state.registered.get_or_try_init(|| async {
@@ -314,9 +317,15 @@ impl Service {
 
     /// Feature version, which determines the features available on the
     /// AVENTHO 300 (e.g. Dolby from version 2 on). Not supported by the
-    /// AMIRON 300.
+    /// AMIRON 300. Only read once per service and its clones.
     pub async fn feature_version(&self) -> Result<u8, Error> {
-        self.read(cmd::FEATURE_VERSION, single_byte).await
+        self.require_model(Model::Aventho300).await?;
+
+        let version = self.state.feature_version.get_or_try_init(|| {
+            self.read(cmd::FEATURE_VERSION, single_byte)
+        }).await?;
+
+        Ok(*version)
     }
 
     /// Color and connected buds.
@@ -332,21 +341,24 @@ impl Service {
 
     /// Playback state of the connected source, see [`PlayStatus`].
     ///
-    /// Not reliable on the AVENTHO 300, which keeps responding with
+    /// Not supported by the AVENTHO 300, which keeps responding with
     /// [`PlayStatus::Playing`] after playback has been paused. Use
     /// [`Event::PlayStatus`] instead, which works on both models.
     pub async fn play_status(&self) -> Result<PlayStatus, Error> {
+        self.require_model(Model::Amiron300).await?;
         self.read(cmd::PLAY_STATUS, PlayStatus::decode).await
     }
 
     /// Touch control configuration. Only supported by the AMIRON 300.
     pub async fn touch_controls(&self) -> Result<TouchControls, Error> {
+        self.require_model(Model::Amiron300).await?;
         self.read(cmd::TOUCH_CONTROLS, TouchControls::decode).await
     }
 
     /// Change the touch control configuration. Should contain all slots, as
     /// returned by [`Service::touch_controls`].
     pub async fn set_touch_controls(&self, controls: &TouchControls) -> Result<(), Error> {
+        self.require_model(Model::Amiron300).await?;
         self.write_raw(cmd::SET_TOUCH_CONTROLS, controls.encode()).await?;
         Ok(())
     }
@@ -418,21 +430,52 @@ impl Service {
     }
 
     /// Store the given gains of the custom EQ, in dB, see
-    /// [`eq::GAIN_RANGE`], and select the custom EQ. Only supported by the
-    /// AMIRON 300, which requires a RACE channel (see
-    /// [`Service::with_race`]) and both buds to be connected.
+    /// [`eq::GAIN_RANGE`], and select the custom EQ. Takes one gain for each
+    /// band of [`Service::custom_eq`], and keeps their other parameters.
     ///
-    /// Takes one gain for each band of [`Service::custom_eq`], and keeps
-    /// their other parameters.
+    /// On the AVENTHO 300, this changes the gains of bands that differ, one
+    /// band at a time.
     ///
-    /// Follows the sequence the beyerdynamic app uses whenever a custom
-    /// preset is chosen, which writes the curve to both buds. If this fails
-    /// midway, the buds may hold different or incomplete curves until the
-    /// next successful call.
-    pub async fn save_custom_eq(&self, gains: &[f32]) -> Result<(), Error> {
+    /// On the AMIRON 300, this requires a RACE channel (see
+    /// [`Service::with_race`]) and both buds to be connected. It follows the
+    /// sequence the beyerdynamic app uses whenever a custom preset is chosen,
+    /// which writes the curve to both buds. If this fails midway, the buds may
+    /// hold different or incomplete curves until the next successful call.
+    pub async fn set_custom_eq(&self, gains: &[f32]) -> Result<(), Error> {
+        match self.model().await? {
+            Model::Aventho300 => self.set_custom_eq_qualcomm(gains).await,
+            Model::Amiron300 => self.set_custom_eq_airoha(gains).await,
+            Model::Unknown(_) => Err(Error::Unsupported),
+        }
+    }
+
+    async fn set_custom_eq_qualcomm(&self, gains: &[f32]) -> Result<(), Error> {
+        if gains.iter().any(|g| !eq::GAIN_RANGE.contains(g)) {
+            return Err(Error::InvalidValue);
+        }
+
+        let bands = self.custom_eq_qualcomm().await?;
+        if bands.len() != gains.len() {
+            return Err(Error::InvalidValue);
+        }
+
+        for (index, (band, gain)) in bands.iter().zip(gains).enumerate() {
+            // Gains are stored in steps of 1/60 dB.
+            if (band.gain - gain).abs() < 0.01 {
+                continue;
+            }
+
+            let index = u8::try_from(index).map_err(|_| Error::InvalidValue)?;
+            let payload = eq::encode_gain(index, *gain).ok_or(Error::InvalidValue)?;
+            self.eq_call(eq::cmd::SET_GAINS, Bytes::from(payload)).await?;
+        }
+
+        self.set(SettingValue::EqPreset(EqPreset::Custom)).await
+    }
+
+    async fn set_custom_eq_airoha(&self, gains: &[f32]) -> Result<(), Error> {
         use airoha::peq::{self, Stored};
 
-        self.require_model(Model::Amiron300).await?;
         let race = self.race()?;
 
         let curve = self.airoha_curve(gains).await?;
@@ -524,19 +567,6 @@ impl Service {
             .map_err(|_| Error::InvalidPayload { command: eq::cmd::BANDS, payload })
     }
 
-    /// Change the gain of a band of the custom EQ, in dB, see
-    /// [`eq::GAIN_RANGE`]. Only supported by the AVENTHO 300.
-    ///
-    /// This only takes effect if the custom EQ is selected, see
-    /// [`EqPreset::Custom`](crate::types::EqPreset::Custom).
-    pub async fn set_custom_eq_gain(&self, band: u8, gain: f32) -> Result<(), Error> {
-        self.require_model(Model::Aventho300).await?;
-
-        let payload = eq::encode_gain(band, gain).ok_or(Error::InvalidValue)?;
-        self.eq_call(eq::cmd::SET_GAINS, Bytes::from(payload)).await?;
-        Ok(())
-    }
-
     async fn eq_call(&self, command: u8, payload: Bytes) -> Result<Bytes, Error> {
         let command = CommandId::new(eq::FEATURE, command);
         Ok(self.handle.call(eq::VENDOR, command, payload).await?)
@@ -550,9 +580,48 @@ impl Service {
         Ok(())
     }
 
-    /// Current level of adaptive ANC, see [`Event::AdaptiveAncLevel`].
+    /// Current level of adaptive ANC, see [`Event::AdaptiveAncLevel`]. Only
+    /// supported by the AMIRON 300.
     pub async fn adaptive_anc_level(&self) -> Result<u8, Error> {
+        self.require_model(Model::Amiron300).await?;
         self.read(cmd::ADAPTIVE_ANC_LEVEL, single_byte).await
+    }
+
+    /// Settings supported by the device, see [`SettingId::supported`].
+    ///
+    /// On the AVENTHO 300, this also depends on the feature version: Dolby
+    /// Atmos and head tracking are only available from version 2 on.
+    pub async fn supported_settings(&self) -> Result<Vec<SettingId>, Error> {
+        let model = self.model().await?;
+
+        let dolby = match model {
+            Model::Aventho300 => self.feature_version().await? >= 2,
+            _ => true,
+        };
+
+        let settings = SettingId::supported(model).iter()
+            .copied()
+            .filter(|id| dolby || !matches!(id, SettingId::DolbyAtmos | SettingId::HeadTracking))
+            .collect();
+
+        Ok(settings)
+    }
+
+    /// Fail for settings that the device does not support, instead of
+    /// waiting for a response that the AMIRON 300 never sends.
+    async fn require_setting(&self, id: SettingId) -> Result<(), Error> {
+        let model = self.model().await?;
+
+        if !SettingId::supported(model).contains(&id) {
+            return Err(Error::Unsupported);
+        }
+
+        let dolby = matches!(id, SettingId::DolbyAtmos | SettingId::HeadTracking);
+        if dolby && model == Model::Aventho300 && self.feature_version().await? < 2 {
+            return Err(Error::Unsupported);
+        }
+
+        Ok(())
     }
 
     /// Read a setting.
@@ -561,6 +630,8 @@ impl Service {
     /// since it has last been written via this service or one of its clones,
     /// except on the AVENTHO 300.
     pub async fn get(&self, id: SettingId) -> Result<SettingValue, Error> {
+        self.require_setting(id).await?;
+
         if id == SettingId::AncMode {
             let written = *self.state.anc_mode_written.lock().unwrap();
 
@@ -598,6 +669,8 @@ impl Service {
     async fn set_setting(&self, value: SettingValue) -> Result<(), Error> {
         let id = value.id();
         let payload = Bytes::from(value.encode()?);
+
+        self.require_setting(id).await?;
 
         if id == SettingId::AncMode {
             self.set_anc_mode(payload).await?;
@@ -669,10 +742,12 @@ impl Service {
 
     /// Subscribe to events sent by the device.
     ///
-    /// The AVENTHO 300 only sends events after
-    /// [`Service::register_notifications`].
-    pub fn events(&self) -> Result<impl Stream<Item = Event> + Unpin + use<>, Error> {
+    /// Registers for notifications if not done yet, after which the AVENTHO
+    /// 300 sends the current state of some settings right away.
+    pub async fn events(&self) -> Result<impl Stream<Item = Event> + Unpin + use<>, Error> {
+        // Subscribe first so that no event sent after registering is missed.
         let notifications = self.handle.notifications()?;
+        self.register_notifications().await?;
 
         let events = notifications
             .filter(|packet| {
@@ -759,31 +834,47 @@ mod test {
         let (battery, _) = tokio::join!(service.battery(), respond(&mut device, 0x06, &[0x5f, 0x5a, 0x19]));
         assert_eq!(battery.unwrap(), Battery::Earbuds { left: Some(95), right: Some(90), case: Some(25) });
 
-        let (setting, _) = tokio::join!(service.get(SettingId::EqPreset), respond(&mut device, 0x44, &[0x09]));
-        assert_eq!(setting.unwrap(), SettingValue::EqPreset(crate::types::EqPreset::Neutral));
-
         let (result, _) = tokio::join!(service.battery(), respond(&mut device, 0x06, &[0x01, 0x02]));
         assert!(matches!(result, Err(Error::InvalidPayload { command: 0x06, .. })));
 
-        // The model is only read once.
-        let (result, _) = tokio::join!(service.model(), respond(&mut device, 0x00, &[0x03]));
-        assert_eq!(result.unwrap(), Model::Aventho300);
-        assert_eq!(service.model().await.unwrap(), Model::Aventho300);
+        // Settings require the model, which is only read once.
+        let device_side = async {
+            respond(&mut device, 0x00, &[0x02]).await;
+            respond(&mut device, 0x44, &[0x09]).await;
+        };
+        let (setting, _) = tokio::join!(service.get(SettingId::EqPreset), device_side);
+        assert_eq!(setting.unwrap(), SettingValue::EqPreset(crate::types::EqPreset::Neutral));
+        assert_eq!(service.model().await.unwrap(), Model::Amiron300);
+
+        // Settings and features the model does not support are not sent.
+        let result = service.get(SettingId::LedBrightness).await;
+        assert!(matches!(result, Err(Error::Unsupported)));
+        let result = service.feature_version().await;
+        assert!(matches!(result, Err(Error::Unsupported)));
     }
 
     #[tokio::test]
     async fn test_write() {
         let (service, mut device) = setup();
 
+        // AVENTHO 300 with Dolby (feature version 3).
         let value = SettingValue::TransparencyLevel(3);
-        let (result, packet) = tokio::join!(service.set(value), respond(&mut device, 0x33, &[0x03]));
+        let device_side = async {
+            respond(&mut device, 0x00, &[0x03]).await;
+            respond(&mut device, 0x33, &[0x03]).await
+        };
+        let (result, packet) = tokio::join!(service.set(value), device_side);
 
         result.unwrap();
         assert_eq!(packet.payload, Bytes::from_static(&[0x03]));
 
         // Single entries of a list, the device responds with the full list.
         let value = SettingValue::DolbyAtmos(true);
-        let (result, packet) = tokio::join!(service.set(value), respond(&mut device, 0x7d, &[0x01, 0x04]));
+        let device_side = async {
+            respond(&mut device, 0x03, &[0x03]).await;
+            respond(&mut device, 0x7d, &[0x01, 0x04]).await
+        };
+        let (result, packet) = tokio::join!(service.set(value), device_side);
 
         result.unwrap();
         assert_eq!(packet.payload, Bytes::from_static(&[0x01]));
@@ -797,9 +888,10 @@ mod test {
     async fn test_anc_mode_settle_time() {
         let (service, mut device) = setup();
 
-        // Registration first, without response.
+        // Model, then registration without response.
         let value = SettingValue::AncMode(AncMode::Anc);
         let device_side = async {
+            respond(&mut device, 0x00, &[0x02]).await;
             receive(&mut device, 0x01).await;
             respond(&mut device, 0x61, &[0x02]).await;
         };
@@ -814,11 +906,7 @@ mod test {
         assert!(written.elapsed() < Duration::from_millis(100));
 
         // Reading the ANC mode is.
-        let device_side = async {
-            respond(&mut device, 0x00, &[0x02]).await;
-            respond(&mut device, 0x60, &[0x02]).await;
-        };
-        let (result, _) = tokio::join!(service.get(SettingId::AncMode), device_side);
+        let (result, _) = tokio::join!(service.get(SettingId::AncMode), respond(&mut device, 0x60, &[0x02]));
         assert_eq!(result.unwrap(), SettingValue::AncMode(AncMode::Anc));
         assert!(written.elapsed() >= ANC_MODE_SETTLE_TIME);
     }
@@ -831,6 +919,7 @@ mod test {
         // notification. An unrelated notification must not count.
         let value = SettingValue::AncMode(AncMode::Transparency);
         let device_side = async {
+            respond(&mut device, 0x00, &[0x03]).await;
             receive(&mut device, 0x01).await;
             receive(&mut device, 0x61).await;
 
@@ -848,7 +937,6 @@ mod test {
         let value = SettingValue::AncMode(AncMode::Off);
         let device_side = async {
             respond(&mut device, 0x61, &[0x00]).await;
-            respond(&mut device, 0x00, &[0x03]).await;
             respond(&mut device, 0x60, &[0x00]).await;
         };
 
@@ -891,16 +979,16 @@ mod test {
             .collect();
 
         // Other presets do not use RACE.
-        let (result, _) = tokio::join!(
-            service.set(SettingValue::EqPreset(EqPreset::Off)),
-            respond(&mut device, 0x45, &[0x00]),
-        );
+        let device_side = async {
+            respond(&mut device, 0x00, &[0x02]).await;
+            respond(&mut device, 0x45, &[0x00]).await;
+        };
+        let (result, _) = tokio::join!(service.set(SettingValue::EqPreset(EqPreset::Off)), device_side);
         result.unwrap();
         assert!(port.outgoing.try_recv().is_err());
 
         let fake = async {
             respond(&mut device, 0x45, &[0x05]).await;
-            respond(&mut device, 0x00, &[0x02]).await;
 
             let read = port.outgoing.recv().await.unwrap();
             assert_eq!((read.command, &read.payload[..]), (0x0a00, &[0x02, 0xe4, 0xe8, 0x03][..]));
@@ -915,6 +1003,73 @@ mod test {
 
         let (result, _) = tokio::join!(service.set(SettingValue::EqPreset(EqPreset::Custom)), fake);
         result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_set_custom_eq_aventho() {
+        let (service, mut device) = setup();
+
+        let eq_packet = |id: u8, payload: &[u8]| Packet {
+            vendor: eq::VENDOR,
+            command: CommandId::new(eq::FEATURE, id),
+            kind: PacketKind::Response,
+            payload: Bytes::copy_from_slice(payload),
+        };
+
+        // Bands as read from an AVENTHO 300: +6 dB and -1.5 dB.
+        let bands = [
+            0x00, 0x04,
+            0x00, 0x96, 0x0b, 0x4f, 0x0a, 0x01, 0x68,
+            0x00, 0xfa, 0x0b, 0x4f, 0x0d, 0x00, 0x00,
+            0x03, 0xe8, 0x0b, 0x4f, 0x0d, 0x00, 0x00,
+            0x0f, 0xa0, 0x0b, 0x4f, 0x0d, 0x00, 0x00,
+            0x1f, 0x40, 0x0b, 0x4f, 0x0b, 0xff, 0xa6,
+        ];
+
+        let device_side = async {
+            respond(&mut device, 0x00, &[0x03]).await;
+
+            let count = device.next().await.unwrap().unwrap();
+            assert_eq!(count.command, CommandId::new(eq::FEATURE, eq::cmd::BAND_COUNT));
+            device.send(eq_packet(eq::cmd::BAND_COUNT, &[0x05])).await.unwrap();
+
+            let read = device.next().await.unwrap().unwrap();
+            assert_eq!(read.command, CommandId::new(eq::FEATURE, eq::cmd::BANDS));
+            device.send(eq_packet(eq::cmd::BANDS, &bands)).await.unwrap();
+
+            // Only bands that differ are written.
+            let mut written = Vec::new();
+            for _ in 0..2 {
+                let set = device.next().await.unwrap().unwrap();
+                assert_eq!(set.command, CommandId::new(eq::FEATURE, eq::cmd::SET_GAINS));
+                device.send(eq_packet(eq::cmd::SET_GAINS, &[])).await.unwrap();
+                written.push(set.payload.to_vec());
+            }
+
+            respond(&mut device, 0x45, &[0x05]).await;
+            written
+        };
+
+        let (result, written) = tokio::join!(service.set_custom_eq(&[6.0, 2.0, 0.0, 0.0, 0.0]), device_side);
+        result.unwrap();
+        assert_eq!(written, [vec![0x01, 0x01, 0x00, 0x78], vec![0x04, 0x04, 0x00, 0x00]]);
+
+        // Wrong number of gains or out of range: nothing is written.
+        let device_side = async {
+            device.next().await.unwrap().unwrap();
+            device.send(eq_packet(eq::cmd::BAND_COUNT, &[0x05])).await.unwrap();
+            device.next().await.unwrap().unwrap();
+            device.send(eq_packet(eq::cmd::BANDS, &bands)).await.unwrap();
+        };
+        let (result, _) = tokio::join!(service.set_custom_eq(&[0.0; 4]), device_side);
+        assert!(matches!(result, Err(Error::InvalidValue)));
+
+        let result = service.set_custom_eq(&[7.0, 0.0, 0.0, 0.0, 0.0]).await;
+        assert!(matches!(result, Err(Error::InvalidValue)));
+
+        // Preview is not supported.
+        let result = service.preview_custom_eq(&[0.0; 5]).await;
+        assert!(matches!(result, Err(Error::Unsupported)));
     }
 
     #[tokio::test]
@@ -1001,9 +1156,14 @@ mod test {
     #[tokio::test]
     async fn test_events() {
         let (service, mut device) = setup();
-        let mut events = service.events().unwrap();
+        let mut events = service.events().await.unwrap();
 
-        // make sure the subscription is registered before the device sends anything
+        // Registration for notifications, not answered.
+        let registration = receive(&mut device, 0x01).await;
+        assert_eq!(&registration.payload[..], &[FEATURE]);
+
+        // Only registers once.
+        let _events = service.events().await.unwrap();
         let (result, _) = tokio::join!(service.model(), respond(&mut device, 0x00, &[0x02]));
         assert_eq!(result.unwrap(), Model::Amiron300);
 
