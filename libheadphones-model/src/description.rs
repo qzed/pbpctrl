@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use crate::action::{ActionInfo, MonitorInfo};
+use crate::action::{ActionInfo, FieldInfo, MonitorInfo};
 use crate::eq::EqualizerInfo;
 use crate::id::{ActionId, GroupId, MonitorId, PropertyId};
 use crate::property::PropertyInfo;
@@ -36,6 +36,10 @@ pub struct Description {
     /// Streams of records the device reports while being monitored, see
     /// `Device::monitor`.
     pub monitors: Vec<MonitorInfo>,
+
+    /// Fields of the details about the device, e.g. firmware versions and
+    /// serial numbers, see `Device::details`. Empty if it has none.
+    pub details: Vec<FieldInfo>,
 
     /// Groups of related settings, states, actions, and monitors, in the
     /// order to show them.
@@ -125,9 +129,6 @@ impl fmt::Display for Model {
 pub struct Features {
     /// Battery levels, see `Device::battery`.
     pub battery: bool,
-
-    /// Device details, see `Device::details`.
-    pub details: bool,
 
     /// Custom EQ, see `Device::equalizer`.
     pub equalizer: Option<EqualizerInfo>,

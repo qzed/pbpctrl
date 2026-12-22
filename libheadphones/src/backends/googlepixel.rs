@@ -21,8 +21,7 @@ use crate::backend::{ChangeStream, Connection, DeviceOps, RecordStream};
 use crate::backends::until_error;
 use crate::change::Change;
 use crate::description::Description;
-use crate::eq::EqBand;
-use crate::info::{Battery, Details};
+use crate::info::Battery;
 use crate::property::PropertyInfo;
 use crate::value::Value;
 use crate::{Backend, Device, Driver, Error};
@@ -132,21 +131,16 @@ impl DeviceOps for PixelBuds {
         }.boxed()
     }
 
-    fn details(&self) -> BoxFuture<'_, Result<Details, Error>> {
+    fn details(&self) -> BoxFuture<'_, Result<Record, Error>> {
         async move {
             self.service.details().await.map_err(Error::from)
         }.boxed()
     }
 
-    fn equalizer(&self) -> BoxFuture<'_, Result<Vec<EqBand>, Error>> {
+    fn equalizer(&self) -> BoxFuture<'_, Result<Vec<f32>, Error>> {
         async move {
             let bands = self.service.custom_eq().await.map_err(Error::from)?;
-
-            let bands = bands.into_iter()
-                .map(|band| EqBand { label: band.name.into(), frequency: None, gain: band.gain })
-                .collect();
-
-            Ok(bands)
+            Ok(bands.into_iter().map(|band| band.gain).collect())
         }.boxed()
     }
 
@@ -255,6 +249,7 @@ mod test {
             properties: vec![SettingId::Mono.info(Model::PixelBudsPro2)],
             actions: Vec::new(),
             monitors: Vec::new(),
+            details: Vec::new(),
             groups: Vec::new(),
         };
 

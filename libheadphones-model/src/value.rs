@@ -53,8 +53,9 @@ pub enum ValueKind {
     /// e.g. the modes a gesture switches between.
     Flags { choices: Vec<Choice>, min: usize },
 
-    /// Text of the given length in bytes, as UTF-8.
-    Text { min_bytes: usize, max_bytes: usize },
+    /// Text of the given length in bytes, as UTF-8. The maximum is optional,
+    /// e.g. for text reported by the device.
+    Text { min_bytes: usize, max_bytes: Option<usize> },
 }
 
 impl ValueKind {
@@ -142,14 +143,7 @@ impl ValueKind {
                 min.is_none_or(|min| *v >= min) && max.is_none_or(|max| *v <= max)
             },
             (Self::Float { min, max, step, .. }, Value::Float(v)) => {
-                let on_step = match step {
-                    Some(step) => {
-                        let steps = (v - min.unwrap_or(0.0)) / step;
-                        (steps - steps.round()).abs() < 1e-6
-                    },
-                    None => true,
-                };
-
+                let on_step = step.is_none_or(|step| on_step(*v, min.unwrap_or(0.0), step));
                 v.is_finite() && min.is_none_or(|min| *v >= min) && max.is_none_or(|max| *v <= max) && on_step
             },
             (Self::Choice(choices), Value::Choice(number)) => offered(choices, number),
@@ -158,7 +152,7 @@ impl ValueKind {
                 numbers.len() >= *min && unique && numbers.iter().all(|n| offered(choices, n))
             },
             (Self::Text { min_bytes, max_bytes }, Value::Text(text)) => {
-                (min_bytes..=max_bytes).contains(&&text.len())
+                text.len() >= *min_bytes && max_bytes.is_none_or(|max| text.len() <= max)
             },
             _ => false,
         }
@@ -180,6 +174,14 @@ impl ValueKind {
         }
     }
 
+}
+
+
+/// Whether the value is a whole number of steps away from the base. Allows
+/// for rounding errors, e.g. of gains given as `f32`.
+pub(crate) fn on_step(value: f64, base: f64, step: f64) -> bool {
+    let steps = (value - base) / step;
+    (steps - steps.round()).abs() < 1e-4
 }
 
 
@@ -304,7 +306,7 @@ mod test {
         assert_eq!(flags.format(&Value::Flags(vec![])), "none");
         assert_eq!(flags.label(&Value::Flags(vec![1, 2])), "OFF, ANC");
 
-        let text = ValueKind::Text { min_bytes: 1, max_bytes: 30 };
+        let text = ValueKind::Text { min_bytes: 1, max_bytes: Some(30) };
         assert_eq!(text.parse("My buds").unwrap(), Value::Text("My buds".into()));
         assert_eq!(text.format(&Value::Text("My buds".into())), "My buds");
     }
@@ -340,9 +342,13 @@ mod test {
         assert!(!flags.contains(&Value::Flags(vec![1, 1])));
         assert!(!flags.contains(&Value::Flags(vec![1, 4])));
 
-        let text = ValueKind::Text { min_bytes: 1, max_bytes: 4 };
+        let text = ValueKind::Text { min_bytes: 1, max_bytes: Some(4) };
         assert!(text.contains(&Value::Text("abcd".into())));
         assert!(!text.contains(&Value::Text("".into())));
         assert!(!text.contains(&Value::Text("äbcd".into())));
+
+        let text = ValueKind::Text { min_bytes: 0, max_bytes: None };
+        assert!(text.contains(&Value::Text("".into())));
+        assert!(text.contains(&Value::Text("x".repeat(1000))));
     }
 }

@@ -6,7 +6,7 @@
 
 use headphones_model as generic;
 use headphones_model::{
-    Access, ActionInfo, Change, Choice, ChoiceName, Description, Details, EqBandInfo, EqualizerInfo, Features,
+    Access, ActionInfo, Change, Choice, ChoiceName, Description, EqBandInfo, EqualizerInfo, Features,
     FieldId, FieldInfo, FormFactor, GroupId, GroupInfo, MonitorInfo, Part, PropertyId, PropertyInfo, Record,
     Unit, Value, ValueKind, known,
 };
@@ -57,7 +57,6 @@ impl Service {
             form_factor: Some(FormFactor::Earbuds),
             features: Features {
                 battery: true,
-                details: true,
                 equalizer: Some(EqualizerInfo {
                     bands: types::EQ_BANDS.iter()
                         .map(|name| EqBandInfo { label: (*name).into(), frequency: None })
@@ -66,55 +65,86 @@ impl Service {
                     max: *types::EQ_GAIN_RANGE.end(),
                     step: None,
                     preview: false,
+                    selected_by: None,
                 }),
                 changes: true,
             },
             properties,
             actions,
             monitors,
+            details: details(),
             groups,
         })
     }
 
-    /// Firmware versions, serial numbers, and hardware details of the buds.
-    pub async fn details(&self) -> Result<Details, Error> {
+    /// Firmware versions, serial numbers, and hardware details of the buds,
+    /// as far as they provide them, see [`details`].
+    pub async fn details(&self) -> Result<Record, Error> {
         let software = self.software_info().await?;
         let hardware = self.hardware_info().await?;
 
-        let mut details = Details::default();
+        let mut details = Record::new();
+        let mut text = |id: FieldId, text: String| {
+            if !text.is_empty() {
+                details.push(id, Value::Text(text));
+            }
+        };
 
         if let Some(firmware) = software.firmware {
             let parts = [(Part::Left, firmware.left), (Part::Right, firmware.right), (Part::Case, firmware.case)];
-            details.firmware = parts.into_iter()
-                .filter_map(|(part, version)| Some((part, version?.version_string)))
-                .filter(|(_, version)| !version.is_empty())
-                .collect();
+            for (part, version) in parts {
+                if let Some(version) = version {
+                    text(known::detail::firmware(part), version.version_string);
+                }
+            }
         }
 
         if let Some(serials) = hardware.serial_number {
             let parts = [(Part::Left, serials.left), (Part::Right, serials.right), (Part::Case, serials.case)];
-            details.serial_numbers = parts.into_iter()
-                .filter(|(_, serial)| !serial.is_empty())
-                .collect();
+            for (part, serial) in parts {
+                text(known::detail::serial_number(part), serial);
+            }
         }
 
         if let Some(sku) = hardware.sku {
-            details.other.push(("SKU".into(), sku.to_string()));
+            text(DETAIL_SKU, sku.to_string());
         }
 
-        let versions = [
-            ("Hardware version (buds)", hardware.bud_version),
-            ("Hardware version (case)", hardware.case_version),
-        ];
-
-        for (label, version) in versions {
+        let versions = [(DETAIL_HARDWARE_BUDS, hardware.bud_version), (DETAIL_HARDWARE_CASE, hardware.case_version)];
+        for (id, version) in versions {
             if let Some(name) = version.and_then(types::hardware_version_name) {
-                details.other.push((label.into(), name));
+                text(id, name);
             }
         }
 
         Ok(details)
     }
+}
+
+
+/// Field of [`Service::details`] with the SKU of the buds.
+pub const DETAIL_SKU: FieldId = FieldId::from_static("sku");
+
+/// Field of [`Service::details`] with the hardware version of the buds.
+pub const DETAIL_HARDWARE_BUDS: FieldId = FieldId::from_static("hardware-version-buds");
+
+/// Field of [`Service::details`] with the hardware version of the case.
+pub const DETAIL_HARDWARE_CASE: FieldId = FieldId::from_static("hardware-version-case");
+
+/// Fields of [`Service::details`].
+pub fn details() -> Vec<FieldInfo> {
+    use known::detail::{firmware_info, serial_number_info};
+
+    let parts = [Part::Left, Part::Right, Part::Case];
+
+    parts.into_iter().map(firmware_info)
+        .chain(parts.into_iter().map(serial_number_info))
+        .chain([
+            FieldInfo::text(DETAIL_SKU, "SKU"),
+            FieldInfo::text(DETAIL_HARDWARE_BUDS, "Hardware version (buds)"),
+            FieldInfo::text(DETAIL_HARDWARE_CASE, "Hardware version (case)"),
+        ])
+        .collect()
 }
 
 
@@ -588,6 +618,11 @@ mod test {
 
     #[test]
     fn test_descriptions() {
+        // Detail fields are unique.
+        let fields = details();
+        for (i, field) in fields.iter().enumerate() {
+            assert!(!fields[..i].iter().any(|f| f.id == field.id), "{}", field.id);
+        }
 
         for model in MODELS {
             for id in SettingId::ALL {

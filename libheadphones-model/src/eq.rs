@@ -1,5 +1,8 @@
 //! Custom EQ.
 
+use crate::value::{on_step, Value};
+use crate::PropertyId;
+
 
 /// What the custom EQ of a device offers, see
 /// [`Features::equalizer`](crate::Features::equalizer).
@@ -21,6 +24,11 @@ pub struct EqualizerInfo {
     /// Whether gains can be applied without storing them, see
     /// `Device::preview_equalizer`.
     pub preview: bool,
+
+    /// Property and value that select the custom EQ, if it is one of several
+    /// presets, e.g. `eq-preset` set to `custom`. The gains only apply while
+    /// it is selected. Storing gains selects it.
+    pub selected_by: Option<(PropertyId, Value)>,
 }
 
 impl EqualizerInfo {
@@ -35,13 +43,7 @@ impl EqualizerInfo {
             return false;
         }
 
-        match self.step {
-            Some(step) => {
-                let steps = (gain - self.min) / step;
-                (steps - steps.round()).abs() < 1e-3
-            },
-            None => true,
-        }
+        self.step.is_none_or(|step| on_step(gain.into(), self.min.into(), step.into()))
     }
 }
 
@@ -65,20 +67,6 @@ impl EqBandInfo {
 }
 
 
-/// Band of the custom EQ, with its gain.
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct EqBand {
-    /// Short human-readable name, e.g. `Bass` or `100 Hz`.
-    pub label: String,
-
-    /// Center or corner frequency in Hz, if known.
-    pub frequency: Option<f32>,
-
-    /// Gain in dB.
-    pub gain: f32,
-}
-
 /// Name of a band by its frequency, e.g. `100 Hz` or `1.5 kHz`.
 pub fn frequency_label(frequency: f32) -> String {
     if frequency >= 1000.0 {
@@ -97,7 +85,7 @@ mod test {
     #[test]
     fn test_contains() {
         let bands = vec![EqBandInfo::with_frequency(100.0), EqBandInfo::with_frequency(1000.0)];
-        let info = EqualizerInfo { bands, min: -6.0, max: 6.0, step: Some(0.5), preview: false };
+        let info = EqualizerInfo { bands, min: -6.0, max: 6.0, step: Some(0.5), preview: false, selected_by: None };
         assert!(info.contains(-6.0));
         assert!(info.contains(2.5));
         assert!(!info.contains(2.4));
@@ -110,6 +98,11 @@ mod test {
 
         let info = EqualizerInfo { step: None, ..info };
         assert!(info.contains(2.4));
+
+        // Steps not exactly representable as `f32`.
+        let info = EqualizerInfo { step: Some(0.1), ..info };
+        assert!(info.contains(0.3));
+        assert!(!info.contains(0.35));
     }
 
     #[test]

@@ -10,8 +10,7 @@ use tokio_util::sync::CancellationToken;
 use crate::action::{check_params, Record};
 use crate::backend::{ChangeStream, DeviceOps, RecordStream};
 use crate::description::Description;
-use crate::eq::EqBand;
-use crate::info::{Battery, Details};
+use crate::info::Battery;
 use crate::property::PropertyInfo;
 use crate::value::Value;
 use crate::{ActionId, Error, MonitorId, PropertyId};
@@ -138,21 +137,28 @@ impl Device {
         self.inner.ops.battery().await
     }
 
-    /// Details about the device, e.g. firmware versions and serial numbers.
-    /// Fails with [`Error::Unsupported`] if not available, see
-    /// [`Features::details`].
-    ///
-    /// [`Features::details`]: crate::Features::details
-    pub async fn details(&self) -> Result<Details, Error> {
+    /// Details about the device, e.g. firmware versions and serial numbers,
+    /// with the fields of [`Description::details`] the device provides.
+    /// Fails with [`Error::Unsupported`] if it has none.
+    pub async fn details(&self) -> Result<Record, Error> {
+        if self.describe().await?.details.is_empty() {
+            return Err(Error::Unsupported);
+        }
+
         self.inner.ops.details().await
     }
 
-    /// Bands of the stored custom EQ, with their gains. Fails with
-    /// [`Error::Unsupported`] if the device has no custom EQ, see
-    /// [`Features::equalizer`].
+    /// Gains of the stored custom EQ in dB, one for each band of
+    /// [`EqualizerInfo::bands`]. Fails with [`Error::Unsupported`] if the
+    /// device has no custom EQ, see [`Features::equalizer`]. The gains only
+    /// apply while the custom EQ is selected, see
+    /// [`EqualizerInfo::selected_by`].
     ///
+    /// [`EqualizerInfo::bands`]: crate::EqualizerInfo::bands
+    /// [`EqualizerInfo::selected_by`]: crate::EqualizerInfo::selected_by
     /// [`Features::equalizer`]: crate::Features::equalizer
-    pub async fn equalizer(&self) -> Result<Vec<EqBand>, Error> {
+    pub async fn equalizer(&self) -> Result<Vec<f32>, Error> {
+        self.describe().await?.features.equalizer.as_ref().ok_or(Error::Unsupported)?;
         self.inner.ops.equalizer().await
     }
 
@@ -316,6 +322,7 @@ mod test {
                 ],
                 actions: Vec::new(),
                 monitors: Vec::new(),
+                details: Vec::new(),
                 groups: Vec::new(),
             };
 

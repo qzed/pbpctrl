@@ -11,9 +11,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::action::{ActionInfo, MonitorInfo, Record};
 use crate::description::Description;
-use crate::eq::EqBand;
 use crate::change::Change;
-use crate::info::{Battery, Details};
+use crate::info::Battery;
 use crate::property::PropertyInfo;
 use crate::value::Value;
 use crate::{Device, Error};
@@ -99,14 +98,14 @@ pub trait DeviceOps: Send + Sync {
     }
 
     /// Device details, see [`Device::details`]. Must be implemented if the
-    /// description lists this feature.
-    fn details(&self) -> BoxFuture<'_, Result<Details, Error>> {
+    /// description lists detail fields.
+    fn details(&self) -> BoxFuture<'_, Result<Record, Error>> {
         Box::pin(async { Err(Error::Unsupported) })
     }
 
-    /// Bands of the custom EQ, see [`Device::equalizer`]. Must be
+    /// Gains of the custom EQ, see [`Device::equalizer`]. Must be
     /// implemented if the description lists this feature.
-    fn equalizer(&self) -> BoxFuture<'_, Result<Vec<EqBand>, Error>> {
+    fn equalizer(&self) -> BoxFuture<'_, Result<Vec<f32>, Error>> {
         Box::pin(async { Err(Error::Unsupported) })
     }
 

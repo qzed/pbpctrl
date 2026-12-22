@@ -116,6 +116,18 @@ pub struct Record {
     pub values: Vec<(FieldId, Value)>,
 }
 
+impl FieldInfo {
+    /// Field without description and default.
+    pub fn new(id: FieldId, label: impl Into<String>, kind: ValueKind) -> Self {
+        Self { id, label: label.into(), description: None, kind, default: None }
+    }
+
+    /// Field with text reported by the device, e.g. a firmware version.
+    pub fn text(id: FieldId, label: impl Into<String>) -> Self {
+        Self::new(id, label, ValueKind::Text { min_bytes: 0, max_bytes: None })
+    }
+}
+
 impl Record {
     pub fn new() -> Self {
         Self::default()

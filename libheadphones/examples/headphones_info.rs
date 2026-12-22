@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use headphones::{Device, Registry};
+use headphones::{known, Device, Registry};
 
 
 fn main() -> Result<()> {
@@ -47,33 +47,25 @@ async fn show(device: &Device) -> Result<()> {
         println!("  {:<10} {percent}{charging}{remaining}", level.part.label());
     }
 
+    let description = device.describe().await?;
+
+    if let Some(name) = description.property(&known::property::NAME) {
+        println!();
+        println!("name: {}", name.format(&device.get(&name.id).await?));
+    }
+
+    if description.details.is_empty() {
+        return Ok(());
+    }
+
+    // Fields in the order of the description, with their labels.
     let details = device.details().await?;
     println!();
 
-    if let Some(name) = &details.name {
-        println!("name:  {name}");
-    }
-
-    if let Some(color) = &details.color {
-        println!("color: {color}");
-    }
-
-    if !details.firmware.is_empty() {
-        println!("firmware:");
-        for (part, version) in &details.firmware {
-            println!("  {:<10} {version}", part.label());
+    for field in &description.details {
+        if let Some(value) = details.get(&field.id) {
+            println!("{:<28} {}", format!("{}:", field.label), field.kind.format(value));
         }
-    }
-
-    if !details.serial_numbers.is_empty() {
-        println!("serial numbers:");
-        for (part, serial) in &details.serial_numbers {
-            println!("  {:<10} {serial}", part.label());
-        }
-    }
-
-    for (label, value) in &details.other {
-        println!("{label}: {value}");
     }
 
     Ok(())

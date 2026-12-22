@@ -114,29 +114,6 @@ impl fmt::Display for ChargingState {
 }
 
 
-/// Details about a device, e.g. for an "about" page.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Details {
-    /// Name stored on the device, if it has one. The name known to the
-    /// system may differ.
-    pub name: Option<String>,
-
-    /// Firmware versions of the parts of the device.
-    pub firmware: Vec<(Part, String)>,
-
-    /// Serial numbers of the parts of the device.
-    pub serial_numbers: Vec<(Part, String)>,
-
-    /// Color of the device, if known.
-    pub color: Option<String>,
-
-    /// Other information provided by the vendor crate, as pairs of a
-    /// human-readable label and value.
-    pub other: Vec<(String, String)>,
-}
-
-
 /// Serialization of an optional duration in whole seconds.
 #[cfg(feature = "serde")]
 mod seconds {

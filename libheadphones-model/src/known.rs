@@ -54,9 +54,63 @@ pub mod group {
 }
 
 
+/// Well-known fields of device details, see `Description::details`.
+pub mod detail {
+    use crate::action::FieldInfo;
+    use crate::id::FieldId;
+    use crate::info::Part;
+
+    /// Color of the device, as text.
+    pub const COLOR: FieldId = FieldId::from_static("color");
+
+    /// Firmware version of a part of the device, as text.
+    pub const fn firmware(part: Part) -> FieldId {
+        match part {
+            Part::Device => FieldId::from_static("firmware"),
+            Part::Left => FieldId::from_static("firmware-left"),
+            Part::Right => FieldId::from_static("firmware-right"),
+            Part::Case => FieldId::from_static("firmware-case"),
+        }
+    }
+
+    /// Serial number of a part of the device, as text.
+    pub const fn serial_number(part: Part) -> FieldId {
+        match part {
+            Part::Device => FieldId::from_static("serial-number"),
+            Part::Left => FieldId::from_static("serial-number-left"),
+            Part::Right => FieldId::from_static("serial-number-right"),
+            Part::Case => FieldId::from_static("serial-number-case"),
+        }
+    }
+
+    /// Description of the color field.
+    pub fn color_info() -> FieldInfo {
+        FieldInfo::text(COLOR, "Color")
+    }
+
+    /// Description of the firmware version field of a part.
+    pub fn firmware_info(part: Part) -> FieldInfo {
+        FieldInfo::text(firmware(part), with_part("Firmware version", part))
+    }
+
+    /// Description of the serial number field of a part.
+    pub fn serial_number_info(part: Part) -> FieldInfo {
+        FieldInfo::text(serial_number(part), with_part("Serial number", part))
+    }
+
+    fn with_part(label: &str, part: Part) -> String {
+        match part {
+            Part::Device => label.into(),
+            part => format!("{label} ({})", part.label().to_lowercase()),
+        }
+    }
+}
+
+
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::info::Part;
 
     #[test]
     fn test_unique() {
@@ -67,5 +121,18 @@ mod test {
         for (i, id) in group::ALL.iter().enumerate() {
             assert!(!group::ALL[..i].contains(id), "{id}");
         }
+
+        let parts = [Part::Device, Part::Left, Part::Right, Part::Case];
+        let details: Vec<_> = parts.into_iter()
+            .flat_map(|part| [detail::firmware(part), detail::serial_number(part)])
+            .chain([detail::COLOR])
+            .collect();
+
+        for (i, id) in details.iter().enumerate() {
+            assert!(!details[..i].contains(id), "{id}");
+        }
+
+        assert_eq!(detail::firmware_info(Part::Left).label, "Firmware version (left bud)");
+        assert_eq!(detail::serial_number_info(Part::Device).label, "Serial number");
     }
 }

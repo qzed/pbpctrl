@@ -59,8 +59,13 @@ async fn command(device: &Device, gains: &[f32], preview: bool) -> Result<()> {
         device.set_equalizer(gains).await?;
     }
 
-    for band in device.equalizer().await? {
-        println!("  {:<14} {:+.1} dB", band.label, band.gain);
+    for (band, gain) in info.bands.iter().zip(device.equalizer().await?) {
+        println!("  {:<14} {gain:+.1} dB", band.label);
+    }
+
+    if let Some((id, value)) = &info.selected_by {
+        let property = description.property(id).context("unknown property")?;
+        println!("selected by: {id} = {}", property.format(value));
     }
 
     Ok(())

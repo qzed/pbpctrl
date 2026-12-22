@@ -80,7 +80,10 @@ async fn command(device: &Device, args: &[&str], force: bool) -> Result<()> {
                     },
                     ValueKind::Choice(c) => choices(c),
                     ValueKind::Flags { choices: c, min } => format!("at least {min} of: {}", choices(c)),
-                    ValueKind::Text { min_bytes, max_bytes } => format!("text, {min_bytes}..{max_bytes} bytes"),
+                    ValueKind::Text { min_bytes, max_bytes } => match max_bytes {
+                        Some(max) => format!("text, {min_bytes}..{max} bytes"),
+                        None => format!("text, at least {min_bytes} bytes"),
+                    },
                 };
 
                 let group = setting.group.as_deref().unwrap_or_default();

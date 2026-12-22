@@ -30,10 +30,10 @@ mod error;
 
 pub use action::{ActionInfo, FieldInfo, MonitorInfo, Record};
 pub use description::{Description, Features, FormFactor, GroupInfo, Model};
-pub use eq::{EqBand, EqBandInfo, EqualizerInfo};
+pub use eq::{EqBandInfo, EqualizerInfo};
 pub use error::Error;
 pub use change::Change;
 pub use id::{ActionId, ChoiceName, FieldId, GroupId, Id, InvalidId, MonitorId, PropertyId};
-pub use info::{Battery, BatteryLevel, ChargingState, Details, Part};
+pub use info::{Battery, BatteryLevel, ChargingState, Part};
 pub use property::{Access, PropertyInfo};
 pub use value::{Choice, Unit, Value, ValueKind};

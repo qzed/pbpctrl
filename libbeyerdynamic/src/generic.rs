@@ -6,8 +6,8 @@
 
 use headphones_model as generic;
 use headphones_model::{
-    Access, ActionInfo, Change, Choice, ChoiceName, Description, Details, EqBandInfo, EqualizerInfo, Features, FormFactor,
-    GroupId, GroupInfo, Part, PropertyId, PropertyInfo, Value, ValueKind, known,
+    Access, ActionInfo, Change, Choice, ChoiceName, Description, EqBandInfo, EqualizerInfo, Features, FieldInfo, FormFactor,
+    GroupId, GroupInfo, Part, PropertyId, PropertyInfo, Record, Value, ValueKind, known,
 };
 
 use num_enum::FromPrimitive;
@@ -54,19 +54,23 @@ impl Service {
             form_factor,
             features: Features {
                 battery: true,
-                details: true,
                 equalizer: model.custom_eq_frequencies().map(|frequencies| EqualizerInfo {
                     bands: frequencies.iter().copied().map(EqBandInfo::with_frequency).collect(),
                     min: *eq::GAIN_RANGE.start(),
                     max: *eq::GAIN_RANGE.end(),
                     step: Some(eq::GAIN_STEP),
                     preview: model.can_preview_custom_eq(),
+                    selected_by: Some((
+                        SettingId::EqPreset.id(),
+                        SettingValue::EqPreset(types::EqPreset::Custom).to_value(),
+                    )),
                 }),
                 changes: true,
             },
             properties,
             actions,
             monitors: Vec::new(),
+            details: details(model),
             groups,
         })
     }
@@ -173,37 +177,64 @@ impl Service {
         Ok(battery_levels(battery, remaining))
     }
 
-    /// Name, firmware versions, serial numbers, and color of the device, as
-    /// far as it provides them.
-    pub async fn details(&self) -> Result<Details, Error> {
+    /// Firmware versions, serial numbers, and color of the device, as far
+    /// as it provides them, see [`details`].
+    pub async fn details(&self) -> Result<Record, Error> {
         use types::{Firmware as F, SerialNumbers as S};
+        use known::detail::{firmware, serial_number, COLOR};
 
-        let mut details = Details {
-            name: optional(self.name().await)?,
-            ..Default::default()
-        };
+        let mut details = Record::new();
 
-        if let Some(firmware) = optional(self.firmware().await)? {
-            details.firmware = match firmware {
-                F::Headset { version } => vec![(Part::Device, version.to_string())],
-                F::Earbuds { left, right, case } => [(Part::Left, left), (Part::Right, right), (Part::Case, case)]
-                    .into_iter()
-                    .filter_map(|(part, version)| Some((part, version?.to_string())))
-                    .collect(),
+        if let Some(versions) = optional(self.firmware().await)? {
+            let versions = match versions {
+                F::Headset { version } => vec![(Part::Device, Some(version))],
+                F::Earbuds { left, right, case } => vec![(Part::Left, left), (Part::Right, right), (Part::Case, case)],
             };
+
+            for (part, version) in versions {
+                if let Some(version) = version {
+                    details.push(firmware(part), Value::Text(version.to_string()));
+                }
+            }
         }
 
         if let Some(serials) = optional(self.serial_numbers().await)? {
-            details.serial_numbers = match serials {
+            let serials = match serials {
                 S::Headset { serial } => vec![(Part::Device, serial)],
                 S::Earbuds { left, right } => vec![(Part::Left, left), (Part::Right, right)],
             };
+
+            for (part, serial) in serials {
+                details.push(serial_number(part), Value::Text(serial));
+            }
         }
 
-        details.color = optional(self.color().await)?.map(|c| c.color.to_string());
+        if let Some(color) = optional(self.color().await)? {
+            details.push(COLOR, Value::Text(color.color.to_string()));
+        }
 
         Ok(details)
     }
+}
+
+/// Fields of [`Service::details`] on the given model.
+pub fn details(model: Model) -> Vec<FieldInfo> {
+    use known::detail::{color_info, firmware_info, serial_number_info};
+
+    let earbuds = model.is_earbuds();
+    let mut fields = Vec::new();
+
+    if earbuds != Some(true) {
+        fields.extend([firmware_info(Part::Device), serial_number_info(Part::Device)]);
+    }
+
+    if earbuds != Some(false) {
+        fields.extend([Part::Left, Part::Right, Part::Case].map(firmware_info));
+        fields.extend([Part::Left, Part::Right].map(serial_number_info));
+    }
+
+    fields.push(color_info());
+    fields
 }
 
 /// Property of a device in the generic model: a setting, or one of the
@@ -305,7 +336,7 @@ impl Property {
                     "Name".into(),
                     "Name of the device, as shown when connecting to it.",
                     Some(Group::Device),
-                    ValueKind::Text { min_bytes: 1, max_bytes: NAME_MAX_BYTES },
+                    ValueKind::Text { min_bytes: 1, max_bytes: Some(NAME_MAX_BYTES) },
                     Access::SETTING,
                 )
             },
@@ -693,7 +724,20 @@ mod test {
                     assert_eq!(choices.len(), values.len(), "{id}");
                 }
             }
+
+            // Detail fields are unique.
+            let fields = details(model);
+            for (i, field) in fields.iter().enumerate() {
+                assert!(!fields[..i].iter().any(|f| f.id == field.id), "{}", field.id);
+            }
         }
+
+        assert_eq!(details(Model::Aventho300).len(), 3);
+        assert_eq!(details(Model::Amiron300).len(), 6);
+
+        // The custom EQ is selected by an offered value of the EQ preset.
+        let (id, value) = (SettingId::EqPreset.id(), SettingValue::EqPreset(types::EqPreset::Custom).to_value());
+        assert!(SettingId::EqPreset.info(Model::Amiron300).kind.contains(&value), "{id}");
     }
 
     #[test]
