@@ -3,6 +3,7 @@ resolver = "2"
 
 members = [
     "cli",
+    "libgaia",
     "libgfps",
     "libmaestro",
     "librfcomm",
