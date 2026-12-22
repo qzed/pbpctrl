@@ -50,7 +50,7 @@ async fn read(service: &Service) -> Result<()> {
     let model = service.model().await?;
 
     print("feature version", service.feature_version().await);
-    print("color", service.color().await.map(|c| format!("{} ({:?} connected)", c.index, c.connected)));
+    print("color", service.color().await.map(|c| format!("{} ({:?} connected)", c.color, c.connected)));
     print("play status", service.play_status().await);
     println!();
 

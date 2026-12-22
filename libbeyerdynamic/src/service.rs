@@ -14,7 +14,7 @@ use tokio::time::Instant;
 
 use crate::controls::{MediaControl, PlayStatus, TouchControls, VoicePrompts};
 use crate::settings::{InvalidValue, SettingId, SettingValue};
-use crate::types::{Battery, Color, EqPreset, FirmwareVersion, InvalidPayload, Model, RemainingTime};
+use crate::types::{Battery, ColorInfo, EqPreset, FirmwareVersion, InvalidPayload, Model, RemainingTime};
 use crate::{eq, FEATURE, VENDOR};
 
 
@@ -344,8 +344,8 @@ impl Service {
     }
 
     /// Color and connected buds.
-    pub async fn color(&self) -> Result<Color, Error> {
-        self.read(cmd::COLOR, Color::decode).await
+    pub async fn color(&self) -> Result<ColorInfo, Error> {
+        self.read(cmd::COLOR, ColorInfo::decode).await
     }
 
     /// Control media playback on the connected source.

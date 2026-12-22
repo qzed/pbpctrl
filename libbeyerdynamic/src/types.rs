@@ -110,20 +110,55 @@ impl RemainingTime {
 
 /// Color of the device, and which buds are connected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Color {
-    /// Index of the color: 0 on a black AMIRON 300 and AVENTHO 300. The app
-    /// shows a different product image for 1, presumably white.
-    pub index: u8,
+pub struct ColorInfo {
+    pub color: Color,
 
     /// Connected buds. Always both on headphones.
     pub connected: ConnectedBuds,
 }
 
-impl Color {
+impl ColorInfo {
     pub fn decode(payload: &[u8]) -> Result<Self, InvalidPayload> {
         match *payload {
-            [index, connected, ..] => Ok(Self { index, connected: ConnectedBuds::from_primitive(connected) }),
+            [color, connected, ..] => Ok(Self {
+                color: Color::from_primitive(color),
+                connected: ConnectedBuds::from_primitive(connected),
+            }),
             _ => Err(InvalidPayload),
+        }
+    }
+}
+
+/// Color of the device.
+///
+/// Black devices report 0. The app shows a different product image for 1,
+/// which presumably is white, as both models are available in black and
+/// white.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoPrimitive, FromPrimitive)]
+pub enum Color {
+    Black = 0,
+    White = 1,
+
+    #[num_enum(catch_all)]
+    Unknown(u8),
+}
+
+impl Color {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Black => "black",
+            Self::White => "white",
+            Self::Unknown(_) => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for Color {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown(x) => write!(f, "unknown ({x})"),
+            _ => write!(f, "{}", self.as_str()),
         }
     }
 }
@@ -329,9 +364,10 @@ mod test {
 
     #[test]
     fn test_color() {
-        let color = Color { index: 0, connected: ConnectedBuds::Both };
-        assert_eq!(Color::decode(&[0x00, 0x03]), Ok(color));
-        assert_eq!(Color::decode(&[0x00]), Err(InvalidPayload));
+        let color = ColorInfo { color: Color::Black, connected: ConnectedBuds::Both };
+        assert_eq!(ColorInfo::decode(&[0x00, 0x03]), Ok(color));
+        assert_eq!(ColorInfo::decode(&[0x07, 0x01]).unwrap().color, Color::Unknown(7));
+        assert_eq!(ColorInfo::decode(&[0x00]), Err(InvalidPayload));
     }
 
     #[test]
