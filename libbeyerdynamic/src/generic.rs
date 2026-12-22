@@ -187,7 +187,7 @@ impl Service {
 
         let mut details = Record::new();
 
-        if let Some(versions) = optional(self.firmware().await)? {
+        if let Some(versions) = detail(self.firmware().await)? {
             let versions = match versions {
                 F::Headset { version } => vec![(Part::Device, Some(version))],
                 F::Earbuds { left, right, case } => vec![(Part::Left, left), (Part::Right, right), (Part::Case, case)],
@@ -200,7 +200,7 @@ impl Service {
             }
         }
 
-        if let Some(serials) = optional(self.serial_numbers().await)? {
+        if let Some(serials) = detail(self.serial_numbers().await)? {
             let serials = match serials {
                 S::Headset { serial } => vec![(Part::Device, Some(serial))],
                 S::Earbuds { left, right } => vec![(Part::Left, left), (Part::Right, right)],
@@ -213,7 +213,7 @@ impl Service {
             }
         }
 
-        if let Some(color) = optional(self.color().await)? {
+        if let Some(color) = detail(self.color().await)? {
             details.push(COLOR, Value::Text(color.color.to_string()));
         }
 
@@ -428,6 +428,18 @@ impl MediaControl {
 
 
 /// Treat information the device does not provide as missing.
+/// A detail, unless the device does not provide it or sent something that
+/// cannot be decoded, which should not prevent showing the others.
+fn detail<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
+    match result {
+        Err(err @ Error::InvalidPayload { .. }) => {
+            tracing::warn!("skipping detail: {err}");
+            Ok(None)
+        },
+        result => optional(result),
+    }
+}
+
 fn optional<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
     match result {
         Ok(value) => Ok(Some(value)),
