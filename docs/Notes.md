@@ -144,7 +144,7 @@ If this is indeed the level of the case, it is likely the last value known to th
 
 The AMIRON 300 is based on an Airoha chip (its Device ID vendor is `0x0094`, Airoha, and via the Fast Pair message stream it reports the SDK version `IoT_SDK_for_BT_Audio_V3.10.0.AB156x`, i.e. the AB156x series), but settings are changed via a protocol that uses the framing of Qualcomm's GAIA protocol.
 According to [PairFree][pairfree-beyerdynamic], which derived its information from the beyerdynamic Android app (`com.beyerdynamic.app`), the same commands are also used on other current beyerdynamic models, including the AVENTHO 300.
-The latter is Qualcomm-based and uses actual GAIA v3, partially also with Qualcomm's own commands.
+The latter is Qualcomm-based and uses actual GAIA v3 (see [below](#beyerdynamic-aventho-300)).
 The information below has been verified on the AMIRON 300 (firmware 3.2.1), partially by capturing the traffic of the beyerdynamic app (version 3.1) via the Android HCI snoop log.
 
 The buds advertise the following services (apart from the standard audio profiles and Device ID):
@@ -163,7 +163,7 @@ The buds advertise the following services (apart from the standard audio profile
 Frames have the format `ff <version> <flags> <length> <vendor:u16> <command:u16> <payload> [<checksum>]`, with all multi-byte values in big endian.
 The length counts only the payload.
 Flag `0x01` adds a checksum byte (XOR of all preceding frame bytes), flag `0x02` makes the length 16 bits wide (version 4 and above).
-The AMIRON 300 uses version 4, the AVENTHO 300 version 3 (unverified).
+The AMIRON 300 uses version 4, the AVENTHO 300 version 3.
 
 The command word consists of a 7-bit feature ID, a 2-bit packet type (0: command, 1: notification, 2: response, 3: error), and a 7-bit command ID, from most to least significant bit.
 beyerdynamic uses vendor ID `0x2e50` and feature `0x11`, so a command `cmd` has the word `0x2200 | cmd` and its response `0x2300 | cmd`.
@@ -196,15 +196,15 @@ Commands used by the app and verified with the buds (read / write):
 | `49` | | Play status (according to PairFree) | `01` |
 | `4a` | | Device name | UTF-8 string without terminator |
 | `4c` | `4d` | Auto-off timer | Minutes: 15, 30, 60, 120, or 0 for never |
-| `4e` | `4f` | Voice assistant | 1: on, 0: off |
+| `4e` | `4f` | Voice assistant | 0: default assistant of the phone, 1: none (according to the app) |
 | `59` | `5a` | Touch controls | Ten pairs of slot and action, slots `00` to `04` for the left and `20` to `24` for the right bud, actions 0 to 7; always written as a whole |
 | `5b` | `5c` | Voice prompt language | E.g. 2, 3 |
-| `5e` | `5f` | Voice prompts | 0 or 1 |
+| `5e` | `5f` | Voice prompts | 0: on, 1: off |
 | `60` | `61` | ANC mode | 0: off, 1: transparency, 2: ANC (see below) |
 | `62` | `63` | Low latency mode | 1: on, 0: off |
-| `64` | `65` | Wearing detection | Read: `00 05 08`, write: one byte `(function << 2) \| state` with function 0 to 2 and state 0 (on) or 1 (off) |
+| `64` | `65` | Wearing detection | List of entries `(function << 2) \| state`, state 0: on, 1: off, functions (according to the app) 0: pause and resume playback, 1: accept and end calls, 2: turn off touch controls. Written one entry at a time. |
 | `66` | `67` | Voice prompt types | Read with payload `00`, write `00 <(type << 2) \| off>` with types 0 to 13 |
-| `70` | `71` | Sidetone | 0 or 1, unclear which is on |
+| `70` | `71` | Sidetone | 0: on, 1: off (according to the app) |
 | `7e` | `7f` | LDAC | 1: on, 0: off. The buds disconnect about one second after a write and reconnect a few seconds later. |
 
 The app does not use commands `01` (notification subscription according to PairFree), `03` (feature version), `46` / `47` (custom EQ), and `72` / `73` (sidetone level), and the buds do not respond to `03`, `46`, and `72`.
@@ -245,3 +245,65 @@ When connecting, the app reads the NVKeys (persistent configuration entries) `0x
 While a band is being changed, the app sends the EQ parameters via `0x0e2b` (same format as NVKey `0xef00`) and filter coefficients computed by the app via `0x0e03`, which are applied immediately.
 To save the EQ, the app then writes the NVKeys `0xef00`, `0xef10`, `0xef20`, `0xe42c`, and `0xe402` via `0x0a03` and `0x0a01`, on the other bud via the relay commands `0x0d00` and `0x0d01`, and applies them via `0x09fd` and `0x0900`.
 Finally, it selects the custom EQ via command `45` with value 5.
+
+## beyerdynamic AVENTHO 300
+
+The AVENTHO 300 is based on a Qualcomm chip and uses the same commands as the AMIRON 300 (see above), sent via GAIA version 3.
+The information below has been verified on the AVENTHO 300 (firmware 1.0.24, feature version 3), apart from what is marked as taken from the beyerdynamic app (version 3.1, decompiled).
+
+The settings protocol is available via the RFCOMM service `54943f52-bd0d-48a0-855a-3b5471a6b4ab`.
+The headphones do not advertise Qualcomm's standard GAIA UUID.
+
+### Differences to the AMIRON 300
+
+- Unsupported commands are rejected with an error response with status 1, instead of being ignored.
+- The serial number (`02`) is a single plain string without length prefix and terminator.
+- Battery (`06`) is a single level, remaining time (`41`) a single pair of hours and minutes.
+- The auto-off timer (`4c`) is read as 16-bit value, e.g. `00 1e` for 30 minutes. The app writes one byte for values up to 255 minutes, and offers 15, 30, 60, 120, and 360 minutes, or 0 for never.
+- Command `19` returns the Bluetooth address of the headphones.
+- Wind noise reduction (`34`), adaptive ANC (`36`, `37`), custom EQ gains (`46`), and LDAC (`7e`) are rejected.
+  Low latency mode (`62`) is accepted, but not used by the app.
+
+### Settings
+
+Settings only used on the AVENTHO 300, with formats from the app and values verified with the headphones:
+
+| Read | Write | Description | Payload |
+|---|---|---|---|
+| `68` | `69` | LED brightness | 0: dark, 1: moderate, 2: bright |
+| `72` | `73` | Sidetone level | 1 to 5 |
+| `7c` | `7d` | Dolby | List of entries `(type << 2) \| state`, types 0: Atmos (stereo virtualizer), 1: head tracking, state 0: off, 1: on, 2: on with Dolby decoding on the phone (written by the app instead of 1 on phones with Dolby decoders). The app always writes both entries, but single entries work as well, and the response contains the full list. Only available from feature version (`03`) 2 on. |
+
+The app offers ANC and transparency levels from 1 to 5, and the EQ presets off (0), bass (6), smooth treble (7), loudness (8), neutral (9), speech (10), and custom (5).
+Voice prompt types (`66` / `67`) use types 1 to 5 here: power, battery, connection, ANC mode, and codec.
+
+### Notifications
+
+The headphones only send notifications after registration via `01` with payload `11`.
+They respond to that with an empty response for command `07` instead of `01`, and then send the current battery level, play status, ANC mode, voice prompt state, and remaining time as notifications.
+
+### Changing the ANC Mode
+
+Switching the ANC mode takes 0.5 to 1 second, and reading it early neither cancels the switch nor causes other problems.
+
+While the headphones are being worn, they usually do not respond to the write (`61`) at all, but still apply the mode.
+Once registered, they report the new mode as notification (`60`), twice, also when writing the current mode.
+When the headphones are not being worn, they respond right away.
+This does not depend on playback, voice prompts, other connections (e.g. a phone), or which host connected first.
+
+The app handles this via the notification: It waits two seconds for a response, only logs a missing one, and updates the displayed mode from responses and notifications alike.
+
+### Custom EQ
+
+According to the app, the custom EQ uses Qualcomm's Music Processing feature (vendor `0x001d`, feature 5) instead of commands `46` / `47` (not verified with the headphones).
+It has five bands (80 Hz, 250 Hz, 1 kHz, 4 kHz, and 12 kHz) with a gain of -6 to 6 dB in steps of 0.5 dB.
+Command 5 with payload `<first> <last>` reads bands, the response contains the band range followed by seven bytes per band: frequency in Hz (u16), Q (u16, divided by 4096), filter type, and gain (s16, in 1/60 dB).
+Command 6 with payload `<first> <last> <gain:s16>...` writes gains, the app writes one band at a time.
+Command 4 returns the number of bands, and commands 0, 1, and 2 the EQ state, available presets, and selected preset.
+
+After reading the EQ preset (`44`), the headphones also send a Music Processing response for command 2 (selected preset) with payload `00`, without having been asked.
+
+### App Behavior
+
+The app sends commands of the beyerdynamic feature at least 100 ms apart, waits two seconds for each response, and does not retry writes.
+On the AMIRON 300, it additionally rejects ANC mode changes within 0.5 seconds of the previous one.
