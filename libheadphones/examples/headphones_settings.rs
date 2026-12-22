@@ -84,6 +84,10 @@ async fn command(device: &Device, args: &[&str], force: bool) -> Result<()> {
                         Some(max) => format!("text, {min_bytes}..{max} bytes"),
                         None => format!("text, at least {min_bytes} bytes"),
                     },
+                    ValueKind::Record(fields) => {
+                        let ids: Vec<_> = fields.iter().map(|f| f.id.as_str()).collect();
+                        format!("record of {}", ids.join(", "))
+                    },
                 };
 
                 let group = setting.group.as_deref().unwrap_or_default();

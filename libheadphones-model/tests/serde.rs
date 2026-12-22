@@ -62,6 +62,13 @@ fn test_records() {
         .with(FieldId::from_static("fit"), Value::Float(0.5));
 
     assert_eq!(roundtrip(&record), serde_json::json!([["seal", { "choice": 1 }], ["fit", { "float": 0.5 }]]));
+
+    // Records in records, e.g. the results for each bud.
+    let nested = Record::new().with(FieldId::from_static("left"), Value::Record(record));
+    assert_eq!(
+        roundtrip(&nested),
+        serde_json::json!([["left", { "record": [["seal", { "choice": 1 }], ["fit", { "float": 0.5 }]] }]]),
+    );
 }
 
 #[test]

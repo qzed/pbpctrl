@@ -300,7 +300,7 @@ id_type! {
 
 id_type! {
     /// Identifier of a parameter of an action or monitor, or of a field of
-    /// their records, e.g. `left-fit`, see [`FieldInfo`](crate::FieldInfo).
+    /// their records, e.g. `fit`, see [`FieldInfo`](crate::FieldInfo).
     FieldId
 }
 

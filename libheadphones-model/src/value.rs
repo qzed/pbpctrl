@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use crate::action::{FieldInfo, Record};
 use crate::{ChoiceName, Error};
 
 
@@ -56,6 +57,10 @@ pub enum ValueKind {
     /// Text of the given length in bytes, as UTF-8. The maximum is optional,
     /// e.g. for text reported by the device.
     Text { min_bytes: usize, max_bytes: Option<usize> },
+
+    /// Record with the given fields, e.g. the results of a test for one bud
+    /// of earbuds. Fields without value are not available.
+    Record(Vec<FieldInfo>),
 }
 
 impl ValueKind {
@@ -68,7 +73,8 @@ impl ValueKind {
     ///   `none`,
     /// - the text itself for text.
     ///
-    /// Does not check whether the value is offered.
+    /// Records cannot be parsed. Does not check whether the value is
+    /// offered.
     pub fn parse(&self, s: &str) -> Result<Value, Error> {
         let choice = |choices: &[Choice], s: &str| match choices.iter().find(|c| c.name == s) {
             Some(choice) => Ok(choice.number),
@@ -89,12 +95,14 @@ impl ValueKind {
                 s => Value::Flags(s.split(',').map(|s| choice(choices, s.trim())).collect::<Result<_, _>>()?),
             },
             Self::Text { .. } => Value::Text(s.into()),
+            Self::Record(_) => return Err(Error::InvalidValue),
         };
 
         Ok(value)
     }
 
-    /// Show a value in the form accepted by [`ValueKind::parse`].
+    /// Show a value in the form accepted by [`ValueKind::parse`]. Records
+    /// are shown as `{<field>=<value> ...}`.
     pub fn format(&self, value: &Value) -> String {
         let choice = |choices: &[Choice], number: u32| match choices.iter().find(|c| c.number == number) {
             Some(choice) => choice.name.to_string(),
@@ -106,6 +114,16 @@ impl ValueKind {
             (Self::Flags { .. }, Value::Flags(numbers)) if numbers.is_empty() => "none".into(),
             (Self::Flags { choices, .. }, Value::Flags(numbers)) => {
                 numbers.iter().map(|n| choice(choices, *n)).collect::<Vec<_>>().join(",")
+            },
+            (Self::Record(fields), Value::Record(record)) => {
+                let values: Vec<_> = record.values.iter()
+                    .map(|(id, value)| match fields.iter().find(|f| f.id == *id) {
+                        Some(field) => format!("{id}={}", field.kind.format(value)),
+                        None => format!("{id}={value}"),
+                    })
+                    .collect();
+
+                format!("{{{}}}", values.join(" "))
             },
             (_, value) => value.to_string(),
         }
@@ -129,6 +147,16 @@ impl ValueKind {
             },
             (Self::Int { unit: u, .. }, Value::Int(v)) => format!("{v}{}", unit(u)),
             (Self::Float { step, unit: u, .. }, Value::Float(v)) => format!("{}{}", round(*v, *step), unit(u)),
+            (Self::Record(fields), Value::Record(record)) => {
+                let values: Vec<_> = record.values.iter()
+                    .map(|(id, value)| match fields.iter().find(|f| f.id == *id) {
+                        Some(field) => format!("{}: {}", field.label, field.kind.label(value)),
+                        None => format!("{id}: {value}"),
+                    })
+                    .collect();
+
+                values.join(", ")
+            },
             (_, value) => value.to_string(),
         }
     }
@@ -153,6 +181,14 @@ impl ValueKind {
             },
             (Self::Text { min_bytes, max_bytes }, Value::Text(text)) => {
                 text.len() >= *min_bytes && max_bytes.is_none_or(|max| text.len() <= max)
+            },
+            (Self::Record(fields), Value::Record(record)) => {
+                let values = &record.values;
+                let unique = values.iter().enumerate().all(|(i, (id, _))| !values[..i].iter().any(|(i, _)| i == id));
+
+                unique && values.iter().all(|(id, value)| {
+                    fields.iter().any(|f| f.id == *id && f.kind.contains(value))
+                })
             },
             _ => false,
         }
@@ -242,6 +278,9 @@ pub enum Value {
     Flags(Vec<u32>),
 
     Text(String),
+
+    /// Values of the fields of a record, see [`ValueKind::Record`].
+    Record(Record),
 }
 
 impl fmt::Display for Value {
@@ -256,6 +295,10 @@ impl fmt::Display for Value {
                 write!(f, "{}", numbers.join(","))
             },
             Self::Text(text) => write!(f, "{text}"),
+            Self::Record(record) => {
+                let values: Vec<_> = record.values.iter().map(|(id, value)| format!("{id}={value}")).collect();
+                write!(f, "{{{}}}", values.join(" "))
+            },
         }
     }
 }
@@ -267,6 +310,33 @@ mod test {
 
     fn choice(number: u32, name: &'static str) -> Choice {
         Choice { number, name: ChoiceName::from_static(name), label: name.to_uppercase(), description: None }
+    }
+
+    #[test]
+    fn test_record() {
+        use crate::FieldId;
+
+        let score = ValueKind::Float { min: Some(0.0), max: None, step: None, unit: None };
+        let bud = ValueKind::Record(vec![
+            FieldInfo::new(FieldId::from_static("seal"), "Seal", ValueKind::Choice(vec![choice(0, "good")])),
+            FieldInfo::new(FieldId::from_static("fit"), "Fit score", score),
+        ]);
+
+        let value = Value::Record(Record::new()
+            .with(FieldId::from_static("seal"), Value::Choice(0))
+            .with(FieldId::from_static("fit"), Value::Float(0.5)));
+
+        assert!(bud.contains(&value));
+        assert_eq!(bud.format(&value), "{seal=good fit=0.5}");
+        assert_eq!(bud.label(&value), "Seal: GOOD, Fit score: 0.5");
+        assert_eq!(value.to_string(), "{seal=0 fit=0.5}");
+
+        // Fields may be missing, but must be known and offered.
+        assert!(bud.contains(&Value::Record(Record::new())));
+        assert!(!bud.contains(&Value::Record(Record::new().with(FieldId::from_static("noise"), Value::Float(1.0)))));
+        assert!(!bud.contains(&Value::Record(Record::new().with(FieldId::from_static("seal"), Value::Choice(3)))));
+
+        assert!(bud.parse("{}").is_err());
     }
 
     #[test]

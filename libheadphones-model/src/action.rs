@@ -94,7 +94,7 @@ pub struct FieldInfo {
     /// Stable ID, e.g. `left-fit`.
     pub id: FieldId,
 
-    /// Short human-readable name, e.g. `Left bud: fit`.
+    /// Short human-readable name, e.g. `Fit score`.
     pub label: String,
 
     /// Human-readable description, e.g. for tooltips.
@@ -128,6 +128,11 @@ impl FieldInfo {
     /// Field without description and default.
     pub fn new(id: FieldId, label: impl Into<String>, kind: ValueKind) -> Self {
         Self { id, label: label.into(), description: None, group: None, kind, default: None }
+    }
+
+    /// Field with a record of the given fields, e.g. the results for one bud.
+    pub fn record(id: FieldId, label: impl Into<String>, fields: Vec<FieldInfo>) -> Self {
+        Self::new(id, label, ValueKind::Record(fields))
     }
 
     /// Field with text reported by the device, e.g. a firmware version.

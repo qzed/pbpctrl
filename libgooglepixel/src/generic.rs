@@ -431,7 +431,7 @@ impl ActionId {
                     ..field(PARAM_SOUND, "Play test sound", ValueKind::Bool)
                 }];
 
-                let result = [SEAL_LEFT, SEAL_RIGHT].iter().flat_map(SealFields::info).collect();
+                let result = [SEAL_LEFT, SEAL_RIGHT].iter().map(SealFields::info).collect();
 
                 (params, result)
             },
@@ -514,19 +514,18 @@ fn field(id: &'static str, label: impl Into<String>, kind: ValueKind) -> FieldIn
 }
 
 
-/// IDs and label of the results of the eartip seal test for a bud.
+/// ID and label of the results of the eartip seal test for a bud.
 struct SealFields {
-    seal: &'static str,
-    fit: &'static str,
-    noise: &'static str,
+    id: &'static str,
     label: &'static str,
 }
 
-const SEAL_LEFT: SealFields = SealFields { seal: "left-seal", fit: "left-fit", noise: "left-noise", label: "Left bud" };
-const SEAL_RIGHT: SealFields = SealFields { seal: "right-seal", fit: "right-fit", noise: "right-noise", label: "Right bud" };
+const SEAL_LEFT: SealFields = SealFields { id: "left", label: "Left bud" };
+const SEAL_RIGHT: SealFields = SealFields { id: "right", label: "Right bud" };
 
 impl SealFields {
-    fn info(&self) -> [FieldInfo; 3] {
+    /// Description of the results for the bud, as record.
+    fn info(&self) -> FieldInfo {
         let verdicts = SealVerdict::ALL.iter()
             .enumerate()
             .map(|(i, verdict)| Choice {
@@ -539,23 +538,28 @@ impl SealFields {
 
         let score = ValueKind::Float { min: Some(0.0), max: None, step: None, unit: None };
 
-        [
-            field(self.seal, format!("{}: seal", self.label), ValueKind::Choice(verdicts)),
-            field(self.fit, format!("{}: fit score", self.label), score.clone()),
-            field(self.noise, format!("{}: noise score", self.label), score),
-        ]
+        let fields = vec![
+            field("seal", "Seal", ValueKind::Choice(verdicts)),
+            field("fit", "Fit score", score.clone()),
+            field("noise", "Noise score", score),
+        ];
+
+        FieldInfo::record(FieldId::from_static(self.id), self.label, fields)
     }
 
+    /// Add the results for the bud to the record.
     fn push(&self, record: &mut Record, seal: &BudSeal) {
         let verdict = SealVerdict::ALL.iter().position(|v| *v == seal.verdict).unwrap_or_default();
-        record.push(FieldId::from_static(self.seal), Value::Choice(verdict as u32));
+        let mut bud = Record::new().with(FieldId::from_static("seal"), Value::Choice(verdict as u32));
 
         if let Some(fit) = seal.fit {
-            record.push(FieldId::from_static(self.fit), Value::Float(fit.into()));
+            bud.push(FieldId::from_static("fit"), Value::Float(fit.into()));
         }
         if let Some(noise) = seal.noise {
-            record.push(FieldId::from_static(self.noise), Value::Float(noise.into()));
+            bud.push(FieldId::from_static("noise"), Value::Float(noise.into()));
         }
+
+        record.push(FieldId::from_static(self.id), Value::Record(bud));
     }
 }
 
@@ -717,9 +721,13 @@ mod test {
         let test = SealTest { left: seal, right: BudSeal { verdict: SealVerdict::NoResult, fit: None, noise: None } };
 
         let record = test.to_record();
-        assert_eq!(record.get("left-seal"), Some(&Value::Choice(0)));
-        assert_eq!(record.get("left-fit"), Some(&Value::Float(100.0)));
-        assert_eq!(record.get("left-noise"), None);
+        let Some(Value::Record(left)) = record.get("left") else {
+            panic!("results of the left bud are a record");
+        };
+
+        assert_eq!(left.get("seal"), Some(&Value::Choice(0)));
+        assert_eq!(left.get("fit"), Some(&Value::Float(100.0)));
+        assert_eq!(left.get("noise"), None);
 
         // All fields are described.
         let info = ActionId::EartipSealTest.info();
