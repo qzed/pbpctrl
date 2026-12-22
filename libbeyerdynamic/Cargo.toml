@@ -12,6 +12,7 @@ airoha = { path = "../libairoha" }
 bytes = "1.10.1"
 futures = "0.3.32"
 gaia = { path = "../libgaia" }
+headphones-model = { path = "../libheadphones-model" }
 num_enum = "0.7.3"
 rfcomm = { path = "../librfcomm" }
 tokio = { version = "1.44.2", features = ["sync", "time"] }

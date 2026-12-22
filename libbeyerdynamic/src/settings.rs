@@ -573,44 +573,6 @@ impl SettingId {
         }
     }
 
-    /// Value of this setting from its number form, see
-    /// [`SettingValue::to_number`].
-    pub fn from_number(&self, value: i64) -> Result<SettingValue, InvalidValue> {
-        let byte = || u8::try_from(value).map_err(|_| InvalidValue);
-        let on = || match value {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(InvalidValue),
-        };
-
-        let value = match self {
-            Self::AncMode => SettingValue::AncMode(AncMode::from_primitive(byte()?)),
-            Self::AncLevel => SettingValue::AncLevel(byte()?),
-            Self::TransparencyLevel => SettingValue::TransparencyLevel(byte()?),
-            Self::WindNoiseReduction => SettingValue::WindNoiseReduction(on()?),
-            Self::AdaptiveAnc => SettingValue::AdaptiveAnc(on()?),
-            Self::EqPreset => SettingValue::EqPreset(EqPreset::from_primitive(byte()?)),
-            Self::AutoOff => {
-                let minutes = u16::try_from(value).map_err(|_| InvalidValue)?;
-                SettingValue::AutoOff(AutoOff::from_minutes(minutes))
-            },
-            Self::VoiceAssistant => SettingValue::VoiceAssistant(on()?),
-            Self::VoicePrompts => SettingValue::VoicePrompts(on()?),
-            Self::VoicePromptLanguage => SettingValue::VoicePromptLanguage(Language::from_primitive(byte()?)),
-            Self::WearingPlayPause => SettingValue::WearingPlayPause(on()?),
-            Self::WearingCalls => SettingValue::WearingCalls(on()?),
-            Self::WearingTouchControls => SettingValue::WearingTouchControls(on()?),
-            Self::LowLatency => SettingValue::LowLatency(on()?),
-            Self::LedBrightness => SettingValue::LedBrightness(LedBrightness::from_primitive(byte()?)),
-            Self::Sidetone => SettingValue::Sidetone(on()?),
-            Self::SidetoneLevel => SettingValue::SidetoneLevel(byte()?),
-            Self::DolbyAtmos => SettingValue::DolbyAtmos(on()?),
-            Self::HeadTracking => SettingValue::HeadTracking(on()?),
-            Self::Ldac => SettingValue::Ldac(on()?),
-        };
-
-        Ok(value)
-    }
 }
 
 
@@ -753,34 +715,6 @@ impl SettingValue {
 }
 
 impl SettingValue {
-    /// The value as number: 0 or 1 for switches, the level for levels, and
-    /// the value sent to the device otherwise, e.g. minutes for the auto-off
-    /// timer. Inverse of [`SettingId::from_number`].
-    pub fn to_number(&self) -> i64 {
-        match *self {
-            Self::AncMode(mode) => u8::from(mode).into(),
-            Self::AncLevel(level)
-            | Self::TransparencyLevel(level)
-            | Self::SidetoneLevel(level) => level.into(),
-            Self::EqPreset(preset) => u8::from(preset).into(),
-            Self::AutoOff(auto_off) => auto_off.minutes().into(),
-            Self::VoicePromptLanguage(language) => u8::from(language).into(),
-            Self::LedBrightness(brightness) => u8::from(brightness).into(),
-            Self::WindNoiseReduction(on)
-            | Self::AdaptiveAnc(on)
-            | Self::VoiceAssistant(on)
-            | Self::VoicePrompts(on)
-            | Self::WearingPlayPause(on)
-            | Self::WearingCalls(on)
-            | Self::WearingTouchControls(on)
-            | Self::LowLatency(on)
-            | Self::Sidetone(on)
-            | Self::DolbyAtmos(on)
-            | Self::HeadTracking(on)
-            | Self::Ldac(on) => on.into(),
-        }
-    }
-
     /// Short human-readable name of this value.
     pub fn label(&self) -> String {
         let label = match self {
@@ -985,26 +919,7 @@ mod test {
     }
 
     #[test]
-    fn test_numbers() {
-        for model in [Model::Amiron300, Model::Aventho300] {
-            for id in SettingId::supported(model) {
-                let values = match id.values(model) {
-                    Values::Bool => vec![id.from_number(0).unwrap(), id.from_number(1).unwrap()],
-                    Values::Range(range) => vec![id.from_number((*range.start()).into()).unwrap()],
-                    Values::List(values) => values.to_vec(),
-                };
-
-                for value in values {
-                    assert_eq!(value.id(), *id);
-                    assert_eq!(id.from_number(value.to_number()), Ok(value));
-                }
-            }
-        }
-
-        assert_eq!(SettingId::AutoOff.from_number(360), Ok(SettingValue::AutoOff(AutoOff::After { minutes: 360 })));
-        assert_eq!(SettingId::AutoOff.from_number(0), Ok(SettingValue::AutoOff(AutoOff::Never)));
-        assert_eq!(SettingId::Ldac.from_number(2), Err(InvalidValue));
-        assert_eq!(SettingId::AncLevel.from_number(-1), Err(InvalidValue));
+    fn test_labels() {
         assert_eq!(SettingValue::AutoOff(AutoOff::After { minutes: 15 }).to_string(), "15min");
         assert_eq!(SettingValue::AutoOff(AutoOff::After { minutes: 15 }).label(), "15 minutes");
     }

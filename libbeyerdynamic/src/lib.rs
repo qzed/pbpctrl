@@ -25,6 +25,7 @@ use uuid::{uuid, Uuid};
 pub mod codec;
 pub mod controls;
 pub mod eq;
+pub mod generic;
 pub mod link;
 pub mod settings;
 pub mod service;

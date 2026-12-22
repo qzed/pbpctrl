@@ -180,48 +180,6 @@ impl ValueKind {
         }
     }
 
-    /// The value as number, for backends: 0 or 1 for switches, the number for
-    /// whole numbers, the number of a choice, and a bit mask of the numbers
-    /// of flags (bit `n` for number `n`). `None` if the value has a different
-    /// type or has no number form.
-    pub fn to_number(&self, value: &Value) -> Option<i64> {
-        match (self, value) {
-            (Self::Bool, Value::Bool(on)) => Some((*on).into()),
-            (Self::Int { .. }, Value::Int(v)) => Some(*v),
-            (Self::Choice(_), Value::Choice(number)) => Some((*number).into()),
-            (Self::Flags { .. }, Value::Flags(numbers)) => numbers.iter().try_fold(0i64, |mask, n| {
-                (*n < 63).then(|| mask | (1 << n))
-            }),
-            _ => None,
-        }
-    }
-
-    /// Value of this type from its number form, for backends. Inverse of
-    /// [`ValueKind::to_number`].
-    pub fn from_number(&self, value: i64) -> Result<Value, Error> {
-        match self {
-            Self::Bool => match value {
-                0 => Ok(Value::Bool(false)),
-                1 => Ok(Value::Bool(true)),
-                _ => Err(Error::InvalidValue),
-            },
-            Self::Int { .. } => Ok(Value::Int(value)),
-            Self::Choice(_) => u32::try_from(value)
-                .map(Value::Choice)
-                .map_err(|_| Error::InvalidValue),
-            Self::Flags { choices, .. } if value >= 0 => {
-                // Keep the order of the choices, then add unknown flags.
-                let set = |n: u32| n < 63 && value & (1 << n) != 0;
-
-                let known: Vec<u32> = choices.iter().map(|c| c.number).filter(|n| set(*n)).collect();
-                let unknown = (0..63).filter(|n| set(*n) && !known.contains(n));
-                let numbers = known.iter().copied().chain(unknown).collect();
-
-                Ok(Value::Flags(numbers))
-            },
-            _ => Err(Error::InvalidValue),
-        }
-    }
 }
 
 
@@ -386,26 +344,5 @@ mod test {
         assert!(text.contains(&Value::Text("abcd".into())));
         assert!(!text.contains(&Value::Text("".into())));
         assert!(!text.contains(&Value::Text("äbcd".into())));
-    }
-
-    #[test]
-    fn test_numbers() {
-        assert_eq!(ValueKind::Bool.to_number(&Value::Bool(true)), Some(1));
-        assert_eq!(ValueKind::Bool.to_number(&Value::Int(1)), None);
-        assert_eq!(ValueKind::Bool.from_number(0).unwrap(), Value::Bool(false));
-        assert!(ValueKind::Bool.from_number(2).is_err());
-
-        let mode = ValueKind::Choice(vec![]);
-        assert_eq!(mode.from_number(3).unwrap(), Value::Choice(3));
-        assert!(mode.from_number(-1).is_err());
-
-        let flags = ValueKind::Flags { choices: vec![choice(3, "c"), choice(1, "a")], min: 0 };
-        assert_eq!(flags.to_number(&Value::Flags(vec![1, 3])), Some(0b1010));
-        assert_eq!(flags.from_number(0b1010).unwrap(), Value::Flags(vec![3, 1]));
-        assert_eq!(flags.from_number(0b10010).unwrap(), Value::Flags(vec![1, 4]));
-
-        let text = ValueKind::Text { min_bytes: 0, max_bytes: 4 };
-        assert_eq!(text.to_number(&Value::Text("a".into())), None);
-        assert!(text.from_number(1).is_err());
     }
 }
