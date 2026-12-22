@@ -1,16 +1,115 @@
 //! Access to a connected device.
 
 use std::any::Any;
+use std::sync::Arc;
+
+use tokio::sync::OnceCell;
+
+use crate::backend::DeviceOps;
+use crate::description::Description;
+use crate::settings::{SettingInfo, Value};
+use crate::Error;
 
 
-/// A connected device.
-pub trait Device: Send + Sync {
+/// A connected device. Cheap to clone, all clones access the same
+/// connection.
+#[derive(Clone)]
+pub struct Device {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    backend: &'static str,
+    ops: Box<dyn DeviceOps>,
+    description: OnceCell<Arc<Description>>,
+}
+
+impl Device {
+    /// Create a device, for backends.
+    pub fn new(backend: &'static str, ops: impl DeviceOps + 'static) -> Self {
+        let inner = Inner {
+            backend,
+            ops: Box::new(ops),
+            description: OnceCell::new(),
+        };
+
+        Self { inner: Arc::new(inner) }
+    }
+
     /// ID of the backend used for this device, see
     /// [`Backend::id`](crate::Backend::id).
-    fn backend(&self) -> &'static str;
+    pub fn backend(&self) -> &'static str {
+        self.inner.backend
+    }
 
     /// The service of the vendor crate, for features not covered here.
     /// Downcast it to the service type of the backend, e.g.
     /// `googlepixel::Service`.
-    fn vendor(&self) -> &dyn Any;
+    pub fn vendor(&self) -> &dyn Any {
+        self.inner.ops.vendor()
+    }
+
+    /// What the device is and which settings it has. Determined once, which
+    /// may take a moment, e.g. to check which settings the device supports.
+    pub async fn describe(&self) -> Result<Arc<Description>, Error> {
+        let description = self.inner.description
+            .get_or_try_init(|| async { self.inner.ops.describe().await.map(Arc::new) })
+            .await?;
+
+        Ok(description.clone())
+    }
+
+    /// Description of the setting with the given ID.
+    pub async fn setting(&self, id: &str) -> Result<SettingInfo, Error> {
+        self.describe().await?
+            .setting(id)
+            .cloned()
+            .ok_or_else(|| Error::UnknownSetting(id.into()))
+    }
+
+    /// Read a setting.
+    pub async fn get(&self, id: &str) -> Result<Value, Error> {
+        let setting = self.setting(id).await?;
+        self.inner.ops.get(&setting).await
+    }
+
+    /// Change a setting. Only accepts the values offered by the vendor, see
+    /// [`SettingInfo::kind`]. Fails with [`Error::InvalidValue`] otherwise.
+    pub async fn set(&self, id: &str, value: Value) -> Result<(), Error> {
+        let setting = self.setting(id).await?;
+
+        if !setting.kind.contains(&value) {
+            return Err(Error::InvalidValue);
+        }
+
+        self.inner.ops.set(&setting, value).await
+    }
+
+    /// Change a setting to a value that is not necessarily offered by the
+    /// vendor, e.g. a level the app does not offer. The value must still
+    /// have the right type, and the vendor crate may still reject it.
+    pub async fn set_unchecked(&self, id: &str, value: Value) -> Result<(), Error> {
+        let setting = self.setting(id).await?;
+        self.inner.ops.set(&setting, value).await
+    }
+}
+
+impl std::fmt::Debug for Device {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Device")
+            .field("backend", &self.inner.backend)
+            .finish_non_exhaustive()
+    }
+}
+
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_send() {
+        fn check<T: Send + Sync>() {}
+        check::<Device>();
+    }
 }

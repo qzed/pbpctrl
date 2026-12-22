@@ -7,8 +7,16 @@ pub enum Error {
     /// Bluetooth error, e.g. when connecting.
     Bluetooth(rfcomm::Error),
 
-    /// No backend supports the device.
+    /// The device does not support the device or operation, or no backend
+    /// supports the device.
     Unsupported,
+
+    /// The device does not have a setting with the given ID.
+    UnknownSetting(String),
+
+    /// The value does not have the right type, is not offered, or cannot be
+    /// sent to the device.
+    InvalidValue,
 
     /// Error of the vendor crate.
     Backend(Box<dyn std::error::Error + Send + Sync>),
@@ -25,7 +33,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Bluetooth(err) => write!(f, "{err}"),
-            Self::Unsupported => write!(f, "the device is not supported"),
+            Self::Unsupported => write!(f, "not supported by the device"),
+            Self::UnknownSetting(id) => write!(f, "the device has no setting '{id}'"),
+            Self::InvalidValue => write!(f, "invalid value"),
             Self::Backend(err) => write!(f, "{err}"),
         }
     }
@@ -35,7 +45,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Bluetooth(err) => Some(err),
-            Self::Unsupported => None,
+            Self::Unsupported | Self::UnknownSetting(_) | Self::InvalidValue => None,
             Self::Backend(err) => Some(err.as_ref()),
         }
     }

@@ -1,9 +1,12 @@
 //! Interface for adding support for a vendor.
 
+use std::any::Any;
 use std::pin::Pin;
 
 use futures::future::BoxFuture;
 
+use crate::description::Description;
+use crate::settings::{SettingInfo, Value};
 use crate::{Device, Error};
 
 
@@ -13,7 +16,7 @@ use crate::{Device, Error};
 pub type Driver = Pin<Box<dyn Future<Output = Result<(), Error>> + Send>>;
 
 /// A connected device and the driver keeping the connection running.
-pub type Connection = (Box<dyn Device>, Driver);
+pub type Connection = (Device, Driver);
 
 /// Support for the devices of a vendor.
 ///
@@ -38,4 +41,23 @@ pub trait Backend: Send + Sync {
         device: &'a rfcomm::Device,
         info: &'a rfcomm::DeviceInfo,
     ) -> BoxFuture<'a, Result<Connection, Error>>;
+}
+
+/// Operations on a connected device, implemented by backends. Frontends use
+/// [`Device`], which adds caching and checks.
+pub trait DeviceOps: Send + Sync {
+    /// The service of the vendor crate, see [`Device::vendor`].
+    fn vendor(&self) -> &dyn Any;
+
+    /// What the device is and which settings it has, see
+    /// [`Device::describe`]. Only called once per connection.
+    fn describe(&self) -> BoxFuture<'_, Result<Description, Error>>;
+
+    /// Read a setting from the description.
+    fn get<'a>(&'a self, setting: &'a SettingInfo) -> BoxFuture<'a, Result<Value, Error>>;
+
+    /// Change a setting from the description. The value is not necessarily
+    /// offered, see [`Device::set_unchecked`], but must be rejected if it
+    /// does not have the right type or cannot be sent to the device.
+    fn set<'a>(&'a self, setting: &'a SettingInfo, value: Value) -> BoxFuture<'a, Result<(), Error>>;
 }
