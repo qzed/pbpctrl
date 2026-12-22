@@ -49,6 +49,7 @@ async fn listen(service: &Service) -> Result<()> {
             Event::Setting(value) => println!("setting: {} = {value}", value.id()),
             Event::Battery(battery) => println!("battery: {battery:?}"),
             Event::State(value) => println!("state: {} = {value}", value.id()),
+            Event::StateUnknown(id) => println!("state: {id} = unknown"),
         }
     }
 

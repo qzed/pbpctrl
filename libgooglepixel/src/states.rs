@@ -123,7 +123,7 @@ impl StateId {
     pub fn description(&self) -> &'static str {
         match self {
             Self::LeftInCase | Self::RightInCase => {
-                "Whether the bud is in the case. A bud in the closed case may be reported as not in the case."
+                "Whether the bud is in the case. Not known while the bud cannot be reached, e.g. in the closed case."
             },
             Self::LowLatency => "Whether the low latency mode is on, e.g. turned on by a game.",
             Self::OtherDevicePlaying => {

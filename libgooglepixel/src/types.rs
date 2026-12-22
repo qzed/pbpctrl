@@ -7,7 +7,7 @@ use maestro::protocol::types::{
 };
 
 use crate::settings::SettingValue;
-use crate::states::StateValue;
+use crate::states::{StateId, StateValue};
 
 
 /// Model of the buds, from the device type in the hardware info.
@@ -60,11 +60,11 @@ pub enum Event {
     Battery(Battery),
 
     /// A state has changed, e.g. a bud has been put into the case.
-    ///
-    /// Whether a bud is in the case is only reliable for buds the connected
-    /// bud can reach. A bud in the closed case is reported as not in the
-    /// case, and its battery level as unknown.
     State(StateValue),
+
+    /// A state is not known anymore, e.g. whether a bud is in the case while
+    /// the case is closed.
+    StateUnknown(StateId),
 }
 
 

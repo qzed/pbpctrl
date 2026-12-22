@@ -11,7 +11,7 @@ use futures::{Stream, StreamExt};
 use maestro::protocol::addr::{self, Peer};
 use maestro::protocol::types::{
     settings_rsp, DosimeterLiveDbMsg, HardwareConfig, HardwareInfo, QuietModeStatusEvent,
-    RuntimeInfo, SettingsRsp, SoftwareInfo,
+    DeviceBatteryInfo, RuntimeInfo, SettingsRsp, SoftwareInfo,
 };
 use maestro::pwrpc::client::ClientHandle;
 use maestro::pwrpc::Status;
@@ -372,15 +372,15 @@ impl Service {
     async fn read_state(&self, id: StateId, cache: &mut StateCache) -> Result<StateValue, Error> {
         match id {
             StateId::LeftInCase | StateId::RightInCase | StateId::LowLatency => {
-                let placement = self.runtime_info().await?.placement.ok_or(Error::NoData)?;
+                let info = self.runtime_info().await?;
+                let placement = info.placement.as_ref().ok_or(Error::NoData)?;
+                let [left, right] = in_case(&info);
 
-                let value = match id {
-                    StateId::LeftInCase => StateValue::LeftInCase(placement.left_bud_in_case),
-                    StateId::RightInCase => StateValue::RightInCase(placement.right_bud_in_case),
-                    _ => StateValue::LowLatency(placement.low_latency_mode),
-                };
-
-                Ok(value)
+                match id {
+                    StateId::LeftInCase => left.map(StateValue::LeftInCase).ok_or(Error::Unavailable),
+                    StateId::RightInCase => right.map(StateValue::RightInCase).ok_or(Error::Unavailable),
+                    _ => Ok(StateValue::LowLatency(placement.low_latency_mode)),
+                }
             },
             StateId::OtherDevicePlaying => {
                 let status = self.timed(first(self.subscribe_to_quiet_mode_status()?)).await?;
@@ -593,6 +593,28 @@ fn to_pa2h(exposure: f32) -> f32 {
 }
 
 /// Exposure in the last 24 hours, in percent of the recommended limit.
+/// Whether the left and right bud are in the case, if known.
+///
+/// The buds report a bud in the closed case as not in the case, as they
+/// cannot reach it, and leave out its battery level. Its placement is not
+/// known then. A bud that is out of the case always has a battery level.
+fn in_case(info: &RuntimeInfo) -> [Option<bool>; 2] {
+    let Some(placement) = &info.placement else {
+        return [None, None];
+    };
+
+    let known = |in_case: bool, battery: Option<&Option<DeviceBatteryInfo>>| match battery {
+        Some(None) if !in_case => None,
+        _ => Some(in_case),
+    };
+
+    let battery = info.battery_info.as_ref();
+    [
+        known(placement.left_bud_in_case, battery.map(|b| &b.left)),
+        known(placement.right_bud_in_case, battery.map(|b| &b.right)),
+    ]
+}
+
 fn daily_percent(summary: &DosimeterSummary) -> f32 {
     summary.daily_exposure() / DosimeterSummary::DAILY_EXPOSURE_LIMIT * 100.0
 }
@@ -614,7 +636,7 @@ struct Subscriptions {
 struct SubscriptionState {
     pending: VecDeque<Event>,
     battery: Option<Battery>,
-    states: Vec<StateValue>,
+    states: Vec<(StateId, Option<StateValue>)>,
 
     /// The buds report each change of a setting twice.
     settings: Vec<SettingValue>,
@@ -665,9 +687,11 @@ impl SubscriptionState {
         }
 
         if let Some(placement) = &info.placement {
-            self.on_state(StateValue::LeftInCase(placement.left_bud_in_case));
-            self.on_state(StateValue::RightInCase(placement.right_bud_in_case));
-            self.on_state(StateValue::LowLatency(placement.low_latency_mode));
+            let [left, right] = in_case(info);
+
+            self.on_state(StateId::LeftInCase, left.map(StateValue::LeftInCase));
+            self.on_state(StateId::RightInCase, right.map(StateValue::RightInCase));
+            self.on_state(StateId::LowLatency, Some(StateValue::LowLatency(placement.low_latency_mode)));
         }
     }
 
@@ -682,15 +706,19 @@ impl SubscriptionState {
         self.pending.push_back(Event::Setting(value));
     }
 
-    /// Report a state if it has changed.
-    fn on_state(&mut self, value: StateValue) {
-        match self.states.iter_mut().find(|s| s.id() == value.id()) {
-            Some(last) if *last == value => return,
-            Some(last) => *last = value,
-            None => self.states.push(value),
+    /// Report a state if it has changed, or that it is not known anymore.
+    fn on_state(&mut self, id: StateId, value: Option<StateValue>) {
+        match self.states.iter_mut().find(|(i, _)| *i == id) {
+            Some((_, last)) if *last == value => return,
+            Some((_, last)) => *last = value,
+            None if value.is_none() => return,
+            None => self.states.push((id, value)),
         }
 
-        self.pending.push_back(Event::State(value));
+        self.pending.push_back(match value {
+            Some(value) => Event::State(value),
+            None => Event::StateUnknown(id),
+        });
     }
 
     fn on_settings(&mut self, rsp: SettingsRsp) {
@@ -797,6 +825,32 @@ mod test {
         subs.on_runtime_info(&info);
         let events: Vec<_> = subs.pending.drain(..).collect();
         assert_eq!(events, [Event::State(StateValue::LeftInCase(true))]);
+
+        // In the closed case, the left bud cannot be reached: It is reported
+        // as not in the case, without battery level.
+        let closed = RuntimeInfo {
+            battery_info: Some(BatteryInfo { left: None, ..battery }),
+            placement: Some(PlacementInfo { right_bud_in_case: true, ..Default::default() }),
+            ..info
+        };
+
+        subs.on_runtime_info(&closed);
+        let events: Vec<_> = subs.pending.drain(..).collect();
+        assert_eq!(events[1..], [Event::StateUnknown(StateId::LeftInCase)]);
+        assert_eq!(in_case(&closed), [None, Some(true)]);
+
+        // Without any battery levels, the placement is taken as reported.
+        let no_battery = RuntimeInfo { battery_info: None, ..closed };
+        assert_eq!(in_case(&no_battery), [Some(false), Some(true)]);
+
+        // Taken out again.
+        subs.on_runtime_info(&RuntimeInfo { placement: Some(PlacementInfo::default()), ..info });
+        let events: Vec<_> = subs.pending.drain(..).collect();
+        assert!(matches!(events[..], [Event::Battery(_), ..]));
+        assert_eq!(events[1..], [
+            Event::State(StateValue::LeftInCase(false)),
+            Event::State(StateValue::RightInCase(false)),
+        ]);
 
         let gestures = raw::SettingValue::GestureControl(raw::GestureControl {
             left: raw::RegularActionTarget::AssistantQuery,

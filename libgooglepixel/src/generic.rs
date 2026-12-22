@@ -410,6 +410,7 @@ impl Event {
         match self {
             Self::Setting(value) => Change::Property { id: value.id().id(), value: Some(value.to_value()) },
             Self::State(value) => Change::Property { id: value.id().id(), value: Some(value.to_value()) },
+            Self::StateUnknown(id) => Change::Property { id: id.id(), value: None },
             Self::Battery(battery) => Change::Battery((*battery).into()),
         }
     }
