@@ -252,8 +252,9 @@ Taking a bud out does not change the mode, and command `15` still reports both b
 ### ANC and Transparency Levels
 
 Higher levels are stronger: At ANC level 5, the buds cancel more noise than at 0, with more audible hiss, and at transparency level 5 more ambient sound passes through than at 0.
-The buds only accept a level while the corresponding mode is active, i.e. the ANC level in ANC mode (tested with adaptive ANC disabled), and the transparency level in transparency mode.
-Otherwise, they acknowledge the write but keep the previous level.
+The buds only accept a level while the corresponding mode is active, i.e. the ANC level in ANC mode (with adaptive ANC enabled or disabled), and the transparency level in transparency mode.
+Otherwise, they acknowledge the write, and respond with the written level, but keep the previous one.
+Right after disabling adaptive ANC, a written ANC level can take a moment before reading it returns it.
 Like the mode, a new level takes a moment to apply, about 0.3 seconds: Reading it before that returns the previous level, but unlike for the mode, this does not cancel the change.
 
 ### Custom EQ

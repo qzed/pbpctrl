@@ -443,7 +443,11 @@ impl MediaControl {
 }
 
 
-/// Treat information the device does not provide as missing.
+/// Name of an ANC mode within a sentence, e.g. "noise cancelling".
+fn mode_label(mode: AncMode) -> String {
+    SettingValue::AncMode(mode).label().to_lowercase()
+}
+
 /// A detail, unless the device does not provide it or sent something that
 /// cannot be decoded, which should not prevent showing the others.
 fn detail<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
@@ -456,6 +460,7 @@ fn detail<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
     }
 }
 
+/// Treat information the device does not provide as missing.
 fn optional<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
     match result {
         Ok(value) => Ok(Some(value)),
@@ -484,7 +489,9 @@ impl From<Error> for generic::Error {
             Error::Peq(airoha::peq::Error::NoPartner) => return Self::Unavailable,
             Error::Gaia(gaia::Error::Disconnected | gaia::Error::Aborted | gaia::Error::Io(_)) => Class::Lost,
             Error::Gaia(gaia::Error::Timeout) => Class::NoResponse,
-            Error::Gaia(gaia::Error::Rejected(_)) | Error::NotApplied { .. } => Class::Rejected,
+            Error::Gaia(gaia::Error::Rejected(_)) | Error::NotApplied { .. } | Error::RequiresMode { .. } => {
+                Class::Rejected
+            },
             Error::Race(race) | Error::Peq(airoha::peq::Error::Race(race)) => match race {
                 R::Disconnected => Class::Lost,
                 R::Timeout => Class::NoResponse,
@@ -542,7 +549,10 @@ impl SettingId {
         PropertyInfo {
             id: self.id(),
             label: self.label().into(),
-            description: Some(self.description().into()),
+            description: Some(match self.required_mode(model) {
+                Some(mode) => format!("{} Only applied in {} mode.", self.description(), mode_label(mode)),
+                None => self.description().into(),
+            }),
             group: Some(self.group().id()),
             kind: self.kind(model),
             access: Access::SETTING.notify(self.notifies(model)),

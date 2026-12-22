@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use crate::controls::{Action, MediaControl, PlayStatus, Slot, TouchControls, VoicePrompts};
 use crate::settings::{InvalidValue, SettingId, SettingValue};
 use crate::types::{
-    Battery, ColorInfo, EqPreset, Firmware, InvalidPayload, Model, RemainingTime, SerialNumbers,
+    AncMode, Battery, ColorInfo, EqPreset, Firmware, InvalidPayload, Model, RemainingTime, SerialNumbers,
 };
 use crate::{eq, FEATURE, VENDOR};
 
@@ -76,6 +76,10 @@ pub enum Error {
     /// The device did not apply the value and kept the given one, e.g. the
     /// AMIRON 300 does not switch the ANC mode while a bud is not worn.
     NotApplied { current: SettingValue },
+
+    /// The device only applies the setting in the given ANC mode, see
+    /// [`SettingId::required_mode`].
+    RequiresMode { required: AncMode },
 }
 
 impl fmt::Display for Error {
@@ -90,6 +94,7 @@ impl fmt::Display for Error {
             Self::Peq(e) => write!(f, "{e}"),
             Self::Unsupported => write!(f, "not supported by this model or connection"),
             Self::NotApplied { current } => write!(f, "the device did not apply the value, it is still {current}"),
+            Self::RequiresMode { required } => write!(f, "only applied while the ANC mode is {required}"),
         }
     }
 }
@@ -749,6 +754,12 @@ impl Service {
 
         self.require_setting(id).await?;
 
+        if let Some(required) = id.required_mode(self.model().await?)
+            && self.get(SettingId::AncMode).await? != SettingValue::AncMode(required)
+        {
+            return Err(Error::RequiresMode { required });
+        }
+
         if id == SettingId::AncMode {
             self.set_anc_mode(value, payload).await?;
         } else {
@@ -874,7 +885,6 @@ struct AirohaCurve {
 mod test {
     use super::*;
     use crate::codec::Codec;
-    use crate::types::AncMode;
 
     use futures::SinkExt;
     use gaia::{Client, Packet};
@@ -1044,6 +1054,29 @@ mod test {
         let (result, _) = tokio::join!(service.get(SettingId::AncMode), respond(&mut device, 0x60, &[0x01]));
         assert_eq!(result.unwrap(), current);
         assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn test_required_mode() {
+        let (service, mut device) = setup();
+
+        // The AMIRON 300 only applies the transparency level in transparency
+        // mode, so it is not written in ANC mode.
+        let value = SettingValue::TransparencyLevel(3);
+        let device_side = async {
+            respond(&mut device, 0x00, &[0x02]).await;
+            respond(&mut device, 0x60, &[0x02]).await;
+        };
+        let (result, _) = tokio::join!(service.set(value), device_side);
+        assert!(matches!(result, Err(Error::RequiresMode { required: AncMode::Transparency })));
+
+        let device_side = async {
+            respond(&mut device, 0x60, &[0x01]).await;
+            respond(&mut device, 0x33, &[0x03]).await
+        };
+        let (result, packet) = tokio::join!(service.set(value), device_side);
+        result.unwrap();
+        assert_eq!(packet.payload, Bytes::from_static(&[0x03]));
     }
 
     #[tokio::test(start_paused = true)]

@@ -561,11 +561,22 @@ impl SettingId {
     }
 
     /// Human-readable description of this setting.
+    /// The ANC mode in which the device applies this setting, if it only
+    /// applies it in one. Otherwise, it acknowledges a write but keeps the
+    /// previous value.
+    pub fn required_mode(&self, model: Model) -> Option<AncMode> {
+        match (self, model) {
+            (Self::AncLevel, Model::Amiron300) => Some(AncMode::Anc),
+            (Self::TransparencyLevel, Model::Amiron300) => Some(AncMode::Transparency),
+            _ => None,
+        }
+    }
+
     pub fn description(&self) -> &'static str {
         match self {
             Self::AncMode => "Active noise cancelling, transparency, or neither.",
             Self::AncLevel => "Strength of the active noise cancelling.",
-            Self::TransparencyLevel => "How much of the surroundings can be heard in transparency mode.",
+            Self::TransparencyLevel => "How much of the surroundings can be heard.",
             Self::WindNoiseReduction => "Reduce noise caused by wind.",
             Self::AdaptiveAnc => "Adjust the noise cancelling to the surroundings.",
             Self::EqPreset => "Sound profile.",
