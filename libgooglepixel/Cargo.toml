@@ -10,6 +10,7 @@ repository = "https://github.com/qzed/pbpctrl"
 [dependencies]
 futures = "0.3.31"
 maestro = { path = "../libmaestro" }
+num_enum = "0.7.3"
 rfcomm = { path = "../librfcomm" }
 tokio = { version = "1.44.2", features = ["sync", "time"] }
 tokio-util = { version = "0.7.14", features = ["codec"] }

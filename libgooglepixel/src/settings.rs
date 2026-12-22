@@ -11,6 +11,7 @@ use std::ops::RangeInclusive;
 use std::str::FromStr;
 
 use maestro::service::settings::{self as raw, AncState, HeadGestureState, RegularActionTarget};
+use num_enum::FromPrimitive;
 
 use crate::types::Model;
 
@@ -315,6 +316,90 @@ impl SettingId {
     }
 }
 
+impl SettingId {
+    /// Short human-readable name of this setting.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::AncMode => "Noise control",
+            Self::AncGestureLoop(AncState::Off) => "Noise control gesture: off",
+            Self::AncGestureLoop(AncState::Active) => "Noise control gesture: active noise cancellation",
+            Self::AncGestureLoop(AncState::Aware) => "Noise control gesture: transparency",
+            Self::AncGestureLoop(AncState::Adaptive) => "Noise control gesture: adaptive",
+            Self::AncGestureLoop(AncState::Unknown(_)) => "Noise control gesture: unknown",
+            Self::HoldLeft => "Touch and hold: left",
+            Self::HoldRight => "Touch and hold: right",
+            Self::Gestures => "Touch controls",
+            Self::HeadGestures => "Head gestures",
+            Self::TapToMute => "Tap to mute",
+            Self::WearDetection => "In-ear detection",
+            Self::Multipoint => "Multipoint",
+            Self::VolumeEq => "Volume EQ",
+            Self::Balance => "Volume balance",
+            Self::Mono => "Mono audio",
+            Self::SpeechDetection => "Conversation detection",
+            Self::CaseSounds => "Case sounds",
+            Self::BudReturnSound => "Bud return sound",
+            Self::VolumeExposureNotifications => "Volume exposure notifications",
+            Self::AutoOta => "Automatic updates",
+            Self::Diagnostics => "Diagnostics",
+            Self::BedtimeMode => "Bedtime mode",
+            Self::BedtimeModeActive => "Bedtime mode active",
+            Self::LiveTranslateAnc => "Noise cancellation for live translation",
+            Self::OobeMode => "Setup mode",
+            Self::OobeIsFinished => "Setup completed",
+        }
+    }
+
+    /// Human-readable description of this setting.
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::AncMode => "Active noise cancellation, transparency, adaptive, or neither.",
+            Self::AncGestureLoop(_) => "Whether the noise control gesture includes this mode. At least two modes must be included.",
+            Self::HoldLeft => "Action when touching and holding the left bud.",
+            Self::HoldRight => "Action when touching and holding the right bud.",
+            Self::Gestures => "Control playback and noise control by touching the buds.",
+            Self::HeadGestures => "Accept or reject calls by nodding or shaking the head.",
+            Self::TapToMute => "Mute the microphone during calls by tapping a bud.",
+            Self::WearDetection => "Pause playback when taking a bud out and resume it when putting it back in.",
+            Self::Multipoint => "Connect to two devices at the same time.",
+            Self::VolumeEq => "Adjust bass and treble depending on the volume.",
+            Self::Balance => "Volume of the left bud relative to the right one, from -100 (left only) to 100 (right only).",
+            Self::Mono => "Play the same audio on both buds.",
+            Self::SpeechDetection => "Lower the volume and switch to transparency when you start speaking.",
+            Self::CaseSounds => "Sounds of the charging case.",
+            Self::BudReturnSound => "Sound when putting a bud back into the case.",
+            Self::VolumeExposureNotifications => "Notifications about the exposure to loud audio.",
+            Self::AutoOta => "Install firmware updates automatically.",
+            Self::Diagnostics => "Send diagnostics data to Google.",
+            Self::BedtimeMode => "Allow bedtime mode, normally controlled via a Pixel Watch.",
+            Self::BedtimeModeActive => "Whether bedtime mode is currently active.",
+            Self::LiveTranslateAnc => "Turn on noise cancellation during live translation.",
+            Self::OobeMode => "Mode used by the app during setup.",
+            Self::OobeIsFinished => "Whether setup in the app has been completed.",
+        }
+    }
+
+    /// Value of this setting from its number form, see
+    /// [`SettingValue::to_number`].
+    pub fn from_number(&self, value: i64) -> Result<SettingValue, InvalidValue> {
+        let raw = || i32::try_from(value).map_err(|_| InvalidValue);
+
+        let value = match self {
+            Self::AncMode => SettingValue::AncMode(AncState::from_primitive(raw()?)),
+            Self::HoldLeft => SettingValue::HoldLeft(RegularActionTarget::from_primitive(raw()?)),
+            Self::HoldRight => SettingValue::HoldRight(RegularActionTarget::from_primitive(raw()?)),
+            Self::Balance => SettingValue::Balance(raw()?),
+            id => match value {
+                0 => id.with_bool(false).ok_or(InvalidValue)?,
+                1 => id.with_bool(true).ok_or(InvalidValue)?,
+                _ => return Err(InvalidValue),
+            },
+        };
+
+        Ok(value)
+    }
+}
+
 impl fmt::Display for SettingId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.name())
@@ -507,6 +592,79 @@ impl SettingValue {
     }
 }
 
+impl SettingValue {
+    /// The value as number: 0 or 1 for switches, the balance, and the value
+    /// sent to the buds otherwise. Inverse of [`SettingId::from_number`].
+    pub fn to_number(&self) -> i64 {
+        match *self {
+            Self::AncMode(state) => i32::from(state).into(),
+            Self::HoldLeft(action) | Self::HoldRight(action) => i32::from(action).into(),
+            Self::Balance(value) => value.into(),
+            Self::AncGestureLoop(_, on)
+            | Self::Gestures(on)
+            | Self::HeadGestures(on)
+            | Self::TapToMute(on)
+            | Self::WearDetection(on)
+            | Self::Multipoint(on)
+            | Self::VolumeEq(on)
+            | Self::Mono(on)
+            | Self::SpeechDetection(on)
+            | Self::CaseSounds(on)
+            | Self::BudReturnSound(on)
+            | Self::VolumeExposureNotifications(on)
+            | Self::AutoOta(on)
+            | Self::Diagnostics(on)
+            | Self::BedtimeMode(on)
+            | Self::BedtimeModeActive(on)
+            | Self::LiveTranslateAnc(on)
+            | Self::OobeMode(on)
+            | Self::OobeIsFinished(on) => on.into(),
+        }
+    }
+
+    /// Short human-readable name of this value.
+    pub fn label(&self) -> String {
+        use RegularActionTarget as A;
+
+        let label = match self {
+            Self::AncMode(AncState::Off) => "Off",
+            Self::AncMode(AncState::Active) => "Active noise cancellation",
+            Self::AncMode(AncState::Aware) => "Transparency",
+            Self::AncMode(AncState::Adaptive) => "Adaptive",
+            Self::HoldLeft(action) | Self::HoldRight(action) => match action {
+                A::CheckNotifications => "Check notifications",
+                A::PreviousTrackRepeat => "Previous track",
+                A::NextTrack => "Next track",
+                A::PlayPauseTrack => "Play or pause",
+                A::AncControl => "Noise control",
+                A::AssistantQuery => "Assistant",
+                A::Unknown(_) => return self.to_string(),
+            },
+            _ => return self.to_string(),
+        };
+
+        label.into()
+    }
+
+    /// Human-readable description of this value, if it needs one.
+    pub fn description(&self) -> Option<&'static str> {
+        use RegularActionTarget as A;
+
+        match self {
+            Self::AncMode(AncState::Active) => Some("Reduce noise from the surroundings."),
+            Self::AncMode(AncState::Aware) => Some("Hear the surroundings."),
+            Self::AncMode(AncState::Adaptive) => Some("Adjust the noise cancellation to the surroundings."),
+            Self::HoldLeft(A::AncControl) | Self::HoldRight(A::AncControl) => {
+                Some("Switch between the noise control modes of the noise control gesture.")
+            },
+            Self::HoldLeft(A::AssistantQuery) | Self::HoldRight(A::AssistantQuery) => {
+                Some("Talk to the assistant of the connected phone.")
+            },
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for SettingValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -571,6 +729,25 @@ mod test {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_numbers() {
+        for id in SettingId::ALL {
+            let values = match id.values(Model::PixelBudsPro2) {
+                Values::Bool => vec![id.from_number(0).unwrap(), id.from_number(1).unwrap()],
+                Values::Range(range) => vec![id.from_number((*range.start()).into()).unwrap()],
+                Values::List(values) => values.to_vec(),
+            };
+
+            for value in values {
+                assert_eq!(value.id(), id);
+                assert_eq!(id.from_number(value.to_number()), Ok(value));
+            }
+        }
+
+        assert_eq!(SettingId::Mono.from_number(2), Err(InvalidValue));
+        assert_eq!(SettingId::AncMode.from_number(2), Ok(SettingValue::AncMode(AncState::Active)));
     }
 
     #[test]

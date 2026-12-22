@@ -606,6 +606,7 @@ dependencies = [
  "anyhow",
  "futures",
  "maestro",
+ "num_enum",
  "rfcomm",
  "tokio",
  "tokio-util",
