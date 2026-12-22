@@ -269,19 +269,35 @@ impl fmt::Display for FirmwareVersion {
 }
 
 
-/// Decode the serial numbers.
-///
-/// Earbuds (AMIRON 300) send one serial number per bud, each prefixed by its
-/// length including a NUL terminator. Headphones (AVENTHO 300) send a single
-/// serial number as plain string. Distinguish both by the first byte, which
-/// is a printable character only for the plain string.
-pub fn decode_serial_numbers(payload: &[u8]) -> Result<Vec<String>, InvalidPayload> {
-    match payload.first() {
-        Some(c) if c.is_ascii_graphic() => {
-            let data = payload.strip_suffix(&[0]).unwrap_or(payload);
-            Ok(vec![String::from_utf8_lossy(data).into_owned()])
-        },
-        _ => decode_string_list(payload),
+/// Serial numbers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SerialNumbers {
+    /// Headphones with a single serial number.
+    Headset { serial: String },
+
+    /// Earbuds with one serial number per bud.
+    Earbuds { left: String, right: String },
+}
+
+impl SerialNumbers {
+    /// Decode the serial numbers.
+    ///
+    /// Earbuds (AMIRON 300) send one serial number per bud, left first, each
+    /// prefixed by its length including a NUL terminator. Headphones (AVENTHO
+    /// 300) send a single serial number as plain string. Distinguish both by
+    /// the first byte, which is a printable character only for the plain
+    /// string.
+    pub fn decode(payload: &[u8]) -> Result<Self, InvalidPayload> {
+        match payload.first() {
+            Some(c) if c.is_ascii_graphic() => {
+                let data = payload.strip_suffix(&[0]).unwrap_or(payload);
+                Ok(Self::Headset { serial: String::from_utf8_lossy(data).into_owned() })
+            },
+            _ => match <[String; 2]>::try_from(decode_string_list(payload)?) {
+                Ok([left, right]) => Ok(Self::Earbuds { left, right }),
+                Err(_) => Err(InvalidPayload),
+            },
+        }
     }
 }
 
@@ -466,13 +482,16 @@ mod test {
 
     #[test]
     fn test_serial_numbers() {
-        let payload = b"\x0f10009340012966\0\x0f10009340012966\0";
-        assert_eq!(decode_serial_numbers(payload).unwrap(), ["10009340012966", "10009340012966"]);
+        let payload = b"\x0f10009340012966\0\x0f10009340012967\0";
+        let serials = SerialNumbers::Earbuds { left: "10009340012966".into(), right: "10009340012967".into() };
+        assert_eq!(SerialNumbers::decode(payload), Ok(serials));
 
         let payload = b"10009810013450";
-        assert_eq!(decode_serial_numbers(payload).unwrap(), ["10009810013450"]);
+        let serials = SerialNumbers::Headset { serial: "10009810013450".into() };
+        assert_eq!(SerialNumbers::decode(payload), Ok(serials));
 
-        assert_eq!(decode_serial_numbers(b"").unwrap(), Vec::<String>::new());
+        assert_eq!(SerialNumbers::decode(b""), Err(InvalidPayload));
+        assert_eq!(SerialNumbers::decode(b"\x02a\0"), Err(InvalidPayload));
     }
 
     #[test]

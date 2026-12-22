@@ -14,7 +14,9 @@ use tokio::time::Instant;
 
 use crate::controls::{MediaControl, PlayStatus, TouchControls, VoicePrompts};
 use crate::settings::{InvalidValue, SettingId, SettingValue};
-use crate::types::{Battery, ColorInfo, EqPreset, Firmware, InvalidPayload, Model, RemainingTime};
+use crate::types::{
+    Battery, ColorInfo, EqPreset, Firmware, InvalidPayload, Model, RemainingTime, SerialNumbers,
+};
 use crate::{eq, FEATURE, VENDOR};
 
 
@@ -276,8 +278,8 @@ impl Service {
     }
 
     /// Serial numbers, one for each bud on earbuds.
-    pub async fn serial_numbers(&self) -> Result<Vec<String>, Error> {
-        self.read(cmd::SERIAL_NUMBERS, crate::types::decode_serial_numbers).await
+    pub async fn serial_numbers(&self) -> Result<SerialNumbers, Error> {
+        self.read(cmd::SERIAL_NUMBERS, SerialNumbers::decode).await
     }
 
     /// Battery levels.
