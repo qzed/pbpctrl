@@ -100,6 +100,11 @@ pub struct FieldInfo {
     /// Human-readable description, e.g. for tooltips.
     pub description: Option<String>,
 
+    /// Group this field belongs to, if any, e.g. `firmware` for a firmware
+    /// version in the details. See
+    /// [`Description::groups`](crate::Description::groups).
+    pub group: Option<GroupId>,
+
     /// Type of the values and the values offered.
     pub kind: ValueKind,
 
@@ -122,7 +127,7 @@ pub struct Record {
 impl FieldInfo {
     /// Field without description and default.
     pub fn new(id: FieldId, label: impl Into<String>, kind: ValueKind) -> Self {
-        Self { id, label: label.into(), description: None, kind, default: None }
+        Self { id, label: label.into(), description: None, group: None, kind, default: None }
     }
 
     /// Field with text reported by the device, e.g. a firmware version.
@@ -202,7 +207,14 @@ mod test {
     use super::*;
 
     fn param(id: &'static str, default: Option<Value>) -> FieldInfo {
-        FieldInfo { id: FieldId::from_static(id), label: id.into(), description: None, kind: ValueKind::Bool, default }
+        FieldInfo {
+            id: FieldId::from_static(id),
+            label: id.into(),
+            description: None,
+            group: None,
+            kind: ValueKind::Bool,
+            default,
+        }
     }
 
     fn id(name: &'static str) -> FieldId {

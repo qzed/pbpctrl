@@ -35,11 +35,13 @@ impl Service {
 
         let actions: Vec<_> = ActionId::supported(model).iter().map(ActionId::info).collect();
         let monitors: Vec<_> = MonitorId::supported(model).iter().map(MonitorId::info).collect();
+        let details = details();
 
         // Groups used, in the order of this crate.
         let used: Vec<_> = properties.iter().map(|p| &p.group)
             .chain(actions.iter().map(|a| &a.group))
             .chain(monitors.iter().map(|m| &m.group))
+            .chain(details.iter().map(|f| &f.group))
             .flatten()
             .collect();
 
@@ -72,7 +74,7 @@ impl Service {
             properties,
             actions,
             monitors,
-            details: details(),
+            details,
             groups,
         })
     }
@@ -143,7 +145,7 @@ pub fn details() -> Vec<FieldInfo> {
             FieldInfo::text(DETAIL_SKU, "SKU"),
             FieldInfo::text(DETAIL_HARDWARE_BUDS, "Hardware version (buds)"),
             FieldInfo::text(DETAIL_HARDWARE_CASE, "Hardware version (case)"),
-        ])
+        ].map(|field| FieldInfo { group: Some(Group::Hardware.id()), ..field }))
         .collect()
 }
 
@@ -181,6 +183,9 @@ impl Group {
             Self::Hearing => known::group::HEARING,
             Self::Connection => known::group::CONNECTION,
             Self::Device => known::group::DEVICE,
+            Self::Firmware => known::group::FIRMWARE,
+            Self::SerialNumbers => known::group::SERIAL_NUMBERS,
+            Self::Hardware => known::group::HARDWARE,
         }
     }
 
@@ -505,7 +510,7 @@ impl MonitorId {
 }
 
 fn field(id: &'static str, label: impl Into<String>, kind: ValueKind) -> FieldInfo {
-    FieldInfo { id: FieldId::from_static(id), label: label.into(), description: None, kind, default: None }
+    FieldInfo::new(FieldId::from_static(id), label, kind)
 }
 
 

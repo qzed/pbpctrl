@@ -30,10 +30,12 @@ impl Service {
             .collect();
 
         let actions: Vec<_> = MediaControl::ALL.iter().map(MediaControl::info).collect();
+        let details = details(model);
 
         // Groups used, in the order of this crate.
         let used: Vec<_> = properties.iter().map(|p| &p.group)
             .chain(actions.iter().map(|a| &a.group))
+            .chain(details.iter().map(|f| &f.group))
             .flatten()
             .collect();
 
@@ -70,7 +72,7 @@ impl Service {
             properties,
             actions,
             monitors: Vec::new(),
-            details: details(model),
+            details,
             groups,
         })
     }
@@ -483,6 +485,9 @@ impl Group {
             Self::VoicePrompts => known::group::VOICE_PROMPTS,
             Self::Connection => known::group::CONNECTION,
             Self::Device => known::group::DEVICE,
+            Self::Firmware => known::group::FIRMWARE,
+            Self::SerialNumbers => known::group::SERIAL_NUMBERS,
+            Self::Hardware => known::group::HARDWARE,
         }
     }
 

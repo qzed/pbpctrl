@@ -421,7 +421,8 @@ impl SettingId {
 
 }
 
-/// Group of related settings, see [`SettingId::group`].
+/// Group of related settings, see [`SettingId::group`], or details, e.g.
+/// firmware versions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Group {
     NoiseControl,
@@ -431,11 +432,14 @@ pub enum Group {
     Hearing,
     Connection,
     Device,
+    Firmware,
+    SerialNumbers,
+    Hardware,
 }
 
 impl Group {
     /// All groups, in the order to show them.
-    pub const ALL: [Group; 7] = [
+    pub const ALL: [Group; 10] = [
         Group::NoiseControl,
         Group::Sound,
         Group::Controls,
@@ -443,6 +447,9 @@ impl Group {
         Group::Hearing,
         Group::Connection,
         Group::Device,
+        Group::Firmware,
+        Group::SerialNumbers,
+        Group::Hardware,
     ];
 
     /// Name of this group, in kebab case.
@@ -455,6 +462,9 @@ impl Group {
             Self::Hearing => "hearing",
             Self::Connection => "connection",
             Self::Device => "device",
+            Self::Firmware => "firmware",
+            Self::SerialNumbers => "serial-numbers",
+            Self::Hardware => "hardware",
         }
     }
 
@@ -468,6 +478,9 @@ impl Group {
             Self::Hearing => "Hearing wellness",
             Self::Connection => "Connection",
             Self::Device => "Device",
+            Self::Firmware => "Firmware",
+            Self::SerialNumbers => "Serial numbers",
+            Self::Hardware => "Hardware",
         }
     }
 }

@@ -49,8 +49,20 @@ pub mod group {
     /// The device itself, e.g. auto-off, placement in the case, and updates.
     pub const DEVICE: GroupId = GroupId::from_static("device");
 
+    /// Firmware versions in the details.
+    pub const FIRMWARE: GroupId = GroupId::from_static("firmware");
+
+    /// Serial numbers in the details.
+    pub const SERIAL_NUMBERS: GroupId = GroupId::from_static("serial-numbers");
+
+    /// Hardware in the details, e.g. the color and hardware versions.
+    pub const HARDWARE: GroupId = GroupId::from_static("hardware");
+
     /// All well-known groups, in order.
-    pub const ALL: [GroupId; 8] = [NOISE_CONTROL, SOUND, CONTROLS, CALLS, HEARING, VOICE_PROMPTS, CONNECTION, DEVICE];
+    pub const ALL: [GroupId; 11] = [
+        NOISE_CONTROL, SOUND, CONTROLS, CALLS, HEARING, VOICE_PROMPTS, CONNECTION, DEVICE,
+        FIRMWARE, SERIAL_NUMBERS, HARDWARE,
+    ];
 }
 
 
@@ -59,6 +71,8 @@ pub mod detail {
     use crate::action::FieldInfo;
     use crate::id::FieldId;
     use crate::info::Part;
+
+    use super::group;
 
     /// Color of the device, as text.
     pub const COLOR: FieldId = FieldId::from_static("color");
@@ -83,19 +97,23 @@ pub mod detail {
         }
     }
 
-    /// Description of the color field.
+    /// Description of the color field, in the hardware group.
     pub fn color_info() -> FieldInfo {
-        FieldInfo::text(COLOR, "Color")
+        FieldInfo { group: Some(group::HARDWARE), ..FieldInfo::text(COLOR, "Color") }
     }
 
-    /// Description of the firmware version field of a part.
+    /// Description of the firmware version field of a part, in the firmware
+    /// group.
     pub fn firmware_info(part: Part) -> FieldInfo {
-        FieldInfo::text(firmware(part), with_part("Firmware version", part))
+        let field = FieldInfo::text(firmware(part), with_part("Firmware version", part));
+        FieldInfo { group: Some(group::FIRMWARE), ..field }
     }
 
-    /// Description of the serial number field of a part.
+    /// Description of the serial number field of a part, in the serial
+    /// numbers group.
     pub fn serial_number_info(part: Part) -> FieldInfo {
-        FieldInfo::text(serial_number(part), with_part("Serial number", part))
+        let field = FieldInfo::text(serial_number(part), with_part("Serial number", part));
+        FieldInfo { group: Some(group::SERIAL_NUMBERS), ..field }
     }
 
     fn with_part(label: &str, part: Part) -> String {
@@ -130,6 +148,16 @@ mod test {
 
         for (i, id) in details.iter().enumerate() {
             assert!(!details[..i].contains(id), "{id}");
+        }
+
+        // Detail fields are in well-known groups.
+        let fields = parts.into_iter()
+            .flat_map(|part| [detail::firmware_info(part), detail::serial_number_info(part)])
+            .chain([detail::color_info()]);
+
+        for field in fields {
+            let group = field.group.expect("detail fields have a group");
+            assert!(group::ALL.contains(&group), "{}", field.id);
         }
 
         assert_eq!(detail::firmware_info(Part::Left).label, "Firmware version (left bud)");

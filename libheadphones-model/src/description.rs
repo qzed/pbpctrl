@@ -41,8 +41,8 @@ pub struct Description {
     /// serial numbers, see `Device::details`. Empty if it has none.
     pub details: Vec<FieldInfo>,
 
-    /// Groups of related settings, states, actions, and monitors, in the
-    /// order to show them.
+    /// Groups of related settings, states, actions, monitors, and details,
+    /// in the order to show them.
     pub groups: Vec<GroupInfo>,
 }
 

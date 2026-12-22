@@ -314,14 +314,28 @@ async fn cmd_info(ctx: &Ctx, device: &Device) -> Result<()> {
         lines.push(("Name".into(), name.to_string()));
     }
 
-    // Fields in the order of the description.
-    for field in &description.details {
-        if let Some(value) = details.get(&field.id) {
-            lines.push((field.label.clone(), field.kind.label(value)));
+    print_labelled(&lines)?;
+
+    // Details by group, in the order of the description, then those without
+    // one.
+    let groups = description.groups.iter()
+        .map(|g| (Some(&g.id), g.label.as_str()))
+        .chain([(None, "Other")]);
+
+    for (id, label) in groups {
+        let lines: Vec<_> = description.details.iter()
+            .filter(|field| field.group.as_ref() == id)
+            .filter_map(|field| Some((field.label.clone(), field.kind.label(details.get(&field.id)?))))
+            .collect();
+
+        if !lines.is_empty() {
+            print_line("")?;
+            print_line(label)?;
+            print_labelled_indented(&lines, "  ")?;
         }
     }
 
-    print_labelled(&lines)
+    Ok(())
 }
 
 async fn cmd_battery(ctx: &Ctx, device: &Device) -> Result<()> {
@@ -1049,10 +1063,15 @@ async fn cmd_monitor(ctx: &Ctx, id: &str, params: &[String]) -> Result<()> {
 
 /// Print `<label>: <value>` lines with aligned values.
 fn print_labelled(lines: &[(String, String)]) -> Result<()> {
+    print_labelled_indented(lines, "")
+}
+
+/// Print `<label>: <value>` lines with aligned values, indented.
+fn print_labelled_indented(lines: &[(String, String)], indent: &str) -> Result<()> {
     let width = lines.iter().map(|(label, _)| label.chars().count()).max().unwrap_or(0) + 1;
 
     for (label, value) in lines {
-        print_line(format!("{:<width$} {value}", format!("{label}:")))?;
+        print_line(format!("{indent}{:<width$} {value}", format!("{label}:")))?;
     }
 
     Ok(())
