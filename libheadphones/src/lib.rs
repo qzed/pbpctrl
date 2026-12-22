@@ -28,7 +28,7 @@ mod error;
 
 pub use backend::{Backend, Connection, DeviceOps, Driver};
 pub use description::{Description, Features, FormFactor, GroupInfo, Model};
-pub use eq::{EqBand, EqualizerInfo};
+pub use eq::{EqBand, EqBandInfo, EqualizerInfo};
 pub use event::Event;
 pub use info::{Battery, BatteryLevel, ChargingState, Details, Part};
 pub use device::Device;

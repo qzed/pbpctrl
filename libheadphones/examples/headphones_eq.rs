@@ -43,8 +43,10 @@ async fn run() -> Result<()> {
 
 async fn command(device: &Device, gains: &[f32], preview: bool) -> Result<()> {
     let description = device.describe().await?;
-    let info = description.features.equalizer.context("no custom EQ")?;
+    let info = description.features.equalizer.as_ref().context("no custom EQ")?;
 
+    let bands: Vec<_> = info.bands.iter().map(|b| b.label.as_str()).collect();
+    println!("bands: {}", bands.join(", "));
     println!("gains: {} to {} dB, step: {:?}, preview: {}", info.min, info.max, info.step, info.preview);
 
     if !gains.is_empty() {

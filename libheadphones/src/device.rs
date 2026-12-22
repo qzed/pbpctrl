@@ -117,11 +117,12 @@ impl Device {
     }
 
     /// Store the gains of the custom EQ, one for each band of
-    /// [`Device::equalizer`], and select it where needed. Only accepts gains
-    /// offered by the vendor, see [`EqualizerInfo`]. Fails with
-    /// [`Error::InvalidValue`] otherwise.
+    /// [`EqualizerInfo::bands`], and select it where needed. Only accepts
+    /// gains offered by the vendor, see [`EqualizerInfo::accepts`]. Fails
+    /// with [`Error::InvalidValue`] otherwise.
     ///
-    /// [`EqualizerInfo`]: crate::EqualizerInfo
+    /// [`EqualizerInfo::bands`]: crate::EqualizerInfo::bands
+    /// [`EqualizerInfo::accepts`]: crate::EqualizerInfo::accepts
     pub async fn set_equalizer(&self, gains: &[f32]) -> Result<(), Error> {
         self.check_gains(gains).await?;
         self.inner.ops.set_equalizer(gains).await
@@ -140,9 +141,9 @@ impl Device {
 
     async fn check_gains(&self, gains: &[f32]) -> Result<(), Error> {
         let description = self.describe().await?;
-        let info = description.features.equalizer.ok_or(Error::Unsupported)?;
+        let info = description.features.equalizer.as_ref().ok_or(Error::Unsupported)?;
 
-        if gains.iter().all(|g| info.contains(*g)) {
+        if info.accepts(gains) {
             Ok(())
         } else {
             Err(Error::InvalidValue)

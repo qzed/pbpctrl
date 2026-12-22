@@ -12,7 +12,7 @@ use beyerdynamic::Transport;
 
 use crate::backend::{Connection, DeviceOps};
 use crate::description::{Description, Features, FormFactor, Model};
-use crate::eq::{frequency_label, EqBand, EqualizerInfo};
+use crate::eq::{frequency_label, EqBand, EqBandInfo, EqualizerInfo};
 use crate::event::Event;
 use crate::info::{Battery, BatteryLevel, Details, Part};
 use crate::settings::{Category, Choice, SettingInfo, Value, ValueKind};
@@ -97,7 +97,8 @@ impl DeviceOps for Headphones {
                 features: Features {
                     battery: true,
                     details: true,
-                    equalizer: model.has_custom_eq().then(|| EqualizerInfo {
+                    equalizer: model.custom_eq_frequencies().map(|frequencies| EqualizerInfo {
+                        bands: frequencies.iter().copied().map(EqBandInfo::with_frequency).collect(),
                         min: *beyerdynamic::eq::GAIN_RANGE.start(),
                         max: *beyerdynamic::eq::GAIN_RANGE.end(),
                         step: Some(beyerdynamic::eq::GAIN_STEP),

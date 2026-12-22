@@ -85,7 +85,7 @@ impl fmt::Display for Model {
 
 
 /// Features available for a device in addition to the settings.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Features {
     /// Battery levels, see [`Device::battery`](crate::Device::battery).
     pub battery: bool,

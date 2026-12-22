@@ -3,8 +3,11 @@
 
 /// What the custom EQ of a device offers, see
 /// [`Features::equalizer`](crate::Features::equalizer).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EqualizerInfo {
+    /// Bands, from low to high frequencies. Gains are given in this order.
+    pub bands: Vec<EqBandInfo>,
+
     /// Lowest gain offered, in dB.
     pub min: f32,
 
@@ -20,6 +23,11 @@ pub struct EqualizerInfo {
 }
 
 impl EqualizerInfo {
+    /// Whether the given gains are offered: one for each band, each offered.
+    pub fn accepts(&self, gains: &[f32]) -> bool {
+        gains.len() == self.bands.len() && gains.iter().all(|g| self.contains(*g))
+    }
+
     /// Whether the given gain is offered.
     pub fn contains(&self, gain: f32) -> bool {
         if !(self.min..=self.max).contains(&gain) {
@@ -37,7 +45,25 @@ impl EqualizerInfo {
 }
 
 
-/// Band of the custom EQ.
+/// Description of a band of the custom EQ.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EqBandInfo {
+    /// Short human-readable name, e.g. `Bass` or `100 Hz`.
+    pub label: String,
+
+    /// Center or corner frequency in Hz, if known.
+    pub frequency: Option<f32>,
+}
+
+impl EqBandInfo {
+    /// Band named by its frequency, e.g. `100 Hz`.
+    pub fn with_frequency(frequency: f32) -> Self {
+        Self { label: frequency_label(frequency), frequency: Some(frequency) }
+    }
+}
+
+
+/// Band of the custom EQ, with its gain.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EqBand {
     /// Short human-readable name, e.g. `Bass` or `100 Hz`.
@@ -67,11 +93,17 @@ mod test {
 
     #[test]
     fn test_contains() {
-        let info = EqualizerInfo { min: -6.0, max: 6.0, step: Some(0.5), preview: false };
+        let bands = vec![EqBandInfo::with_frequency(100.0), EqBandInfo::with_frequency(1000.0)];
+        let info = EqualizerInfo { bands, min: -6.0, max: 6.0, step: Some(0.5), preview: false };
         assert!(info.contains(-6.0));
         assert!(info.contains(2.5));
         assert!(!info.contains(2.4));
         assert!(!info.contains(6.5));
+
+        assert!(info.accepts(&[0.0, 2.5]));
+        assert!(!info.accepts(&[0.0, 2.4]));
+        assert!(!info.accepts(&[0.0]));
+        assert!(!info.accepts(&[0.0, 0.0, 0.0]));
 
         let info = EqualizerInfo { step: None, ..info };
         assert!(info.contains(2.4));

@@ -11,7 +11,7 @@ use googlepixel::settings::{SettingId, Values};
 
 use crate::backend::{Connection, DeviceOps};
 use crate::description::{Description, Features, FormFactor, Model};
-use crate::eq::{EqBand, EqualizerInfo};
+use crate::eq::{EqBand, EqBandInfo, EqualizerInfo};
 use crate::event::Event;
 use crate::info::{Battery, BatteryLevel, ChargingState, Details, Part};
 use crate::settings::{Category, Choice, SettingInfo, Value, ValueKind};
@@ -92,6 +92,9 @@ impl DeviceOps for PixelBuds {
                     battery: true,
                     details: true,
                     equalizer: Some(EqualizerInfo {
+                        bands: googlepixel::types::EQ_BANDS.iter()
+                            .map(|name| EqBandInfo { label: (*name).into(), frequency: None })
+                            .collect(),
                         min: *googlepixel::types::EQ_GAIN_RANGE.start(),
                         max: *googlepixel::types::EQ_GAIN_RANGE.end(),
                         step: None,
