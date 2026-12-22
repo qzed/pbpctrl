@@ -6,7 +6,7 @@
 
 use headphones_model as generic;
 use headphones_model::{
-    Access, ActionInfo, Change, Choice, ChoiceName, Description, EqBandInfo, EqualizerInfo, Features,
+    Access, ActionInfo, Change, Choice, ChoiceName, Condition, Description, EqBandInfo, EqualizerInfo, Features,
     FieldId, FieldInfo, FormFactor, GroupId, GroupInfo, MonitorInfo, Part, PropertyId, PropertyInfo, Record,
     Unit, Value, ValueKind, known,
 };
@@ -215,7 +215,7 @@ impl SettingId {
             access: Access::SETTING.notify(self.notifies()),
             disconnects: false,
             advanced: self.is_internal(),
-            writable_when: None,
+            writable_when: self.writable_when(model),
         }
     }
 
@@ -223,6 +223,20 @@ impl SettingId {
     /// given model, see [`SettingId::values`].
     pub fn kind(&self, model: Model) -> ValueKind {
         let choices = |values: &[SettingValue]| values.iter().filter_map(choice).collect();
+
+        // While no bud is worn, the buds report a mode of their own, and
+        // refuse to change it.
+        if let (Self::AncMode, Values::List(values)) = (self, self.values(model)) {
+            let mut choices: Vec<_> = choices(values);
+            choices.push(Choice {
+                number: ANC_INACTIVE,
+                name: ChoiceName::from_static("inactive"),
+                label: "Inactive".into(),
+                description: Some("No bud is worn.".into()),
+                read_only: true,
+            });
+            return ValueKind::Choice(choices);
+        }
 
         match self.values(model) {
             Values::Bool => ValueKind::Switch,
@@ -306,6 +320,27 @@ fn choice(value: &SettingValue) -> Option<Choice> {
         description: value.description().map(Into::into),
         read_only: false,
     })
+}
+
+/// Number of the noise control mode the buds report while no bud is worn.
+const ANC_INACTIVE: u32 = 0;
+
+impl SettingId {
+    /// Condition under which this setting can be changed on the given model.
+    fn writable_when(&self, model: Model) -> Option<Condition> {
+        let Values::List(modes) = self.values(model) else {
+            return None;
+        };
+
+        match self {
+            Self::AncMode => Some(Condition {
+                property: self.id(),
+                values: modes.iter().map(SettingValue::to_value).collect(),
+                reason: "Requires a bud to be worn.".into(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 fn anc_state(number: u32) -> AncState {
@@ -675,9 +710,10 @@ mod test {
                 let info = id.info(model);
 
                 // All offered values have valid names.
+                let writable = |choices: &[Choice]| choices.iter().filter(|c| !c.read_only).count();
                 let count = match (id.values(model), &info.kind) {
-                    (Values::List(values), ValueKind::Choice(choices)) => Some((values.len(), choices.len())),
-                    (Values::Flags { values, .. }, ValueKind::Flags { choices, .. }) => Some((values.len(), choices.len())),
+                    (Values::List(values), ValueKind::Choice(choices)) => Some((values.len(), writable(choices))),
+                    (Values::Flags { values, .. }, ValueKind::Flags { choices, .. }) => Some((values.len(), writable(choices))),
                     _ => None,
                 };
 
@@ -698,6 +734,26 @@ mod test {
                 id.info();
             }
         }
+    }
+
+    #[test]
+    fn test_anc_inactive() {
+        let info = SettingId::AncMode.info(Model::PixelBudsPro2);
+        let inactive = Value::Choice(ANC_INACTIVE);
+
+        // Reported while no bud is worn, but cannot be set.
+        assert_eq!(info.kind.choice_named("inactive").map(|c| c.read_only), Some(true));
+        assert!(info.kind.contains(&inactive) && !info.kind.accepts(&inactive));
+        assert_eq!(info.format(&SettingValue::AncMode(AncState::Unknown(0)).to_value()), "inactive");
+
+        // The mode cannot be changed then.
+        assert_eq!(info.blocked_by(|_| Some(inactive)), Some("Requires a bud to be worn."));
+        assert_eq!(info.blocked_by(|_| Some(SettingValue::AncMode(AncState::Aware).to_value())), None);
+
+        // It is not one of the modes the gesture switches between.
+        let modes = SettingId::AncGestureLoop.kind(Model::PixelBudsPro2);
+        assert!(modes.choice_named("inactive").is_none());
+        assert!(SettingId::AncGestureLoop.info(Model::PixelBudsPro2).writable_when.is_none());
     }
 
     #[test]

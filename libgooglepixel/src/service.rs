@@ -79,7 +79,12 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Rpc(err) => write!(f, "{err}"),
+            // The details are in the source.
+            Self::Rpc(err) => match err.code() {
+                Status::FailedPrecondition => write!(f, "the buds refused this in their current state"),
+                _ if self.is_connection_lost() => write!(f, "the connection to the buds has been lost"),
+                _ => write!(f, "the request to the buds failed"),
+            },
             Self::NoResponse => write!(f, "the buds did not respond, try reconnecting them"),
             Self::NoData => write!(f, "the buds did not send the requested information"),
             Self::NoChannel(peer) => write!(f, "no channel available for {peer:?}"),
