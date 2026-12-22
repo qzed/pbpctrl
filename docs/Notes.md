@@ -184,7 +184,7 @@ Commands used by the app and verified with the buds (read / write):
 | `00` | | Device type | Model ID, `02` for the AMIRON 300 (not used by the app) |
 | `02` | | Serial numbers | Two strings (left, right), each prefixed by its length and terminated by NUL |
 | `06` | | Battery | Left, right, and case level in percent, `ff` if not available (e.g. while restarting) |
-| `14` | | Firmware versions | `03 02 01 03 02 01 00 00 00`: 3.2.1 for both buds, the last entry (0.0.0) is unknown |
+| `14` | | Firmware versions | Left bud, right bud, and case, e.g. `03 02 01 03 02 01 02 05 00` for 3.2.1 and case 2.5.0 (as shown by the app). The case is reported as 0.0.0 while not known, e.g. before the buds have been in it. |
 | `15` | | Color and connected buds | Color (0: black; the app shows a different product image for 1, presumably white, as both models are available in black and white) and connected buds (1: left, 2: right, 3: both) |
 | `30` | `31` | ANC level, if not adaptive | 0 to 5 |
 | `32` | `33` | Transparency level | 0 to 5 (no adaptive variant) |
@@ -338,7 +338,7 @@ The headphones do not advertise Qualcomm's standard GAIA UUID.
 - Battery (`06`) is a single level, remaining time (`41`) a single pair of hours and minutes.
 - The auto-off timer (`4c`) is read as 16-bit value, e.g. `00 1e` for 30 minutes. The app writes one byte for values up to 255 minutes, and offers 15, 30, 60, 120, and 360 minutes, or 0 for never.
 - Command `19` returns the Bluetooth address of the headphones, command `03` the feature version (`03`).
-- Firmware versions (`14`) are `01 00 18 00 00 00 00 00 00`: 1.0.24 for the headphones, followed by two unknown entries (0.0.0).
+- Firmware versions (`14`) are `01 00 18 00 00 00 00 00 00`: 1.0.24 for the headphones (as shown by the app), followed by two unused entries (0.0.0).
 - The color index (`15`) is `00` on black headphones, like on the AMIRON 300.
 - Changing the voice prompt language (`5c`) restarts the headphones: The response to the write arrives, but afterwards, the connection stops working and new connections fail for about 25 seconds.
   Reading the language right after the write returns it with the top bit set (e.g. `83` for German).
