@@ -176,7 +176,7 @@ impl Service {
 
     /// Serial numbers, one for each bud on earbuds.
     pub async fn serial_numbers(&self) -> Result<Vec<String>, Error> {
-        self.read(cmd::SERIAL_NUMBERS, crate::types::decode_string_list).await
+        self.read(cmd::SERIAL_NUMBERS, crate::types::decode_serial_numbers).await
     }
 
     /// Battery levels.

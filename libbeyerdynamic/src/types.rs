@@ -132,9 +132,25 @@ impl fmt::Display for FirmwareVersion {
 }
 
 
+/// Decode the serial numbers.
+///
+/// Earbuds (AMIRON 300) send one serial number per bud, each prefixed by its
+/// length including a NUL terminator. Headphones (AVENTHO 300) send a single
+/// serial number as plain string. Distinguish both by the first byte, which
+/// is a printable character only for the plain string.
+pub fn decode_serial_numbers(payload: &[u8]) -> Result<Vec<String>, InvalidPayload> {
+    match payload.first() {
+        Some(c) if c.is_ascii_graphic() => {
+            let data = payload.strip_suffix(&[0]).unwrap_or(payload);
+            Ok(vec![String::from_utf8_lossy(data).into_owned()])
+        },
+        _ => decode_string_list(payload),
+    }
+}
+
 /// Decode a list of strings, each prefixed by its length (including a NUL
-/// terminator), as used for the serial numbers.
-pub fn decode_string_list(payload: &[u8]) -> Result<Vec<String>, InvalidPayload> {
+/// terminator).
+fn decode_string_list(payload: &[u8]) -> Result<Vec<String>, InvalidPayload> {
     let mut strings = Vec::new();
     let mut rest = payload;
 
@@ -269,8 +285,20 @@ mod test {
     }
 
     #[test]
+    fn test_serial_numbers() {
+        let payload = b"\x0f10009340012966\0\x0f10009340012966\0";
+        assert_eq!(decode_serial_numbers(payload).unwrap(), ["10009340012966", "10009340012966"]);
+
+        let payload = b"10009810013450";
+        assert_eq!(decode_serial_numbers(payload).unwrap(), ["10009810013450"]);
+
+        assert_eq!(decode_serial_numbers(b"").unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
     fn test_model() {
         assert_eq!(Model::decode(&[0x02]), Ok(Model::Amiron300));
+        assert_eq!(Model::decode(&[0x03]), Ok(Model::Aventho300));
         assert_eq!(Model::decode(&[0x42]), Ok(Model::Unknown(0x42)));
     }
 }
