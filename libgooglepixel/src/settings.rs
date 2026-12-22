@@ -193,6 +193,30 @@ impl SettingId {
         }
     }
 
+    /// Group this setting belongs to.
+    pub fn group(&self) -> Group {
+        match self {
+            Self::AncMode | Self::AncGestureLoop | Self::SpeechDetection | Self::LiveTranslateAnc => {
+                Group::NoiseControl
+            },
+            Self::HoldLeft | Self::HoldRight | Self::Gestures | Self::HeadGestures | Self::WearDetection => {
+                Group::Controls
+            },
+            Self::TapToMute => Group::Calls,
+            Self::VolumeEq | Self::Balance | Self::Mono => Group::Sound,
+            Self::VolumeExposureNotifications => Group::Hearing,
+            Self::Multipoint => Group::Connection,
+            Self::CaseSounds
+            | Self::BudReturnSound
+            | Self::AutoOta
+            | Self::Diagnostics
+            | Self::BedtimeMode
+            | Self::BedtimeModeActive
+            | Self::OobeMode
+            | Self::OobeIsFinished => Group::Device,
+        }
+    }
+
     /// Settings that are only used during setup or for diagnostics, and are
     /// not offered by the Pixel Buds app.
     pub fn is_internal(&self) -> bool {
@@ -441,6 +465,64 @@ impl SettingId {
         Ok(value)
     }
 }
+
+/// Group of related settings, see [`SettingId::group`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    NoiseControl,
+    Sound,
+    Controls,
+    Calls,
+    Hearing,
+    Connection,
+    Device,
+}
+
+impl Group {
+    /// All groups, in the order to show them.
+    pub const ALL: [Group; 7] = [
+        Group::NoiseControl,
+        Group::Sound,
+        Group::Controls,
+        Group::Calls,
+        Group::Hearing,
+        Group::Connection,
+        Group::Device,
+    ];
+
+    /// Name of this group, in kebab case.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::NoiseControl => "noise-control",
+            Self::Sound => "sound",
+            Self::Controls => "controls",
+            Self::Calls => "calls",
+            Self::Hearing => "hearing",
+            Self::Connection => "connection",
+            Self::Device => "device",
+        }
+    }
+
+    /// Short human-readable name of this group.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::NoiseControl => "Noise control",
+            Self::Sound => "Sound",
+            Self::Controls => "Controls",
+            Self::Calls => "Calls",
+            Self::Hearing => "Hearing wellness",
+            Self::Connection => "Connection",
+            Self::Device => "Device",
+        }
+    }
+}
+
+impl fmt::Display for Group {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.name())
+    }
+}
+
 
 impl fmt::Display for SettingId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
