@@ -18,7 +18,8 @@ pub fn print_line(line: impl std::fmt::Display) -> anyhow::Result<()> {
 }
 
 
-/// JSON form of a value: choices by their names, numbers as numbers.
+/// JSON form of a value: choices by their names, numbers as numbers, and
+/// records as objects.
 pub fn value(kind: &ValueKind, value: &Value) -> Json {
     let choice = |choices: &[Choice], number: u32| match choices.iter().find(|c| c.number == number) {
         Some(choice) => json!(choice.name.as_str()),
@@ -36,6 +37,8 @@ pub fn value(kind: &ValueKind, value: &Value) -> Json {
         (_, Value::Choice(number)) => json!(number),
         (_, Value::Flags(numbers)) => json!(numbers),
         (_, Value::Text(text)) => json!(text),
+        (ValueKind::Record(fields), Value::Record(r)) => record(fields, r),
+        (_, Value::Record(r)) => record(&[], r),
     }
 }
 
@@ -56,23 +59,50 @@ pub fn record(fields: &[FieldInfo], record: &Record) -> Json {
 }
 
 /// Text form of a record, as `<field>=<value>` pairs, e.g. for scripts.
+/// Fields of records in the record are named by their path, e.g.
+/// `left.seal=good`.
 pub fn record_pairs(fields: &[FieldInfo], record: &Record) -> String {
-    let pairs: Vec<_> = record.values.iter()
-        .map(|(id, v)| match fields.iter().find(|f| f.id == *id) {
-            Some(field) => format!("{id}={}", field.kind.format(v)),
-            None => format!("{id}={v}"),
-        })
-        .collect();
-
+    let mut pairs = Vec::new();
+    push_pairs(&mut pairs, "", fields, record);
     pairs.join(" ")
 }
 
-/// Text form of a record, as one `<label>: <value>` line for each field.
-pub fn record_lines(fields: &[FieldInfo], record: &Record) -> Vec<(String, String)> {
+fn push_pairs(pairs: &mut Vec<String>, prefix: &str, fields: &[FieldInfo], record: &Record) {
+    for (id, v) in &record.values {
+        let field = fields.iter().find(|f| f.id == *id);
+
+        match (field.map(|f| &f.kind), v) {
+            (Some(ValueKind::Record(inner)), Value::Record(r)) => push_pairs(pairs, &format!("{prefix}{id}."), inner, r),
+            (None, Value::Record(r)) => push_pairs(pairs, &format!("{prefix}{id}."), &[], r),
+            (Some(kind), v) => pairs.push(format!("{prefix}{id}={}", kind.format(v))),
+            (None, v) => pairs.push(format!("{prefix}{id}={v}")),
+        }
+    }
+}
+
+/// Line of the text form of a record, see [`record_lines`].
+pub enum Line {
+    /// A field with its label and value.
+    Value(String, String),
+
+    /// A record in the record, with its label and the lines of its fields.
+    Record(String, Vec<Line>),
+}
+
+/// Text form of a record, as `<label>: <value>` for each field, with records
+/// in the record as sections.
+pub fn record_lines(fields: &[FieldInfo], record: &Record) -> Vec<Line> {
     record.values.iter()
-        .map(|(id, v)| match fields.iter().find(|f| f.id == *id) {
-            Some(field) => (field.label.clone(), field.kind.label(v)),
-            None => (id.to_string(), v.to_string()),
+        .map(|(id, v)| {
+            let field = fields.iter().find(|f| f.id == *id);
+            let label = field.map(|f| f.label.clone()).unwrap_or_else(|| id.to_string());
+
+            match (field.map(|f| &f.kind), v) {
+                (Some(ValueKind::Record(inner)), Value::Record(r)) => Line::Record(label, record_lines(inner, r)),
+                (None, Value::Record(r)) => Line::Record(label, record_lines(&[], r)),
+                (Some(kind), v) => Line::Value(label, kind.label(v)),
+                (None, v) => Line::Value(label, v.to_string()),
+            }
         })
         .collect()
 }
@@ -160,6 +190,10 @@ pub fn offered(kind: &ValueKind) -> String {
             Some(max) => format!("text of {min_bytes} to {max} bytes"),
             None => "text".into(),
         },
+        ValueKind::Record(fields) => {
+            let ids: Vec<_> = fields.iter().map(|f| f.id.as_str()).collect();
+            format!("record of {}", ids.join(", "))
+        },
     }
 }
 
@@ -236,6 +270,32 @@ mod test {
 
         assert_eq!(value(&ValueKind::Bool, &Value::Bool(true)), json!(true));
         assert_eq!(value(&ValueKind::Int { min: None, max: None, unit: None }, &Value::Int(-3)), json!(-3));
+    }
+
+    #[test]
+    fn test_records() {
+        use headphones::FieldId;
+
+        let bud = vec![
+            FieldInfo::new(FieldId::from_static("seal"), "Seal", ValueKind::Choice(choices())),
+            FieldInfo::new(FieldId::from_static("fit"), "Fit", ValueKind::Float { min: None, max: None, step: None, unit: None }),
+        ];
+        let fields = vec![FieldInfo::record(FieldId::from_static("left"), "Left bud", bud)];
+
+        let left = Record::new()
+            .with(FieldId::from_static("seal"), Value::Choice(1))
+            .with(FieldId::from_static("fit"), Value::Float(0.5));
+        let results = Record::new().with(FieldId::from_static("left"), Value::Record(left));
+
+        assert_eq!(record(&fields, &results), json!({ "left": { "seal": "anc", "fit": 0.5 } }));
+        assert_eq!(record_pairs(&fields, &results), "left.seal=anc left.fit=0.5");
+
+        let lines = record_lines(&fields, &results);
+        let [Line::Record(label, lines)] = lines.as_slice() else {
+            panic!("expected a section");
+        };
+        assert_eq!(label, "Left bud");
+        assert!(matches!(&lines[0], Line::Value(label, value) if label == "Seal" && value == "ANC"));
     }
 
     #[test]

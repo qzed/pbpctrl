@@ -802,7 +802,26 @@ async fn cmd_run(ctx: &Ctx, device: &Device, recovery: &mut Option<ActionId>, id
         return Ok(());
     }
 
-    print_labelled(&output::record_lines(&action.result, &result))
+    print_lines(&output::record_lines(&action.result, &result), "")
+}
+
+/// Print the text form of a record, with records in the record as indented
+/// sections.
+fn print_lines(lines: &[output::Line], indent: &str) -> Result<()> {
+    let mut values = Vec::new();
+
+    for line in lines {
+        match line {
+            output::Line::Value(label, value) => values.push((label.clone(), value.clone())),
+            output::Line::Record(label, lines) => {
+                print_labelled_indented(&std::mem::take(&mut values), indent)?;
+                print_line(format!("{indent}{label}"))?;
+                print_lines(lines, &format!("{indent}  "))?;
+            },
+        }
+    }
+
+    print_labelled_indented(&values, indent)
 }
 
 async fn cmd_source_show(ctx: &Ctx, device: &Device) -> Result<()> {
