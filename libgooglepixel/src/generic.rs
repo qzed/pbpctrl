@@ -503,6 +503,16 @@ impl MonitorId {
 
                 (params, vec![field("muted", "Muted", ValueKind::Bool)])
             },
+            Self::Volume => {
+                let volume = ValueKind::Float { min: None, max: None, step: None, unit: Some(Unit::Decibel) };
+
+                let fields = vec![FieldInfo {
+                    description: Some("Missing while nothing is played.".into()),
+                    ..field("volume", "Volume", volume)
+                }];
+
+                (Vec::new(), fields)
+            },
         };
 
         MonitorInfo {
@@ -598,6 +608,18 @@ impl HeadGesture {
 /// Mute state as record of the mute monitor, see [`MonitorId::info`].
 pub fn mute_record(muted: bool) -> Record {
     Record::new().with(FieldId::from_static("muted"), Value::Bool(muted))
+}
+
+/// Volume as record of the volume monitor, see [`MonitorId::info`], without
+/// value while nothing is played.
+pub fn volume_record(volume: Option<f32>) -> Record {
+    let mut record = Record::new();
+
+    if let Some(volume) = volume {
+        record.push(FieldId::from_static("volume"), Value::Float(volume.into()));
+    }
+
+    record
 }
 
 
@@ -725,6 +747,13 @@ mod test {
 
     #[test]
     fn test_records() {
+        // The volume is missing while nothing is played.
+        let info = MonitorId::Volume.info();
+        let record = volume_record(Some(62.5));
+        assert_eq!(record.get("volume"), Some(&Value::Float(62.5)));
+        assert!(info.fields.iter().all(|f| record.get(&f.id).is_none_or(|v| f.kind.contains(v))));
+        assert!(volume_record(None).is_empty());
+
         let seal = BudSeal { verdict: SealVerdict::Good, fit: Some(100.0), noise: None };
         let test = SealTest { left: seal, right: BudSeal { verdict: SealVerdict::NoResult, fit: None, noise: None } };
 

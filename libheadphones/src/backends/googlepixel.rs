@@ -10,7 +10,7 @@ use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
 
 use googlepixel::extras::{ActionId, MonitorId};
-use googlepixel::generic::{mute_record, PARAM_MUTED, PARAM_SOUND};
+use googlepixel::generic::{mute_record, volume_record, PARAM_MUTED, PARAM_SOUND};
 use googlepixel::settings::SettingId;
 use googlepixel::states::StateId;
 
@@ -201,6 +201,9 @@ impl DeviceOps for PixelBuds {
                         .map(|muted| muted.map(mute_record).map_err(Error::from))
                         .boxed()
                 },
+                MonitorId::Volume => self.service.volume(stop).await.map_err(Error::from)?
+                    .map(|volume| volume.map(volume_record).map_err(Error::from))
+                    .boxed(),
             };
 
             Ok(records)

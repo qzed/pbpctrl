@@ -10,11 +10,13 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use maestro::protocol::addr::Peer;
-use maestro::protocol::types::{settings_rsp, EartipFitTestResult, HeadGestureResult, HeadGestureType, SettingsRsp};
+use maestro::protocol::types::{
+    settings_rsp, DosimeterLiveDbMsg, EartipFitTestResult, HeadGestureResult, HeadGestureType, SettingsRsp,
+};
 use maestro::pwrpc::client::StreamResponse;
 use maestro::service::settings::SettingValue as RawSettingValue;
 use maestro::service::state::{self, MicMuteReason, MicMuteState, StateValue as TransientState};
-use maestro::service::{EartipFitTestService, HeadGestureService, MultipointService};
+use maestro::service::{DosimeterService, EartipFitTestService, HeadGestureService, MultipointService};
 use tokio_util::sync::CancellationToken;
 
 use crate::service::{Error, Service};
@@ -132,13 +134,16 @@ pub enum MonitorId {
 
     /// Tapping to mute during calls, see [`Service::mic_mute`].
     MicMute,
+
+    /// Current volume, see [`Service::volume`].
+    Volume,
 }
 
 impl MonitorId {
-    pub const ALL: [MonitorId; 2] = [MonitorId::HeadGestures, MonitorId::MicMute];
+    pub const ALL: [MonitorId; 3] = [MonitorId::HeadGestures, MonitorId::MicMute, MonitorId::Volume];
 
-    /// Monitors supported by the given model. Head gestures are only known to
-    /// be supported by the Pixel Buds Pro 2.
+    /// Monitors supported by the given model. Head gestures and the volume
+    /// are only known to be supported by the Pixel Buds Pro 2.
     pub fn supported(model: Model) -> &'static [MonitorId] {
         match model {
             Model::PixelBudsPro2 => &Self::ALL,
@@ -151,6 +156,7 @@ impl MonitorId {
         match self {
             Self::HeadGestures => "head-gestures",
             Self::MicMute => "mic-mute",
+            Self::Volume => "volume",
         }
     }
 
@@ -159,6 +165,7 @@ impl MonitorId {
         match self {
             Self::HeadGestures => "Head gestures",
             Self::MicMute => "Microphone mute",
+            Self::Volume => "Volume",
         }
     }
 
@@ -172,6 +179,9 @@ impl MonitorId {
             Self::MicMute => {
                 "Whether the microphone is muted by tapping a bud during a call. Requires the tap-to-mute setting. The buds only report taps and do not mute the microphone by themselves. Only use this during calls."
             },
+            Self::Volume => {
+                "Current volume of the audio played, as measured by the buds for the sound exposure. Not available while nothing is played."
+            },
         }
     }
 
@@ -180,6 +190,7 @@ impl MonitorId {
         match self {
             Self::HeadGestures => Group::Controls,
             Self::MicMute => Group::Calls,
+            Self::Volume => Group::Hearing,
         }
     }
 }
@@ -525,6 +536,33 @@ impl Service {
         Ok(until_stopped(call, stop, end, |result: HeadGestureResult| {
             tracing::debug!(?result, "received head gesture result");
             Some(HeadGesture::from_result(&result))
+        }))
+    }
+
+    /// Report the current volume in dB as it changes, until stopped. `None`
+    /// while nothing is played.
+    ///
+    /// The stream ends after cancelling `stop`, or with an error if the buds
+    /// stopped reporting.
+    pub async fn volume(
+        &self,
+        stop: CancellationToken,
+    ) -> Result<impl Stream<Item = Result<Option<f32>, Error>> + Send + use<>, Error> {
+        let mut service = DosimeterService::new(self.handle().clone(), self.channel());
+        let call = service.subscribe_to_live_db()?;
+
+        // Nothing to end, the subscription is closed when dropped.
+        let end = || async { Ok(()) };
+
+        // Only report changes.
+        let mut last = None;
+        Ok(until_stopped(call, stop, end, move |live: DosimeterLiveDbMsg| {
+            let volume = live.volume_db();
+
+            (last != Some(volume)).then(|| {
+                last = Some(volume);
+                volume
+            })
         }))
     }
 
