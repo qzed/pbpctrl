@@ -22,7 +22,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use maestro::protocol::{utils, addr};
 use maestro::protocol::addr::Peer;
 use maestro::protocol::types::{
-    settings_rsp, BatteryState, DeviceBatteryInfo, DosimeterSummary, EartipFitTestResult, HardwareConfig, HardwareInfo,
+    settings_rsp, BatteryState, DeviceBatteryInfo, DosimeterSummary, EartipFitTestResult, HardwareConfig,
     HardwareVersion, HeadGestureResult, HeadGestureType, RuntimeInfo,
 };
 use maestro::pwrpc::Status;
@@ -32,6 +32,8 @@ use maestro::protocol::codec::Codec;
 use maestro::service::{DosimeterService, EartipFitTestService, HeadGestureService, MaestroService, MultipointService};
 use maestro::service::settings::{self, Setting, SettingValue};
 use maestro::service::state::{self, MicMuteReason, MicMuteState, State, StateValue};
+
+use googlepixel::Model;
 
 use cli::*;
 use json::ToJson;
@@ -88,7 +90,7 @@ async fn run_command(args: Args) -> Result<()> {
 
     // set up profile
     let stream = tokio::select! {
-        stream = tokio::time::timeout(CONNECT_TIMEOUT, dev.connect(maestro::UUID)) => {
+        stream = tokio::time::timeout(CONNECT_TIMEOUT, dev.connect(googlepixel::UUID)) => {
             stream.map_err(|_| anyhow::anyhow!("timed out connecting to the buds, try reconnecting them"))??
         },
         // Stop connecting properly instead of being terminated. On macOS, the
@@ -100,20 +102,10 @@ async fn run_command(args: Args) -> Result<()> {
         },
     };
 
-    // set up codec
-    let codec = Codec::new();
-    let stream = codec.wrap(stream);
-
-    // set up RPC client
-    let mut client = Client::new(stream);
-    let handle = client.handle();
-
-    // resolve channel
-    let channel = utils::resolve_channel(&mut client).await
-        .map_err(|err| match err.code() {
-            Status::DeadlineExceeded => anyhow::anyhow!("the buds did not respond, try reconnecting them"),
-            _ => err.into(),
-        })?;
+    // set up the protocol
+    let (client, service) = googlepixel::connect(stream).await?;
+    let handle = service.handle().clone();
+    let channel = service.channel();
 
     match args.command {
         Command::Show { command } => match command {
@@ -361,9 +353,7 @@ async fn run_command(args: Args) -> Result<()> {
 }
 
 async fn cmd_show_software(handle: ClientHandle, channel: u32, json: bool) -> Result<()> {
-    let mut service = MaestroService::new(handle, channel);
-
-    let info = service.get_software_info().await?;
+    let info = googlepixel::Service::new(handle, channel).software_info().await?;
 
     if json {
         return print_line(json::software(&info));
@@ -411,21 +401,7 @@ async fn cmd_show_software(handle: ClientHandle, channel: u32, json: bool) -> Re
 }
 
 async fn cmd_show_hardware(handle: ClientHandle, channel: u32, json: bool) -> Result<()> {
-    let mut service = MaestroService::new(handle.clone(), channel);
-
-    let mut info = service.get_hardware_info().await?;
-
-    // Each bud only knows its own configuration and potentially the one of the
-    // case, so we also need to ask the other one.
-    let other = match addr::address_for_channel(channel).map(|addr| addr.target()) {
-        Some(Peer::LeftBtCore) => Peer::RightBtCore,
-        _ => Peer::LeftBtCore,
-    };
-
-    if let Some(other) = fetch_hardware_info(handle, channel, other).await? {
-        info.fatp_config = merge_hardware_config(info.fatp_config, other.fatp_config);
-        info.smt_config = merge_hardware_config(info.smt_config, other.smt_config);
-    }
+    let info = googlepixel::Service::new(handle, channel).hardware_info().await?;
 
     if json {
         return print_line(json::hardware(&info));
@@ -443,10 +419,9 @@ async fn cmd_show_hardware(handle: ClientHandle, channel: u32, json: bool) -> Re
         .map(|ser| ser.right.as_str())
         .unwrap_or("unknown");
 
-    if let Some(model) = device_model(info.device_type) {
-        println!("device type: {} ({model})", info.device_type);
-    } else {
-        println!("device type: {}", info.device_type);
+    match Model::from_device_type(info.device_type) {
+        Model::Unknown(_) => println!("device type: {}", info.device_type),
+        model => println!("device type: {} ({model})", info.device_type),
     }
     if let Some(sku) = info.sku {
         println!("sku:         {sku}");
@@ -477,12 +452,7 @@ async fn cmd_show_hardware(handle: ClientHandle, channel: u32, json: bool) -> Re
 }
 
 async fn cmd_show_runtime(handle: ClientHandle, channel: u32, json: bool) -> Result<()> {
-    let mut service = MaestroService::new(handle, channel);
-
-    let mut call = service.subscribe_to_runtime_info()?;
-
-    let info = call.stream().next().await
-        .ok_or_else(|| anyhow::anyhow!("stream terminated without item"))??;
+    let info = googlepixel::Service::new(handle, channel).runtime_info().await?;
 
     let address = addr::address_for_channel(channel);
     let peer_local = address.map(|a| a.source());
@@ -575,14 +545,6 @@ async fn cmd_show_runtime(handle: ClientHandle, channel: u32, json: bool) -> Res
     Ok(())
 }
 
-fn device_model(device_type: i32) -> Option<&'static str> {
-    match device_type {
-        4 | 5 => Some("Pixel Buds Pro"),
-        6 => Some("Pixel Buds Pro 2"),
-        _ => None,
-    }
-}
-
 fn battery_state_name(state: i32) -> &'static str {
     match BatteryState::try_from(state) {
         Ok(BatteryState::BatteryNotCharging) => "not charging",
@@ -598,35 +560,6 @@ fn hardware_version_name(version: Option<i32>) -> String {
         Some(Ok(version)) => version.as_str_name().trim_start_matches("HW_VER_").into(),
         Some(Err(err)) => format!("unknown ({})", err.0),
     }
-}
-
-/// Fetch the hardware info from the given bud. Returns `None` if the bud does
-/// not respond, e.g. because it is not connected.
-async fn fetch_hardware_info(handle: ClientHandle, channel: u32, bud: Peer) -> Result<Option<HardwareInfo>> {
-    const TIMEOUT: Duration = Duration::from_secs(2);
-
-    let mut service = MaestroService::new(handle, channel_for_bud(channel, bud)?);
-
-    match tokio::time::timeout(TIMEOUT, service.get_hardware_info()).await {
-        Ok(info) => Ok(Some(info?)),
-        Err(_) => Ok(None),
-    }
-}
-
-/// Fill in values missing in the first config with the ones from the second.
-fn merge_hardware_config(a: Option<HardwareConfig>, b: Option<HardwareConfig>) -> Option<HardwareConfig> {
-    let (a, b) = match (a, b) {
-        (Some(a), Some(b)) => (a, b),
-        (a, b) => return a.or(b),
-    };
-
-    let merge = |a: String, b: String| if a.is_empty() { b } else { a };
-
-    Some(HardwareConfig {
-        left: merge(a.left, b.left),
-        right: merge(a.right, b.right),
-        case: merge(a.case, b.case),
-    })
 }
 
 fn print_hardware_config(config: Option<&HardwareConfig>) {
@@ -658,12 +591,7 @@ fn format_timestamp_ms(timestamp: i64) -> String {
 }
 
 async fn cmd_show_battery(handle: ClientHandle, channel: u32, json: bool) -> Result<()> {
-    let mut service = MaestroService::new(handle, channel);
-
-    let mut call = service.subscribe_to_runtime_info()?;
-
-    let info = call.stream().next().await
-        .ok_or_else(|| anyhow::anyhow!("stream terminated without item"))??;
+    let info = googlepixel::Service::new(handle, channel).runtime_info().await?;
 
     if json {
         return print_line(json::battery(&info.battery_info.unwrap_or_default()));
@@ -777,7 +705,7 @@ fn exposure_percent(value: f32, limit: f32) -> f32 {
 async fn fetch_exposure(handle: ClientHandle, channel: u32, bud: Peer) -> Result<Option<DosimeterSummary>> {
     const TIMEOUT: Duration = Duration::from_secs(2);
 
-    let mut service = DosimeterService::new(handle, channel_for_bud(channel, bud)?);
+    let mut service = DosimeterService::new(handle.clone(), channel_for_bud(&handle, channel, bud)?);
 
     match tokio::time::timeout(TIMEOUT, service.fetch_daily_summaries()).await {
         Ok(summary) => Ok(Some(summary?)),
@@ -786,10 +714,8 @@ async fn fetch_exposure(handle: ClientHandle, channel: u32, bud: Peer) -> Result
 }
 
 /// Get the channel for the given bud, based on the currently used one.
-fn channel_for_bud(channel: u32, bud: Peer) -> Result<u32> {
-    addr::address_for_channel(channel)
-        .and_then(|addr| addr::channel_id(addr.source(), bud))
-        .ok_or_else(|| anyhow::anyhow!("no channel available for {bud:?}"))
+fn channel_for_bud(handle: &ClientHandle, channel: u32, bud: Peer) -> Result<u32> {
+    Ok(googlepixel::Service::new(handle.clone(), channel).channel_for(bud)?)
 }
 
 /// Run the eartip seal test.
@@ -801,8 +727,8 @@ async fn cmd_test_eartip_seal(handle: ClientHandle, channel: u32, play_sound: bo
     const END_TIMEOUT: Duration = Duration::from_secs(2);
 
     let mut service = MaestroService::new(handle.clone(), channel);
-    let mut left = EartipFitTestService::new(handle.clone(), channel_for_bud(channel, Peer::LeftBtCore)?);
-    let mut right = EartipFitTestService::new(handle, channel_for_bud(channel, Peer::RightBtCore)?);
+    let mut left = EartipFitTestService::new(handle.clone(), channel_for_bud(&handle, channel, Peer::LeftBtCore)?);
+    let mut right = EartipFitTestService::new(handle.clone(), channel_for_bud(&handle, channel, Peer::RightBtCore)?);
 
     // Only print the result to stdout when using JSON.
     let message = |text: &str| if json { eprintln!("{text}") } else { println!("{text}") };
@@ -1067,10 +993,9 @@ async fn reconnect(dev: &rfcomm::Device) -> Result<(Client<impl MaestroStream>, 
         tokio::time::sleep(RETRY_DELAY).await;
 
         let connect = async {
-            let stream = dev.connect(maestro::UUID).await?;
-            let mut client = Client::new(Codec::new().wrap(stream));
-            let channel = utils::resolve_channel(&mut client).await?;
-            anyhow::Ok((client, channel))
+            let stream = dev.connect(googlepixel::UUID).await?;
+            let (client, service) = googlepixel::connect(stream).await?;
+            anyhow::Ok((client, service.channel()))
         };
 
         match tokio::time::timeout(TIMEOUT, connect).await {

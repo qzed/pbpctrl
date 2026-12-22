@@ -18,6 +18,7 @@ anyhow = "1.0.98"
 clap = { version = "4.5.37", features = ["derive"] }
 cpal = { version = "0.18.2", optional = true }
 futures = "0.3.31"
+googlepixel = { path = "../libgooglepixel" }
 maestro = { path = "../libmaestro" }
 rfcomm = { path = "../librfcomm" }
 serde_json = "1.0"

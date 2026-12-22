@@ -14,7 +14,7 @@ use maestro::service::settings::{
     AncState, AncrGestureLoop, EqBands, GestureControl, HeadGestureState, RegularActionTarget, VolumeAsymmetry,
 };
 
-use crate::{device_model, exposure_percent, parse_build_timestamp, EartipVerdict, SealResult};
+use crate::{exposure_percent, parse_build_timestamp, EartipVerdict, SealResult};
 use crate::time::format_iso;
 
 
@@ -137,7 +137,10 @@ pub fn hardware(info: &HardwareInfo) -> Value {
 
     json!({
         "device_type": info.device_type,
-        "model": device_model(info.device_type),
+        "model": match googlepixel::Model::from_device_type(info.device_type) {
+            googlepixel::Model::Unknown(_) => None,
+            model => Some(model.to_string()),
+        },
         "sku": info.sku,
         "hardware_version": {
             "case": version(info.case_version),

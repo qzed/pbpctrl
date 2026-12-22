@@ -600,6 +600,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "googlepixel"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "maestro",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1043,6 +1055,7 @@ dependencies = [
  "clap_complete",
  "cpal",
  "futures",
+ "googlepixel",
  "maestro",
  "rfcomm",
  "serde_json",
