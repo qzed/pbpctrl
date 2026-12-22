@@ -9,8 +9,9 @@
 //!
 //! where numbers can be decimal or hexadecimal with `0x` prefix, and the
 //! payload is a hex string (e.g. `0102ff` or `01 02 ff`). Empty lines and lines
-//! starting with `#` are ignored. All packets received from the device are
-//! printed, including responses and notifications.
+//! starting with `#` are ignored. Commands are sent right away, without
+//! waiting for the response to the previous one. All packets received from
+//! the device are printed, including responses and notifications.
 
 mod common;
 
@@ -68,6 +69,7 @@ async fn run() -> Result<()> {
 
 async fn input(handle: &ClientHandle) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut calls = tokio::task::JoinSet::new();
 
     while let Some(line) = lines.next_line().await? {
         let line = line.trim();
@@ -100,10 +102,16 @@ async fn input(handle: &ClientHandle) -> Result<()> {
 
         println!("-> Command vendor={vendor} command={command} payload={}", common::hex(&payload));
 
-        if let Err(e) = handle.call(vendor, command, payload).await {
-            println!("!! {e}");
-        }
+        let handle = handle.clone();
+        calls.spawn(async move {
+            if let Err(e) = handle.call(vendor, command, payload).await {
+                println!("!! {e}");
+            }
+        });
     }
+
+    // Wait for outstanding responses.
+    calls.join_all().await;
 
     // Give the printer a chance to catch up before exiting.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
