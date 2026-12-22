@@ -45,6 +45,15 @@ impl Model {
         matches!(self, Self::Amiron300 | Self::Aventho300)
     }
 
+    /// Center or corner frequencies of the bands of the custom EQ, in Hz,
+    /// from low to high, or `None` if the model has no custom EQ. The device
+    /// reports the same bands, see [`Service::custom_eq`].
+    ///
+    /// [`Service::custom_eq`]: crate::Service::custom_eq
+    pub fn custom_eq_frequencies(&self) -> Option<&'static [f32]> {
+        self.has_custom_eq().then_some(&crate::eq::FREQUENCIES[..])
+    }
+
     /// Whether a custom EQ curve can be applied without storing it on this
     /// model, see [`Service::preview_custom_eq`](crate::Service::preview_custom_eq).
     pub fn can_preview_custom_eq(&self) -> bool {
@@ -412,6 +421,13 @@ impl fmt::Display for EqPreset {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_custom_eq_frequencies() {
+        assert_eq!(Model::Amiron300.custom_eq_frequencies().map(<[f32]>::len), Some(5));
+        assert_eq!(Model::Aventho300.custom_eq_frequencies().map(<[f32]>::len), Some(5));
+        assert_eq!(Model::Unknown(9).custom_eq_frequencies(), None);
+    }
 
     // Payloads as received from an AMIRON 300.
 

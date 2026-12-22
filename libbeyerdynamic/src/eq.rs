@@ -43,6 +43,13 @@ pub const GAIN_RANGE: std::ops::RangeInclusive<f32> = -6.0..=6.0;
 /// Steps of the gains offered by the app, in dB.
 pub const GAIN_STEP: f32 = 0.5;
 
+/// Center or corner frequencies of the bands of the custom EQ of the AMIRON
+/// 300 and AVENTHO 300, in Hz: a low shelf, three peaking filters, and a
+/// high shelf. See [`Model::custom_eq_frequencies`].
+///
+/// [`Model::custom_eq_frequencies`]: crate::types::Model::custom_eq_frequencies
+pub const FREQUENCIES: [f32; 5] = [150.0, 250.0, 1000.0, 4000.0, 8000.0];
+
 /// Units of gain and Q values per dB and per 1, respectively, on the AVENTHO
 /// 300.
 const GAIN_SCALE: f32 = 60.0;
