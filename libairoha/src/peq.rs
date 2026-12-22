@@ -14,8 +14,7 @@
 //! headroom and a master gain that compensates for the maximum of the
 //! response. The approach to headroom and scaling follows the description of
 //! the library in PairFree's notes (<https://github.com/omegadestroyer/PairFree>).
-//! Only the path for curves with at least one gain of 0 dB or more has been
-//! verified.
+//! Verified for curves with and without gains of 0 dB or more.
 
 use std::f64::consts::PI;
 use std::fmt;
@@ -527,8 +526,13 @@ impl Coefficients {
         Ok(Self { rate, stages, master: values[values.len() - 1], peak: 0.0 })
     }
 
-    /// Rescale value sent with realtime UI data: the maximum of the final
-    /// response in dB, which is at most 0 dB due to the master gain.
+    /// Rescale value sent with realtime UI data and stored in
+    /// [`NVKEY_RESCALE`]: the maximum of the final response in dB, which is
+    /// at most 0 dB due to the master gain.
+    ///
+    /// The app takes the maximum of the library's response curve at
+    /// 44.1 kHz, which is evaluated at fewer frequencies and can be slightly
+    /// lower (-3.40 instead of -3.41 dB for a curve with only negative gains).
     pub fn rescale(&self) -> f64 {
         (20.0 * self.peak.log10()).min(0.0)
     }
@@ -900,6 +904,60 @@ mod test {
 
         // Two values differ in the least-significant bit due to rounding.
         assert!(mismatches <= 2, "{mismatches} mismatches");
+    }
+
+    #[test]
+    fn test_generate_negative() {
+        // Gains -6, -4, -3.5, -3.5, and -6 dB, as stored by the app on an
+        // AMIRON 300 (auto-rescale off, rescale value -3.40 dB).
+        let ui = UiData::decode(&hex(&[
+            "00000000000103983a0000a8fdffffb4530000460000000102a861000070feff",
+            "ff828b0000460000000102a0860100a2feffff092e0200460000000102801a06",
+            "00a2feffff24b8080046000000010400350c00a8fdffff497011004600000000",
+            "0200000000000000000000000000000000000200000000000000000000000000",
+            "0000000002000000000000000000000000000000000002000000000000000000",
+            "00000000000000000200000000000000000000000000000000",
+        ])).unwrap();
+        let stored = decode_table(&hex(&[
+            "04000000010035000500906b0022ad9d00e7175b005b478f00febe6300c6ff7f",
+            "00ff0cae00c4aa4200b0c1b600f4fb2d0069ff7f00ff9d820057ee7a00100c84",
+            "00e80e780077ff7f00ffa48100c1c07c00f552820038707b0052ff7f00ffdaeb",
+            "00dc9a1700daf3d30047522000b59d020068020035000500906b0022e89c00ec",
+            "535c00ce168e000fcb650029ff7f00ff33aa00332546008adab2000a2a320094",
+            "ff7f00ff66820072557b008fb9830097ae7800e8ff7f00ff82810094037d00b0",
+            "218200f7cd7b009fff7f00ff5de400eb9e19007954cd0001f223009d97020069",
+            "060035000500906b00229d98009fa66300332d8700a529720073ff7f00ff9894",
+            "0028635e0095299b00ffc950003eff7f00ff318100bea57d0035df810073497c",
+            "00c0ff7f00ffc18000517f7e00971181000ce27d0054ff7f00ff18b600ed2b35",
+            "001781a70073f14300b679020060050035000500906b0022fd9800c2fa620076",
+            "cc8700c1027100fbff7f00ff7b96008de65b00fc629d0012854d007cff7f00ff",
+            "4c8100ed707d007009820097f77b000cff7f00ffd28000695d7e00d029810030",
+            "b27d00dcff7f00ff80ba00685631003ee7aa00ca334000d57b0200c8",
+        ])).unwrap();
+
+        assert!(!ui.auto_rescale);
+        let filters: Vec<Filter> = ui.enabled().map(UiBand::filter).collect();
+
+        let mut mismatches = 0;
+        for set in &stored {
+            let generated = Coefficients::generate(&filters, set.rate).unwrap();
+
+            assert_eq!(generated.stages.len(), set.stages.len());
+            assert_eq!(generated.master, set.master);
+
+            for (a, b) in generated.stages.iter().flatten().zip(set.stages.iter().flatten()) {
+                assert!((a - b).abs() <= 1, "{a} vs {b}");
+                mismatches += (a != b) as usize;
+            }
+
+            // The app evaluates the response at fewer frequencies.
+            if set.rate == SampleRate::R44_1 {
+                assert!((generated.rescale() - -3.40).abs() < 0.02, "{}", generated.rescale());
+            }
+        }
+
+        // Three values differ in the least-significant bit due to rounding.
+        assert!(mismatches <= 3, "{mismatches} mismatches");
     }
 
     #[test]

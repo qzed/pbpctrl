@@ -405,13 +405,11 @@ impl Service {
     /// requires a RACE channel (see [`Service::with_race`]).
     ///
     /// The custom EQ must be selected (see
-    /// [`EqPreset::Custom`](crate::types::EqPreset::Custom)). The buds return
-    /// to the stored curve when the EQ preset is changed. Takes one gain for
-    /// each band of [`Service::custom_eq`], and keeps their other parameters.
+    /// [`EqPreset::Custom`](crate::types::EqPreset::Custom)). The curve is
+    /// lost when the EQ preset is changed. Takes one gain for each band of
+    /// [`Service::custom_eq`], and keeps their other parameters.
     ///
-    /// Filter coefficients are calculated like the beyerdynamic app does,
-    /// which has been verified for curves with at least one gain of 0 dB or
-    /// more.
+    /// Filter coefficients are calculated like the beyerdynamic app does.
     pub async fn preview_custom_eq(&self, gains: &[f32]) -> Result<(), Error> {
         self.require_model(Model::Amiron300).await?;
 
@@ -425,23 +423,17 @@ impl Service {
     /// [`Service::with_race`]) and both buds to be connected.
     ///
     /// Takes one gain for each band of [`Service::custom_eq`], and keeps
-    /// their other parameters. At least one gain must be 0 dB or more, see
-    /// [`Service::preview_custom_eq`].
+    /// their other parameters.
     ///
-    /// Follows the sequence of the beyerdynamic app, which writes the curve
-    /// to both buds. If this fails midway, the buds may hold different or
-    /// incomplete curves until the next successful call.
-    ///
-    /// The beyerdynamic app does the same whenever a custom preset is chosen.
+    /// Follows the sequence the beyerdynamic app uses whenever a custom
+    /// preset is chosen, which writes the curve to both buds. If this fails
+    /// midway, the buds may hold different or incomplete curves until the
+    /// next successful call.
     pub async fn save_custom_eq(&self, gains: &[f32]) -> Result<(), Error> {
         use airoha::peq::{self, Stored};
 
         self.require_model(Model::Amiron300).await?;
         let race = self.race()?;
-
-        if !gains.iter().any(|g| *g >= 0.0) {
-            return Err(Error::Unsupported);
-        }
 
         let curve = self.airoha_curve(gains).await?;
 
