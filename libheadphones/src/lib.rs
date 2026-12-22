@@ -8,6 +8,7 @@
 //! - [`backend`]: Interface for adding support for a vendor.
 //! - [`registry`]: Finding supported devices and connecting to them.
 //! - [`device`]: Access to a connected device.
+//! - [`store`]: Last known values of a device, kept up to date.
 //!
 //! The data model, e.g. descriptions and values, is defined in the
 //! [`headphones_model`] crate and re-exported here.
@@ -16,6 +17,7 @@ pub mod backend;
 pub mod backends;
 pub mod device;
 pub mod registry;
+pub mod store;
 
 pub use headphones_model::{action, change, description, eq, id, info, property, value};
 pub use headphones_model::*;
@@ -23,4 +25,5 @@ pub use headphones_model::*;
 pub use backend::{Backend, ChangeStream, Connection, DeviceOps, Driver, RecordStream};
 pub use device::Device;
 pub use registry::{Found, Registry};
+pub use store::Store;
 pub use tokio_util::sync::CancellationToken;

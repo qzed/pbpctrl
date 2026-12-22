@@ -1,4 +1,5 @@
-//! Print changes reported by the first connected supported device.
+//! Print the values of the first connected supported device, and then their
+//! changes, using a store that keeps them up to date.
 //!
 //! Usage:
 //!   cargo run -p headphones --example headphones_listen
@@ -8,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use futures::StreamExt;
 
-use headphones::{Change, Device, Registry};
+use headphones::{Battery, Change, Registry, Store};
 
 
 fn main() -> Result<()> {
@@ -26,34 +27,40 @@ async fn run() -> Result<()> {
 
     let (device, mut driver) = tokio::time::timeout(Duration::from_secs(30), found.connect()).await??;
 
+    let store = tokio::select! {
+        res = &mut driver => { res?; anyhow::bail!("connection closed") },
+        res = Store::for_device(&device) => res?,
+    };
+
+    // Each part of a user interface would rather watch its own values via
+    // `Store::watch`.
+    let mut changes = store.changes();
+    let print = async {
+        while let Some(change) = changes.next().await {
+            match change {
+                Change::Property { id, value } => {
+                    let property = store.description().property(&id).context("unknown property")?;
+                    let value = value.map(|v| property.format(&v)).unwrap_or("unavailable".into());
+                    println!("{}: {value}", property.label);
+                },
+                Change::Battery(battery) => println!("battery: {}", battery_line(&battery)),
+            }
+        }
+        anyhow::Ok(())
+    };
+
     tokio::select! {
         res = &mut driver => res.map_err(Into::into),
-        res = listen(&device) => res,
+        err = store.sync(&device) => Err(err.into()),
+        res = print => res,
         res = tokio::signal::ctrl_c() => res.map_err(Into::into),
     }
 }
 
-async fn listen(device: &Device) -> Result<()> {
-    let description = device.describe().await?;
-    let mut changes = device.changes().await?;
+fn battery_line(battery: &Battery) -> String {
+    let levels: Vec<_> = battery.levels.iter()
+        .map(|l| format!("{}: {}", l.part, l.percent.map(|p| format!("{p}%")).unwrap_or("unknown".into())))
+        .collect();
 
-    println!("listening");
-
-    while let Some(change) = changes.next().await {
-        match change? {
-            Change::Property { id, value: Some(value) } => {
-                let value = description.property(&id).map(|p| p.format(&value)).unwrap_or_default();
-                println!("{id} = {value}");
-            },
-            Change::Property { id, value: None } => println!("{id} = unavailable"),
-            Change::Battery(battery) => {
-                let levels: Vec<_> = battery.levels.iter()
-                    .map(|l| format!("{}: {}", l.part, l.percent.map(|p| format!("{p}%")).unwrap_or("unknown".into())))
-                    .collect();
-                println!("battery: {}", levels.join(", "));
-            },
-        }
-    }
-
-    Ok(())
+    levels.join(", ")
 }
