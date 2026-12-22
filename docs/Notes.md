@@ -278,7 +278,8 @@ The headphones do not advertise Qualcomm's standard GAIA UUID.
   Reading the language right after the write returns it with the top bit set (e.g. `83` for German).
 - Renaming (`4b`) does not cause a restart.
 - Touch controls (`59`) are not available.
-- Media control (`48`) works.
+- Media control (`48`) works, and the headphones respond right away even if the source does not report the play status.
+- The play status (`49`) is sent as notification when it changes (twice), given that the source reports it (see above), but reading it kept returning `00` (playing) after playback had been paused.
 - Wind noise reduction (`34`), adaptive ANC (`36`, `37`), custom EQ gains (`46`), and LDAC (`7e`) are rejected.
   Low latency mode (`62`) is accepted, but not used by the app.
 
