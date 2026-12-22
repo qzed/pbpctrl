@@ -111,8 +111,8 @@ Use `pbpctrl monitor mic-mute` during a call to get these reports, for example t
 ```sh
 pbpctrl monitor mic-mute | while read -r state; do
     case "$state" in
-        muted=on) pactl set-source-mute @DEFAULT_SOURCE@ 1 ;;
-        muted=off) pactl set-source-mute @DEFAULT_SOURCE@ 0 ;;
+        muted=yes) pactl set-source-mute @DEFAULT_SOURCE@ 1 ;;
+        muted=no) pactl set-source-mute @DEFAULT_SOURCE@ 0 ;;
     esac
 done
 ```
