@@ -179,6 +179,22 @@ impl Service {
         Ok(battery_levels(battery, remaining))
     }
 
+    /// Changes reported by the device, see [`Changes`]. Ends when the
+    /// connection is closed.
+    pub async fn changes(&self) -> Result<impl futures::Stream<Item = Change> + Send + Unpin + use<>, Error> {
+        let model = self.model().await?;
+
+        // Subscribe first, so that no change is missed.
+        let events = self.events().await?;
+
+        // The remaining times are reported separately from the battery
+        // levels, so start with the current ones.
+        let mut changes = Changes::new(model);
+        changes.remaining = optional(self.remaining_time().await)?;
+
+        Ok(futures::StreamExt::filter_map(events, move |event| std::future::ready(changes.convert(event))))
+    }
+
     /// Firmware versions, serial numbers, and color of the device, as far
     /// as it provides them, see [`details`].
     pub async fn details(&self) -> Result<Record, Error> {

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
 
-use beyerdynamic::generic::{Changes, Property};
+use beyerdynamic::generic::Property;
 use beyerdynamic::Transport;
 
 use tokio_util::sync::CancellationToken;
@@ -160,19 +160,14 @@ impl DeviceOps for Headphones {
 
     fn changes(&self, description: Arc<Description>) -> BoxFuture<'_, Result<ChangeStream, Error>> {
         async move {
-            let model = self.service.model().await?;
-            let events = self.service.events().await?;
-            let mut changes = Changes::new(model);
-
-            let changes = events
-                .filter_map(move |event| {
-                    let change = changes.convert(event).filter(|change| match change {
+            let changes = self.service.changes().await?
+                .filter(move |change| {
+                    std::future::ready(match change {
                         Change::Property { id, .. } => description.property(id).is_some(),
                         _ => true,
-                    });
-
-                    std::future::ready(change.map(Ok))
+                    })
                 })
+                .map(Ok)
                 // Events end when the connection is closed.
                 .chain(futures::stream::once(async { Err(Error::ConnectionLost(None)) }));
 
