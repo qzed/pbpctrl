@@ -8,7 +8,8 @@ use bytes::Bytes;
 
 use futures::{Stream, StreamExt};
 
-use gaia::{ClientHandle, CommandId, PacketKind};
+use gaia::{ClientHandle, CommandId, Packet, PacketKind};
+use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
 use crate::settings::{InvalidValue, SettingId, SettingValue};
@@ -19,6 +20,7 @@ use crate::{FEATURE, VENDOR};
 /// Commands for reading information, i.e. not settings.
 mod cmd {
     pub const DEVICE_TYPE: u8 = 0x00;
+    pub const REGISTER_NOTIFICATIONS: u8 = 0x01;
     pub const SERIAL_NUMBERS: u8 = 0x02;
     pub const BATTERY: u8 = 0x06;
     pub const FIRMWARE_VERSIONS: u8 = 0x14;
@@ -27,11 +29,14 @@ mod cmd {
     pub const NAME: u8 = 0x4a;
 }
 
-/// Time after writing the ANC mode during which it must not be read.
+/// Time after writing the ANC mode during which it must not be read, on
+/// devices other than the AVENTHO 300.
 ///
 /// On the AMIRON 300, reading the mode returns the new one about 2.3 seconds
 /// after the write has been acknowledged, and the previous one before that.
-/// Reading it within the first 0.7 to 1 second cancels the switch.
+/// Reading it within the first 0.7 to 1 second cancels the switch. The AVENTHO
+/// 300 switches within 0.5 to 1 second and reports the new mode via
+/// notification, and reading it early does not interfere.
 pub const ANC_MODE_SETTLE_TIME: Duration = Duration::from_millis(2500);
 
 
@@ -84,10 +89,11 @@ impl From<InvalidValue> for Error {
 
 /// Event sent by the device.
 ///
-/// The device sends notifications without prior subscription: Battery and
-/// remaining time periodically, settings when they are changed on the device
-/// itself (e.g. the ANC mode via touch controls), but not when they are
-/// changed via [`Service::set`].
+/// The AMIRON 300 sends notifications without registration, the AVENTHO 300
+/// only after [`Service::register_notifications`]. Devices send battery and
+/// remaining time periodically, and settings when they are changed on the
+/// device itself (e.g. the ANC mode via touch controls). The AVENTHO 300 also
+/// reports ANC mode changes made via [`Service::set`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Battery(Battery),
@@ -97,7 +103,7 @@ pub enum Event {
     /// mode if adaptive ANC is enabled, zero when not in ANC mode.
     AdaptiveAncLevel(u8),
 
-    /// A setting has been changed on the device.
+    /// A setting has been changed.
     Setting(SettingValue),
 
     /// Notification that could not be decoded.
@@ -105,38 +111,73 @@ pub enum Event {
 }
 
 impl Event {
-    fn decode(command: u8, payload: Bytes) -> Self {
+    /// Decode a notification. Notifications for commands holding multiple
+    /// settings produce one event for each of them.
+    fn decode(command: u8, payload: Bytes) -> Vec<Self> {
         let event = match command {
             cmd::BATTERY => Battery::decode(&payload).map(Self::Battery),
             cmd::REMAINING_TIME => RemainingTime::decode(&payload).map(Self::RemainingTime),
             cmd::ADAPTIVE_ANC_LEVEL => single_byte(&payload).map(Self::AdaptiveAncLevel),
-            _ => match SettingId::ALL.into_iter().find(|id| id.read_command() == command) {
-                Some(id) => id.decode(&payload).map(Self::Setting),
-                None => Err(InvalidPayload),
+            _ => {
+                let events: Vec<_> = SettingId::for_read_command(command)
+                    .filter_map(|id| id.decode(&payload).ok())
+                    .map(Self::Setting)
+                    .collect();
+
+                if !events.is_empty() {
+                    return events;
+                }
+
+                Err(InvalidPayload)
             },
         };
 
-        event.unwrap_or(Self::Unknown { command, payload })
+        vec![event.unwrap_or(Self::Unknown { command, payload })]
     }
 }
 
 
 /// Access to a beyerdynamic device via a GAIA client.
 ///
-/// Calls for commands that the device does not support fail with a timeout,
-/// as the device does not respond to them at all.
+/// The AMIRON 300 does not respond to commands it does not support, so calls
+/// for them fail with a timeout. The AVENTHO 300 rejects them.
 #[derive(Debug, Clone)]
 pub struct Service {
     handle: ClientHandle,
-    anc_mode_written: Arc<Mutex<Option<Instant>>>,
+    state: Arc<State>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    model: OnceCell<Model>,
+    registered: OnceCell<()>,
+    anc_mode_written: Mutex<Option<Instant>>,
 }
 
 impl Service {
     pub fn new(handle: ClientHandle) -> Self {
         Self {
             handle,
-            anc_mode_written: Arc::new(Mutex::new(None)),
+            state: Arc::default(),
         }
+    }
+
+    /// Register for notifications. Required for the AVENTHO 300 to send any,
+    /// which then sends the current state of some settings right away.
+    /// Harmless on the AMIRON 300, which sends notifications regardless.
+    ///
+    /// Only registers once per service and its clones.
+    pub async fn register_notifications(&self) -> Result<(), Error> {
+        // Do not wait for a response: The AVENTHO 300 responds with the wrong
+        // command ID (0x07), the AMIRON 300 does not respond at all.
+        self.state.registered.get_or_try_init(|| async {
+            let command = CommandId::new(FEATURE, cmd::REGISTER_NOTIFICATIONS);
+            let packet = Packet::command(VENDOR, command, Bytes::from_static(&[FEATURE]));
+
+            self.handle.send(packet).map_err(Error::from)
+        }).await?;
+
+        Ok(())
     }
 
     /// Send a read command and return the response payload.
@@ -169,9 +210,13 @@ impl Service {
         decode(&payload).map_err(|_| Error::InvalidPayload { command, payload })
     }
 
-    /// Model of the device.
+    /// Model of the device. Only read once per service and its clones.
     pub async fn model(&self) -> Result<Model, Error> {
-        self.read(cmd::DEVICE_TYPE, Model::decode).await
+        let model = self.state.model.get_or_try_init(|| {
+            self.read(cmd::DEVICE_TYPE, Model::decode)
+        }).await?;
+
+        Ok(*model)
     }
 
     /// Serial numbers, one for each bud on earbuds.
@@ -207,12 +252,15 @@ impl Service {
     /// Read a setting.
     ///
     /// Reading the ANC mode waits until [`ANC_MODE_SETTLE_TIME`] has passed
-    /// since it has last been written via this service or one of its clones.
+    /// since it has last been written via this service or one of its clones,
+    /// except on the AVENTHO 300.
     pub async fn get(&self, id: SettingId) -> Result<SettingValue, Error> {
         if id == SettingId::AncMode {
-            let written = *self.anc_mode_written.lock().unwrap();
+            let written = *self.state.anc_mode_written.lock().unwrap();
 
-            if let Some(written) = written {
+            if let Some(written) = written
+                && self.model().await? != Model::Aventho300
+            {
                 tokio::time::sleep_until(written + ANC_MODE_SETTLE_TIME).await;
             }
         }
@@ -221,37 +269,82 @@ impl Service {
     }
 
     /// Change a setting.
+    ///
+    /// The device responds with the new value, which does not necessarily
+    /// mean that it has been applied yet.
     pub async fn set(&self, value: SettingValue) -> Result<(), Error> {
         let id = value.id();
-        let payload = value.encode()?;
-
-        let response = self.write_raw(id.write_command(), payload.clone()).await?;
+        let payload = Bytes::from(value.encode()?);
 
         if id == SettingId::AncMode {
-            *self.anc_mode_written.lock().unwrap() = Some(Instant::now());
-        }
-
-        // The device echoes the value. That does not necessarily mean that it
-        // has been applied though.
-        if response[..] != payload[..] {
-            tracing::warn!(setting=%id, ?payload, ?response, "device did not echo written value");
+            self.set_anc_mode(payload).await?;
+        } else {
+            self.write_raw(id.write_command(), payload).await?;
         }
 
         Ok(())
     }
 
+    /// Change the ANC mode.
+    ///
+    /// While being worn, the AVENTHO 300 usually does not respond to this, but
+    /// still applies the mode and reports it via notification (twice). So
+    /// accept either.
+    async fn set_anc_mode(&self, payload: Bytes) -> Result<(), Error> {
+        let id = SettingId::AncMode;
+
+        // Subscribe before sending the command so that we cannot miss the
+        // notification.
+        let mut notifications = self.handle.notifications()?;
+        self.register_notifications().await?;
+
+        let notified = async {
+            let command = CommandId::new(FEATURE, id.read_command());
+
+            while let Some(packet) = notifications.next().await {
+                if packet.vendor == VENDOR
+                    && packet.command == command
+                    && packet.kind == PacketKind::Notification
+                    && packet.payload == payload
+                {
+                    return;
+                }
+            }
+
+            // Disconnected: Let the call report the error.
+            std::future::pending().await
+        };
+
+        let result = tokio::select! {
+            // Poll the call first to make sure the command is queued.
+            biased;
+            result = self.write_raw(id.write_command(), payload.clone()) => result.map(|_| ()),
+            () = notified => Ok(()),
+        };
+
+        if result.is_ok() {
+            *self.state.anc_mode_written.lock().unwrap() = Some(Instant::now());
+        }
+
+        result
+    }
+
     /// Subscribe to events sent by the device.
+    ///
+    /// The AVENTHO 300 only sends events after
+    /// [`Service::register_notifications`].
     pub fn events(&self) -> Result<impl Stream<Item = Event> + Unpin + use<>, Error> {
         let notifications = self.handle.notifications()?;
 
-        let events = notifications.filter_map(|packet| {
-            let event = (packet.vendor == VENDOR
+        let events = notifications
+            .filter(|packet| {
+                std::future::ready(packet.vendor == VENDOR
                     && packet.command.feature() == FEATURE
                     && packet.kind == PacketKind::Notification)
-                .then(|| Event::decode(packet.command.id(), packet.payload));
-
-            std::future::ready(event)
-        });
+            })
+            .flat_map(|packet| {
+                futures::stream::iter(Event::decode(packet.command.id(), packet.payload))
+            });
 
         Ok(events)
     }
@@ -297,11 +390,16 @@ mod test {
         }
     }
 
-    /// Receive a command and respond with the given payload.
-    async fn respond(device: &mut Device, id: u8, response: &[u8]) -> Packet {
+    /// Receive a command.
+    async fn receive(device: &mut Device, id: u8) -> Packet {
         let packet = device.next().await.unwrap().unwrap();
         assert_eq!(packet.command, CommandId::new(FEATURE, id));
+        packet
+    }
 
+    /// Receive a command and respond with the given payload.
+    async fn respond(device: &mut Device, id: u8, response: &[u8]) -> Packet {
+        let packet = receive(device, id).await;
         device.send(self::packet(PacketKind::Response, id, response)).await.unwrap();
         packet
     }
@@ -318,6 +416,11 @@ mod test {
 
         let (result, _) = tokio::join!(service.battery(), respond(&mut device, 0x06, &[0x01, 0x02]));
         assert!(matches!(result, Err(Error::InvalidPayload { command: 0x06, .. })));
+
+        // The model is only read once.
+        let (result, _) = tokio::join!(service.model(), respond(&mut device, 0x00, &[0x03]));
+        assert_eq!(result.unwrap(), Model::Aventho300);
+        assert_eq!(service.model().await.unwrap(), Model::Aventho300);
     }
 
     #[tokio::test]
@@ -330,6 +433,13 @@ mod test {
         result.unwrap();
         assert_eq!(packet.payload, Bytes::from_static(&[0x03]));
 
+        // Single entries of a list, the device responds with the full list.
+        let value = SettingValue::DolbyAtmos(true);
+        let (result, packet) = tokio::join!(service.set(value), respond(&mut device, 0x7d, &[0x01, 0x04]));
+
+        result.unwrap();
+        assert_eq!(packet.payload, Bytes::from_static(&[0x01]));
+
         // invalid values must not be sent
         let result = service.set(SettingValue::TransparencyLevel(6)).await;
         assert!(matches!(result, Err(Error::InvalidValue)));
@@ -339,8 +449,13 @@ mod test {
     async fn test_anc_mode_settle_time() {
         let (service, mut device) = setup();
 
+        // Registration first, without response.
         let value = SettingValue::AncMode(AncMode::Anc);
-        let (result, _) = tokio::join!(service.set(value), respond(&mut device, 0x61, &[0x02]));
+        let device_side = async {
+            receive(&mut device, 0x01).await;
+            respond(&mut device, 0x61, &[0x02]).await;
+        };
+        let (result, _) = tokio::join!(service.set(value), device_side);
         result.unwrap();
 
         let written = Instant::now();
@@ -351,9 +466,57 @@ mod test {
         assert!(written.elapsed() < Duration::from_millis(100));
 
         // Reading the ANC mode is.
-        let (result, _) = tokio::join!(service.get(SettingId::AncMode), respond(&mut device, 0x60, &[0x02]));
+        let device_side = async {
+            respond(&mut device, 0x00, &[0x02]).await;
+            respond(&mut device, 0x60, &[0x02]).await;
+        };
+        let (result, _) = tokio::join!(service.get(SettingId::AncMode), device_side);
         assert_eq!(result.unwrap(), SettingValue::AncMode(AncMode::Anc));
         assert!(written.elapsed() >= ANC_MODE_SETTLE_TIME);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_anc_mode_notification() {
+        let (service, mut device) = setup();
+
+        // Like the AVENTHO 300 while being worn: no response, but a
+        // notification. An unrelated notification must not count.
+        let value = SettingValue::AncMode(AncMode::Transparency);
+        let device_side = async {
+            receive(&mut device, 0x01).await;
+            receive(&mut device, 0x61).await;
+
+            device.send(packet(PacketKind::Notification, 0x60, &[0x02])).await.unwrap();
+            device.send(packet(PacketKind::Notification, 0x60, &[0x01])).await.unwrap();
+        };
+
+        let start = Instant::now();
+        let (result, _) = tokio::join!(service.set(value), device_side);
+        result.unwrap();
+        assert!(start.elapsed() < Duration::from_millis(100));
+
+        // Registration is only sent once, and reading the mode is not delayed
+        // on the AVENTHO 300.
+        let value = SettingValue::AncMode(AncMode::Off);
+        let device_side = async {
+            respond(&mut device, 0x61, &[0x00]).await;
+            respond(&mut device, 0x00, &[0x03]).await;
+            respond(&mut device, 0x60, &[0x00]).await;
+        };
+
+        let start = Instant::now();
+        let (result, value, _) = tokio::join!(
+            service.set(value),
+            async {
+                // Read only after the write.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                service.get(SettingId::AncMode).await
+            },
+            device_side,
+        );
+        result.unwrap();
+        assert_eq!(value.unwrap(), SettingValue::AncMode(AncMode::Off));
+        assert!(start.elapsed() < Duration::from_millis(100));
     }
 
     #[tokio::test]
@@ -368,6 +531,7 @@ mod test {
         device.send(packet(PacketKind::Notification, 0x60, &[0x01])).await.unwrap();
         device.send(packet(PacketKind::Notification, 0x36, &[0x02])).await.unwrap();
         device.send(packet(PacketKind::Notification, 0x41, &[0x09, 0x1e, 0x09, 0x00])).await.unwrap();
+        device.send(packet(PacketKind::Notification, 0x7c, &[0x01, 0x04])).await.unwrap();
         device.send(packet(PacketKind::Notification, 0x7a, &[0x42])).await.unwrap();
 
         assert_eq!(events.next().await, Some(Event::Setting(SettingValue::AncMode(AncMode::Transparency))));
@@ -376,6 +540,8 @@ mod test {
             left: Duration::from_secs(9 * 3600 + 30 * 60),
             right: Duration::from_secs(9 * 3600),
         })));
+        assert_eq!(events.next().await, Some(Event::Setting(SettingValue::DolbyAtmos(true))));
+        assert_eq!(events.next().await, Some(Event::Setting(SettingValue::HeadTracking(false))));
         assert_eq!(events.next().await, Some(Event::Unknown { command: 0x7a, payload: Bytes::from_static(&[0x42]) }));
     }
 }

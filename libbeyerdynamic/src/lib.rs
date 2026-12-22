@@ -1,5 +1,5 @@
 //! Client library for the settings protocol of current beyerdynamic
-//! headphones, such as the AMIRON 300.
+//! headphones, such as the AMIRON 300 and AVENTHO 300.
 //!
 //! The protocol uses the framing of Qualcomm's GAIA protocol (see the `gaia`
 //! crate) with beyerdynamic's vendor ID. Depending on the chip of the device,
@@ -7,7 +7,7 @@
 //! e.g. the AVENTHO 300), or via a custom RFCOMM service (Airoha-based
 //! devices, e.g. the AMIRON 300), see [`Transport`].
 //!
-//! Only the AMIRON 300 has been tested so far.
+//! Tested with the AMIRON 300 and the AVENTHO 300.
 //!
 //! - [`codec`]: Frame codec, skipping Airoha RACE frames sent on the same
 //!   channel.
@@ -42,7 +42,7 @@ pub enum Transport {
     Spp,
 
     /// GAIA service, used by Qualcomm-based devices such as the AVENTHO 300.
-    /// Uses protocol version 3. Untested.
+    /// Uses protocol version 3.
     Gaia,
 }
 

@@ -26,6 +26,9 @@ async fn run() -> Result<()> {
     let service = Service::new(client.handle());
     let mut events = service.events()?;
 
+    // Required for the AVENTHO 300.
+    service.register_notifications().await?;
+
     println!("Listening for events, press Ctrl-C to stop");
 
     let print = async {
