@@ -5,7 +5,7 @@ use std::io::Write;
 use serde_json::{json, Map, Value as Json};
 
 use headphones::{
-    Battery, BatteryLevel, Choice, Error, FieldInfo, PropertyInfo, Record, Value, ValueKind,
+    Battery, BatteryLevel, Choice, Condition, Description, Error, FieldInfo, PropertyInfo, Record, Value, ValueKind,
 };
 
 
@@ -174,8 +174,9 @@ pub fn battery_line(battery: &Battery) -> String {
 
 /// The values a kind takes, e.g. `off, anc, transparency` or `0..5`.
 pub fn offered(kind: &ValueKind) -> String {
+    // Read-only choices are only reported by the device.
     let names = |choices: &[Choice]| {
-        choices.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")
+        choices.iter().filter(|c| !c.read_only).map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")
     };
 
     let range = |min: Option<String>, max: Option<String>| match (min, max) {
@@ -243,6 +244,40 @@ pub fn error_kind(err: &Error) -> &'static str {
         Error::Rejected(_) => "rejected",
         Error::Backend(_) => "backend",
         _ => "other",
+    }
+}
+
+/// When a setting can be changed, e.g. `only while anc-mode is anc`, with
+/// the values in the form accepted by `set`. Choices are named by the ones
+/// excluded if they are fewer, e.g. `not while anc-mode is inactive`.
+pub fn condition(description: &Description, condition: &Condition) -> String {
+    let id = &condition.property;
+    let property = description.property(id);
+
+    let list = |values: Vec<&Value>| {
+        let mut names: Vec<_> = values.into_iter()
+            .map(|v| property.map(|p| p.format(v)).unwrap_or_else(|| v.to_string()))
+            .collect();
+
+        match names.pop() {
+            Some(last) if !names.is_empty() => format!("{} or {last}", names.join(", ")),
+            Some(last) => last,
+            None => "nothing".into(),
+        }
+    };
+
+    let excluded: Vec<_> = match property.map(|p| &p.kind) {
+        Some(ValueKind::Choice(choices)) => choices.iter()
+            .map(|c| Value::Choice(c.number))
+            .filter(|v| !condition.values.contains(v))
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    if !excluded.is_empty() && excluded.len() < condition.values.len() {
+        format!("not while {id} is {}", list(excluded.iter().collect()))
+    } else {
+        format!("only while {id} is {}", list(condition.values.iter().collect()))
     }
 }
 
@@ -356,6 +391,58 @@ mod test {
         };
         assert_eq!(label, "Left bud");
         assert!(matches!(&lines[0], Line::Value(label, value) if label == "Seal" && value == "ANC"));
+    }
+
+    #[test]
+    fn test_condition() {
+        use headphones::{Access, Description, Features, Model, PropertyId};
+
+        let mode = PropertyInfo {
+            id: PropertyId::from_static("anc-mode"),
+            label: "Noise control".into(),
+            description: None,
+            group: None,
+            kind: ValueKind::Choice(choices()),
+            access: Access::SETTING,
+            disconnects: false,
+            advanced: false,
+            writable_when: None,
+        };
+        let description = Description {
+            vendor: "test".into(),
+            model: Model::Known("test".into()),
+            form_factor: None,
+            features: Features::default(),
+            properties: vec![mode],
+            actions: Vec::new(),
+            monitors: Vec::new(),
+            details: Vec::new(),
+            groups: Vec::new(),
+        };
+
+        let when = |values| Condition { property: PropertyId::from_static("anc-mode"), values, reason: String::new() };
+        assert_eq!(condition(&description, &when(vec![Value::Choice(1)])), "only while anc-mode is anc");
+        assert_eq!(
+            condition(&description, &when(vec![Value::Choice(0), Value::Choice(1)])),
+            "only while anc-mode is off or anc",
+        );
+
+        // Named by what is excluded if that is shorter.
+        let mut three = choices();
+        three.push(Choice { number: 2, name: ChoiceName::new("inactive").unwrap(), label: "Inactive".into(), description: None, read_only: true });
+        let description = Description {
+            properties: vec![PropertyInfo { kind: ValueKind::Choice(three), ..description.properties[0].clone() }],
+            ..description
+        };
+        assert_eq!(
+            condition(&description, &when(vec![Value::Choice(0), Value::Choice(1)])),
+            "not while anc-mode is inactive",
+        );
+
+        // Read-only choices are not offered.
+        let mut with_inactive = choices();
+        with_inactive[0].read_only = true;
+        assert_eq!(offered(&ValueKind::Choice(with_inactive)), "anc");
     }
 
     #[test]

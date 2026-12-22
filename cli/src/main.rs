@@ -449,7 +449,20 @@ async fn cmd_properties(ctx: &Ctx, device: &Device, kind: Kind, group: Option<St
                     None => "reported only".into(),
                 };
 
-                let offered = if property.access.write { output::offered(&property.kind) } else { String::new() };
+                let mut offered = if property.access.write { output::offered(&property.kind) } else { String::new() };
+
+                // Whether it can be changed right now, if the value it
+                // depends on has been read.
+                let current = |id: &PropertyId| {
+                    properties.iter().zip(&values)
+                        .find(|(p, _)| p.id == *id)
+                        .and_then(|(_, v)| v.as_ref()?.as_ref().ok().cloned())
+                };
+
+                if let Some(reason) = property.blocked_by(current) {
+                    offered = format!("{offered} (blocked: {reason})");
+                }
+
                 (property.id.to_string(), value, offered)
             })
             .collect();
@@ -526,6 +539,11 @@ async fn cmd_describe(ctx: &Ctx, device: &Device, id: &str) -> Result<()> {
         lines.push(("Access".into(), output::access(property)));
         lines.push(("Values".into(), output::offered(&property.kind)));
 
+        if let Some(condition) = &property.writable_when {
+            let when = output::condition(&description, condition);
+            lines.push(("Writable".into(), format!("{when}. {}", condition.reason)));
+        }
+
         if property.disconnects {
             lines.push(("Note".into(), "changing it disconnects the device".into()));
         }
@@ -569,7 +587,8 @@ async fn cmd_describe(ctx: &Ctx, device: &Device, id: &str) -> Result<()> {
         let width = choices.iter().map(|c| c.name.as_str().len()).max().unwrap_or(0);
         for choice in choices {
             let text = choice.description.as_ref().map(|d| format!(": {d}")).unwrap_or_default();
-            print_line(format!("  {:<width$}  {}{text}", choice.name.as_str(), choice.label))?;
+            let read_only = if choice.read_only { " (reported only, cannot be set)" } else { "" };
+            print_line(format!("  {:<width$}  {}{text}{read_only}", choice.name.as_str(), choice.label))?;
         }
     }
 
@@ -644,6 +663,23 @@ async fn cmd_set(device: &Device, id: &str, value: &str, force: bool) -> Result<
     );
 
     let value = property.kind.parse(value).map_err(|_| invalid())?;
+
+    // Refuse what cannot be changed right now, e.g. a level that only
+    // applies in another mode, unless forced.
+    if let Some(condition) = &property.writable_when
+        && !force
+    {
+        // If it cannot be read, leave it to the device.
+        let current = match device.get(&condition.property).await {
+            Ok(value) => Some(value),
+            Err(err) if err.is_connection_lost() => return Err(err.into()),
+            Err(_) => None,
+        };
+
+        if let Some(reason) = property.blocked_by(|_| current) {
+            return Err(Error::Blocked { id, reason: reason.into() }.into());
+        }
+    }
 
     if property.disconnects {
         eprintln!("The device disconnects to apply this change.");
