@@ -139,17 +139,19 @@ If this is indeed the level of the case, it is likely the last value known to th
 [gsound-prism]: https://github.com/BierDav/prism/blob/main/docs/pixel-buds.md
 
 
+
 ## beyerdynamic AMIRON 300
 
 The AMIRON 300 is based on an Airoha chip (its Device ID vendor is `0x0094`, Airoha), but settings are changed via a protocol that uses the framing of Qualcomm's GAIA protocol.
 According to [PairFree][pairfree-beyerdynamic], which derived its information from the beyerdynamic Android app (`com.beyerdynamic.app`), the same commands are also used on other current beyerdynamic models, including the AVENTHO 300.
 The latter is Qualcomm-based and uses actual GAIA v3, partially also with Qualcomm's own commands.
-The information below has been verified on the AMIRON 300 (firmware 3.2.1) unless noted otherwise.
+The information below has been verified on the AMIRON 300 (firmware 3.2.1), partially by capturing the traffic of the beyerdynamic app (version 3.1) via the Android HCI snoop log.
 
 The buds advertise the following services (apart from the standard audio profiles and Device ID):
 - `54943f52-bdfd-48a0-855a-3b5471a6b4ab`: Settings protocol (GAIA framing, see below).
+  The buds only accept a single connection to it: While the app is connected, connecting from another host fails with "connection refused".
 - `df21fe2c-2515-4fdb-8886-f12c4d67927c`: Google Fast Pair message stream, works with the `gfps` crate.
-- `7b46e8de-5a7e-4512-be0d-863aeaa3312b`: Airoha's RACE protocol, used for firmware updates (see [ERNW's white paper][ernw-race]).
+- `7b46e8de-5a7e-4512-be0d-863aeaa3312b`: Airoha's RACE protocol (see [ERNW's white paper][ernw-race]).
   RACE allows reading and writing flash and RAM, so do not send anything there unless you know what you are doing.
 - `0000ff01-0000-1000-8000-00805f9b34ff` and `fa349b5f-8050-0030-0010-00001bbb231d`: Unknown.
 
@@ -165,37 +167,58 @@ The AMIRON 300 uses version 4, the AVENTHO 300 version 3 (unverified).
 
 The command word consists of a 7-bit feature ID, a 2-bit packet type (0: command, 1: notification, 2: response, 3: error), and a 7-bit command ID, from most to least significant bit.
 beyerdynamic uses vendor ID `0x2e50` and feature `0x11`, so a command `cmd` has the word `0x2200 | cmd` and its response `0x2300 | cmd`.
-Write commands usually have the ID of the corresponding read command plus one and respond by echoing the written value.
+Write commands have the ID of the corresponding read command plus one and respond by echoing the written value.
 
 The buds do not respond to unsupported commands at all, so a timeout is needed.
 
+The same channel also carries Airoha RACE frames, which the app uses for the custom EQ (see below), and which the buds may also send by themselves (e.g. indication `0x0d00` after the codec has been changed).
+RACE frames have the format `05 <type> <length:u16> <command:u16> <payload>` in little endian, where the length includes the command ID and the type is `0x5a` (command), `0x5b` (response), `0x5c` (command without response), or `0x5d` (indication).
+As RACE payloads can contain `0xff`, a decoder for this channel needs to handle both frame types.
+
 ### Commands
 
-| Command | Description | Payload |
-|---|---|---|
-| `00` | Device type | Model ID, `02` for the AMIRON 300 |
-| `01` | Subscribe to notifications | Request: `11`. No response, notifications are sent right away. |
-| `02` | Serial numbers | Two strings (left, right), each prefixed by its length and terminated by NUL |
-| `06` | Battery | Left, right, and case level in percent |
-| `14` | Firmware versions | `03 02 01 03 02 01 00 00 00`: 3.2.1 for both buds, the last entry is unknown |
-| `30`, `32`, `34`, `36`, `37` | ANC level, transparency level, wind noise mode, adaptive ANC level, adaptive ANC | `05`, `05`, `01`, `00`, `00`; ranges unknown |
-| `41` | Remaining battery time | Hours and minutes for left and right bud, e.g. `09 1e 09 00` for 9:30 h and 9:00 h |
-| `44` | EQ preset | `00` (off) |
-| `4a` | Device name | UTF-8 string without terminator |
-| `4c` | Auto-off timer | Minutes, e.g. `1e` |
-| `59` | Touch controls | Pairs of `(side << 5) \| gesture` and action |
-| `60` / `61` | Read / write ANC mode | `00`: off, `01`: transparency, `02`: ANC |
+Commands used by the app and verified with the buds (read / write):
 
-Commands `03` (feature version), `46` (custom EQ, also with payload `05`), and `72` (sidetone level) did not receive any response.
+| Read | Write | Description | Payload |
+|---|---|---|---|
+| `00` | | Device type | Model ID, `02` for the AMIRON 300 (not used by the app) |
+| `02` | | Serial numbers | Two strings (left, right), each prefixed by its length and terminated by NUL |
+| `06` | | Battery | Left, right, and case level in percent |
+| `14` | | Firmware versions | `03 02 01 03 02 01 00 00 00`: 3.2.1 for both buds, the last entry is unknown |
+| `15` | | Earbud color (according to PairFree) | `00 03` |
+| `30` | `31` | ANC level | 1 to 5 |
+| `32` | `33` | Transparency level | 0 to 5 |
+| `34` | `35` | Wind noise reduction | 0 or 1 |
+| `36` | | Adaptive ANC level | Read-only, also sent as notification (seen: 1, 2) |
+| `37` | `38` | Adaptive ANC | 1: on, 0: off |
+| `41` | | Remaining battery time | Hours and minutes for left and right bud, e.g. `09 1e 09 00` for 9:30 h and 9:00 h |
+| `44` | `45` | EQ preset | 0: off, 5: custom ("My EQ"), 6, 8, 9, 10: presets (according to PairFree bass, loudness, neutral, speech) |
+| `49` | | Play status (according to PairFree) | `01` |
+| `4a` | | Device name | UTF-8 string without terminator |
+| `4c` | `4d` | Auto-off timer | Minutes: 15, 30, 60, 120, or 0 for never |
+| `4e` | `4f` | Voice assistant | 1: on, 0: off |
+| `59` | `5a` | Touch controls | Ten pairs of slot and action, slots `00` to `04` for the left and `20` to `24` for the right bud, actions 0 to 7; always written as a whole |
+| `5b` | `5c` | Voice prompt language | E.g. 2, 3 |
+| `5e` | `5f` | Voice prompts | 0 or 1 |
+| `60` | `61` | ANC mode | 0: off, 1: transparency, 2: ANC (see below) |
+| `62` | `63` | Low latency mode | 1: on, 0: off |
+| `64` | `65` | Wearing detection | Read: `00 05 08`, write: one byte `(function << 2) \| state` with function 0 to 2 and state 0 (on) or 1 (off) |
+| `66` | `67` | Voice prompt types | Read with payload `00`, write `00 <(type << 2) \| off>` with types 0 to 13 |
+| `70` | `71` | Sidetone | 0 or 1, unclear which is on |
+| `7e` | `7f` | LDAC | 1: on, 0: off. The buds disconnect about one second after a write and reconnect a few seconds later. |
+
+The app does not use commands `01` (notification subscription according to PairFree), `03` (feature version), `46` / `47` (custom EQ), and `72` / `73` (sidetone level), and the buds do not respond to `03`, `46`, and `72`.
 
 The battery levels differ from the ones reported via GFPS, e.g., 95% and 90% for the buds here versus 90% and 88% via GFPS at the same time.
 The app shows the values from command `06`.
 
 ### Notifications
 
-After subscribing, the buds send notifications with the same payload as the corresponding read command:
-Battery (`06`) and remaining time (`41`) right after subscribing, and the ANC mode (`60`) when it is changed via touch controls, cycling through transparency, off, and ANC.
-Changes made via command `61` do not cause a notification.
+Notifications are sent without any subscription and have the same payload as the corresponding read command:
+Battery (`06`) and remaining time (`41`) every 60 seconds, the adaptive ANC level (`36`) when it changes, and the ANC mode (`60`) when it is changed via touch controls, cycling through transparency, off, and ANC.
+Changes made via write commands do not cause a notification.
+
+Sending `01 11` (subscription according to PairFree) does not receive a response, but seems to trigger battery and remaining time notifications right away.
 
 ### Changing the ANC Mode
 
@@ -203,3 +226,12 @@ Switching the ANC mode takes about two to three seconds, during which reading th
 Reading the mode (`60`) within about one second after writing it (`61`) cancels the switch, even though the write has been acknowledged: The buds stay in the previous mode.
 Other commands, e.g. reading the battery level, do not interfere with the switch.
 After writing the mode, assume that it has been applied and do not read it back immediately.
+The app also never reads the mode after writing it.
+
+### Custom EQ
+
+The custom EQ is not set via the commands above, but via RACE.
+When connecting, the app reads the NVKeys (persistent configuration entries) `0xe401`, `0xe402`, `0xef00`, and `0xef10` via RACE command `0x0a00`, and the status via `0x0901`.
+While a band is being changed, the app sends the EQ parameters via `0x0e2b` (same format as NVKey `0xef00`) and filter coefficients computed by the app via `0x0e03`, which are applied immediately.
+To save the EQ, the app then writes the NVKeys `0xef00`, `0xef10`, `0xef20`, `0xe42c`, and `0xe402` via `0x0a03` and `0x0a01`, on the other bud via the relay commands `0x0d00` and `0x0d01`, and applies them via `0x09fd` and `0x0900`.
+Finally, it selects the custom EQ via command `45` with value 5.
