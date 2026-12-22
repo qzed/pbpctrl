@@ -184,8 +184,8 @@ Commands used by the app and verified with the buds (read / write):
 | `00` | | Device type | Model ID, `02` for the AMIRON 300 (not used by the app) |
 | `02` | | Serial numbers | Two strings (left, right), each prefixed by its length and terminated by NUL |
 | `06` | | Battery | Left, right, and case level in percent, `ff` if not available (e.g. while restarting) |
-| `14` | | Firmware versions | `03 02 01 03 02 01 00 00 00`: 3.2.1 for both buds, the last entry is unknown |
-| `15` | | Color and connected buds | Color index (meaning unknown, `00` here) and connected buds (1: left, 2: right, 3: both) |
+| `14` | | Firmware versions | `03 02 01 03 02 01 00 00 00`: 3.2.1 for both buds, the last entry (0.0.0) is unknown |
+| `15` | | Color and connected buds | Color index (`00` on black buds; the app shows a different product image for 1, presumably white) and connected buds (1: left, 2: right, 3: both) |
 | `30` | `31` | ANC level, if not adaptive | 0 to 5 |
 | `32` | `33` | Transparency level | 0 to 5 (no adaptive variant) |
 | `34` | `35` | Wind noise reduction | 0 or 1 |
@@ -196,7 +196,7 @@ Commands used by the app and verified with the buds (read / write):
 | `44` | `45` | EQ preset | 0: off, 5: custom ("My EQ"), 6, 8, 9, 10: presets (according to PairFree bass, loudness, neutral, speech) |
 | `49` | | Play status | 0: playing, 1: paused, also sent as notification when it changes (see below) |
 | `4a` | `4b` | Device name | UTF-8 string without terminator, 1 to 31 bytes (the app allows up to 30). The buds restart right after a write and close the connection, usually without responding. |
-| `4c` | `4d` | Auto-off timer | Minutes: 15, 30, 60, 120, or 0 for never |
+| `4c` | `4d` | Auto-off timer | Minutes: 15, 30, 60, 120, or 0 for never (as offered by the app) |
 | `4e` | `4f` | Voice assistant | 0: default assistant of the phone, 1: none (according to the app) |
 | `59` | `5a` | Touch controls | Pairs of slot `(side << 5) \| gesture` and action, always written as a whole (see below) |
 | `5b` | `5c` | Voice prompt language | 1: Chinese, 2: English, 3: German (the app offers English and German), applied right away |
@@ -338,6 +338,8 @@ The headphones do not advertise Qualcomm's standard GAIA UUID.
 - Battery (`06`) is a single level, remaining time (`41`) a single pair of hours and minutes.
 - The auto-off timer (`4c`) is read as 16-bit value, e.g. `00 1e` for 30 minutes. The app writes one byte for values up to 255 minutes, and offers 15, 30, 60, 120, and 360 minutes, or 0 for never.
 - Command `19` returns the Bluetooth address of the headphones, command `03` the feature version (`03`).
+- Firmware versions (`14`) are `01 00 18 00 00 00 00 00 00`: 1.0.24 for the headphones, followed by two unknown entries (0.0.0).
+- The color index (`15`) is `00` on black headphones, like on the AMIRON 300.
 - Changing the voice prompt language (`5c`) restarts the headphones: The response to the write arrives, but afterwards, the connection stops working and new connections fail for about 25 seconds.
   Reading the language right after the write returns it with the top bit set (e.g. `83` for German).
 - Renaming (`4b`) does not cause a restart.
@@ -357,7 +359,7 @@ Settings only used on the AVENTHO 300, with formats from the app and values veri
 | `72` | `73` | Sidetone level | 1 to 5 |
 | `7c` | `7d` | Dolby | List of entries `(type << 2) \| state`, types 0: Atmos (stereo virtualizer), 1: head tracking, state 0: off, 1: on, 2: on with Dolby decoding on the phone (written by the app instead of 1 on phones with Dolby decoders). The app always writes both entries, but single entries work as well, and the response contains the full list. Only available from feature version (`03`) 2 on. |
 
-The app offers ANC and transparency levels from 1 to 5, and the EQ presets off (0), bass (6), smooth treble (7), loudness (8), neutral (9), speech (10), and custom (5).
+The app offers ANC and transparency levels from 1 to 5 (0 to 5 on the AMIRON 300), and the EQ presets off (0), bass (6), smooth treble (7), loudness (8), neutral (9), speech (10), and custom (5).
 Voice prompt types (`66` / `67`) use types 1 to 5 here: power, battery, connection, ANC mode, and codec.
 
 ### Notifications
