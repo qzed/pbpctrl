@@ -34,6 +34,10 @@ pub enum Error {
     /// sent to the device.
     InvalidValue,
 
+    /// The value is not available right now, e.g. because a bud is in the
+    /// closed case.
+    Unavailable,
+
     /// Error of the vendor crate.
     Backend(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -57,6 +61,7 @@ impl fmt::Display for Error {
             Self::InvalidParam(id) => write!(f, "parameter '{id}' is unknown, missing, or has an invalid value"),
             Self::Cancelled => write!(f, "cancelled"),
             Self::InvalidValue => write!(f, "invalid value"),
+            Self::Unavailable => write!(f, "not available right now"),
             Self::Backend(err) => write!(f, "{err}"),
         }
     }
@@ -73,7 +78,8 @@ impl std::error::Error for Error {
             | Self::UnknownMonitor(_)
             | Self::InvalidParam(_)
             | Self::Cancelled
-            | Self::InvalidValue => None,
+            | Self::InvalidValue
+            | Self::Unavailable => None,
             Self::Backend(err) => Some(err.as_ref()),
         }
     }

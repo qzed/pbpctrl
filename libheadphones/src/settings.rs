@@ -185,7 +185,7 @@ impl ValueKind {
                 ids.iter().map(|id| choice(choices, *id)).collect::<Vec<_>>().join(", ")
             },
             (Self::Int { unit: u, .. }, Value::Int(v)) => format!("{v}{}", unit(u)),
-            (Self::Float { unit: u, .. }, Value::Float(v)) => format!("{v}{}", unit(u)),
+            (Self::Float { step, unit: u, .. }, Value::Float(v)) => format!("{}{}", round(*v, *step), unit(u)),
             (_, value) => value.to_string(),
         }
     }
@@ -273,6 +273,27 @@ impl ValueKind {
 }
 
 
+/// A number with as many decimals as the step has, or two, without trailing
+/// zeros.
+fn round(value: f64, step: Option<f64>) -> String {
+    let decimals = match step {
+        Some(step) => {
+            let step = format!("{step}");
+            step.split_once('.').map_or(0, |(_, decimals)| decimals.len())
+        },
+        None => 2,
+    };
+
+    let value = format!("{value:.decimals$}");
+
+    if value.contains('.') {
+        value.trim_end_matches('0').trim_end_matches('.').into()
+    } else {
+        value
+    }
+}
+
+
 /// Option of a value with choices.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
@@ -347,6 +368,11 @@ mod test {
         let gain = ValueKind::Float { min: -6.0, max: 6.0, step: Some(0.5), unit: Some(Unit::Decibel) };
         assert_eq!(gain.parse("-2.5").unwrap(), Value::Float(-2.5));
         assert_eq!(gain.label(&Value::Float(-2.5)), "-2.5 dB");
+        assert_eq!(gain.label(&Value::Float(2.0)), "2 dB");
+
+        let share = ValueKind::Float { min: 0.0, max: f64::INFINITY, step: None, unit: Some(Unit::Percent) };
+        assert_eq!(share.label(&Value::Float(0.180545_f32.into())), "0.18%");
+        assert_eq!(share.label(&Value::Float(12.0)), "12%");
 
         let mode = ValueKind::Choice(vec![choice(0, "off"), choice(2, "anc")]);
         assert_eq!(mode.parse("anc").unwrap(), Value::Choice(2));
