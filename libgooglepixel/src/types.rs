@@ -2,7 +2,9 @@
 
 use std::fmt;
 
-use maestro::protocol::types::{BatteryInfo, BatteryState, DeviceBatteryInfo, PlacementInfo};
+use maestro::protocol::types::{
+    BatteryInfo, BatteryState, DeviceBatteryInfo, HardwareVersion, PlacementInfo,
+};
 
 use crate::settings::SettingValue;
 
@@ -32,6 +34,16 @@ impl fmt::Display for Model {
             Self::PixelBudsPro2 => write!(f, "Pixel Buds Pro 2"),
             Self::Unknown(device_type) => write!(f, "unknown ({device_type})"),
         }
+    }
+}
+
+
+/// Name of a hardware version of the buds or the case, e.g. `PVT`. `None` if
+/// not known.
+pub fn hardware_version_name(version: i32) -> Option<String> {
+    match HardwareVersion::try_from(version) {
+        Ok(HardwareVersion::HwVerUnknown) | Err(_) => None,
+        Ok(version) => Some(version.as_str_name().trim_start_matches("HW_VER_").into()),
     }
 }
 
@@ -173,6 +185,13 @@ mod test {
         assert_eq!(Model::from_device_type(6), Model::PixelBudsPro2);
         assert_eq!(Model::from_device_type(4), Model::PixelBudsPro);
         assert_eq!(Model::from_device_type(9).to_string(), "unknown (9)");
+    }
+
+    #[test]
+    fn test_hardware_version() {
+        assert_eq!(hardware_version_name(HardwareVersion::HwVerPvt.into()).as_deref(), Some("PVT"));
+        assert_eq!(hardware_version_name(HardwareVersion::HwVerUnknown.into()), None);
+        assert_eq!(hardware_version_name(1000), None);
     }
 
     #[test]
