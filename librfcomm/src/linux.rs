@@ -156,7 +156,7 @@ impl Device {
             }
             i += 1;
 
-            tracing::warn!(error=?err, "connecting to profile failed, trying again ({}/{})", i, MAX_TRIES);
+            tracing::debug!(error=?err, "connecting to profile failed, trying again ({}/{})", i, MAX_TRIES);
 
             tokio::time::sleep(RETRY_TIMEOUT).await;
         }
