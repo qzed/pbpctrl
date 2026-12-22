@@ -41,7 +41,10 @@ impl Unit {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum ValueKind {
-    /// On or off.
+    /// On or off, e.g. settings.
+    Switch,
+
+    /// Yes or no, e.g. whether a bud is in its case.
     Bool,
 
     /// Whole numbers in the given range. Bounds are optional, e.g. for
@@ -71,7 +74,8 @@ pub enum ValueKind {
 impl ValueKind {
     /// Parse a value of this type:
     ///
-    /// - `on`/`off` (or `true`/`false`) for switches,
+    /// - `on`/`off` for switches and `yes`/`no` for booleans, or
+    ///   `true`/`false` for both,
     /// - a number for numbers,
     /// - the name or number of a choice,
     /// - names or numbers of choices separated by commas for flags, or
@@ -87,9 +91,14 @@ impl ValueKind {
         };
 
         let value = match self {
-            Self::Bool => match s {
+            Self::Switch => match s {
                 "on" | "true" => Value::Bool(true),
                 "off" | "false" => Value::Bool(false),
+                _ => return Err(Error::InvalidValue),
+            },
+            Self::Bool => match s {
+                "yes" | "true" => Value::Bool(true),
+                "no" | "false" => Value::Bool(false),
                 _ => return Err(Error::InvalidValue),
             },
             Self::Int { .. } => Value::Int(s.parse().map_err(|_| Error::InvalidValue)?),
@@ -115,6 +124,8 @@ impl ValueKind {
         };
 
         match (self, value) {
+            (Self::Switch, Value::Bool(on)) => if *on { "on" } else { "off" }.into(),
+            (Self::Bool, Value::Bool(on)) => if *on { "yes" } else { "no" }.into(),
             (Self::Choice(choices), Value::Choice(number)) => choice(choices, *number),
             (Self::Flags { .. }, Value::Flags(numbers)) if numbers.is_empty() => "none".into(),
             (Self::Flags { choices, .. }, Value::Flags(numbers)) => {
@@ -145,6 +156,8 @@ impl ValueKind {
         let unit = |unit: &Option<Unit>| unit.map(|u| u.symbol()).unwrap_or_default();
 
         match (self, value) {
+            (Self::Switch, Value::Bool(on)) => if *on { "On" } else { "Off" }.into(),
+            (Self::Bool, Value::Bool(on)) => if *on { "Yes" } else { "No" }.into(),
             (Self::Choice(choices), Value::Choice(number)) => choice(choices, *number),
             (Self::Flags { .. }, Value::Flags(numbers)) if numbers.is_empty() => "None".into(),
             (Self::Flags { choices, .. }, Value::Flags(numbers)) => {
@@ -171,7 +184,7 @@ impl ValueKind {
         let offered = |choices: &[Choice], number: &u32| choices.iter().any(|c| c.number == *number);
 
         match (self, value) {
-            (Self::Bool, Value::Bool(_)) => true,
+            (Self::Switch | Self::Bool, Value::Bool(_)) => true,
             (Self::Int { min, max, .. }, Value::Int(v)) => {
                 min.is_none_or(|min| *v >= min) && max.is_none_or(|max| *v <= max)
             },
@@ -351,10 +364,19 @@ mod test {
 
     #[test]
     fn test_parse() {
-        let switch = ValueKind::Bool;
+        let switch = ValueKind::Switch;
         assert_eq!(switch.parse("on").unwrap(), Value::Bool(true));
         assert_eq!(switch.parse("false").unwrap(), Value::Bool(false));
         assert!(switch.parse("1").is_err());
+        assert!(switch.parse("yes").is_err());
+
+        let boolean = ValueKind::Bool;
+        assert_eq!(boolean.parse("yes").unwrap(), Value::Bool(true));
+        assert_eq!(boolean.parse("true").unwrap(), Value::Bool(true));
+        assert!(boolean.parse("off").is_err());
+        assert_eq!(boolean.format(&Value::Bool(false)), "no");
+        assert_eq!(boolean.label(&Value::Bool(true)), "Yes");
+        assert_eq!(ValueKind::Switch.format(&Value::Bool(true)), "on");
 
         let level = ValueKind::Int { min: Some(1), max: Some(5), unit: None };
         assert_eq!(level.parse("7").unwrap(), Value::Int(7));

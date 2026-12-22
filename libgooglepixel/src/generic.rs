@@ -224,7 +224,7 @@ impl SettingId {
         let choices = |values: &[SettingValue]| values.iter().filter_map(choice).collect();
 
         match self.values(model) {
-            Values::Bool => ValueKind::Bool,
+            Values::Bool => ValueKind::Switch,
             Values::Range(range) => ValueKind::Int {
                 min: Some((*range.start()).into()),
                 max: Some((*range.end()).into()),
@@ -343,7 +343,8 @@ impl StateId {
         let number = |min, unit| ValueKind::Float { min, max: None, step: None, unit: Some(unit) };
 
         match self {
-            Self::LeftInCase | Self::RightInCase | Self::LowLatency | Self::OtherDevicePlaying => ValueKind::Bool,
+            Self::LeftInCase | Self::RightInCase | Self::OtherDevicePlaying => ValueKind::Bool,
+            Self::LowLatency => ValueKind::Switch,
             Self::Volume => number(None, Unit::Decibel),
             Self::LeftDailyExposure
             | Self::LeftWeeklyExposure
@@ -436,7 +437,7 @@ impl ActionId {
                          Otherwise, other audio needs to be played.".into(),
                     ),
                     default: Some(Value::Bool(true)),
-                    ..field(PARAM_SOUND, "Play test sound", ValueKind::Bool)
+                    ..field(PARAM_SOUND, "Play test sound", ValueKind::Switch)
                 }];
 
                 let result = [SEAL_LEFT, SEAL_RIGHT].iter().map(SealFields::info).collect();

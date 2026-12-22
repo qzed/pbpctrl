@@ -667,7 +667,7 @@ async fn cmd_cycle(ctx: &Ctx, device: &Device, id: &str, reverse: bool) -> Resul
     let current = device.get(&id).await?;
 
     let next = match (&property.kind, &current) {
-        (ValueKind::Bool, Value::Bool(on)) => Value::Bool(!on),
+        (ValueKind::Switch | ValueKind::Bool, Value::Bool(on)) => Value::Bool(!on),
         (ValueKind::Choice(choices), Value::Choice(number)) if !choices.is_empty() => {
             let n = choices.len();
             let next = match choices.iter().position(|c| c.number == *number) {

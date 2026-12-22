@@ -186,7 +186,8 @@ pub fn offered(kind: &ValueKind) -> String {
     };
 
     match kind {
-        ValueKind::Bool => "on, off".into(),
+        ValueKind::Switch => "on, off".into(),
+        ValueKind::Bool => "yes, no".into(),
         ValueKind::Int { min, max, unit } => {
             let unit = unit.map(|u| u.symbol()).unwrap_or_default();
             format!("{}{unit}", range(min.map(|v| v.to_string()), max.map(|v| v.to_string())))
@@ -318,7 +319,7 @@ mod test {
         let kind = ValueKind::Flags { choices: choices(), min: 1 };
         assert_eq!(value(&kind, &Value::Flags(vec![0, 1])), json!(["off", "anc"]));
 
-        assert_eq!(value(&ValueKind::Bool, &Value::Bool(true)), json!(true));
+        assert_eq!(value(&ValueKind::Switch, &Value::Bool(true)), json!(true));
         assert_eq!(value(&ValueKind::Int { min: None, max: None, unit: None }, &Value::Int(-3)), json!(-3));
     }
 

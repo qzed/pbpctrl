@@ -382,7 +382,7 @@ impl Property {
                 VoicePrompts::label(model, *ty).map(Into::into).unwrap_or_else(|| format!("Type {ty}")),
                 "Whether this voice prompt is played.",
                 Some(Group::VoicePrompts),
-                ValueKind::Bool,
+                ValueKind::Switch,
                 Access::SETTING,
             ),
             Self::PlayStatus => {
@@ -565,7 +565,7 @@ impl SettingId {
     /// given model, see [`SettingId::values`].
     pub fn kind(&self, model: Model) -> ValueKind {
         match self.values(model) {
-            Values::Bool => ValueKind::Bool,
+            Values::Bool => ValueKind::Switch,
             Values::Range(range) => ValueKind::Int {
                 min: Some((*range.start()).into()),
                 max: Some((*range.end()).into()),

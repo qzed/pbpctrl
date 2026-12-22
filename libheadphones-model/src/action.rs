@@ -217,7 +217,7 @@ mod test {
             label: id.into(),
             description: None,
             group: None,
-            kind: ValueKind::Bool,
+            kind: ValueKind::Switch,
             default,
         }
     }

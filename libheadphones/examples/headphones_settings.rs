@@ -70,7 +70,8 @@ async fn command(device: &Device, args: &[&str], force: bool) -> Result<()> {
                 let bound = |b: Option<String>| b.unwrap_or_default();
 
                 let offered = match &setting.kind {
-                    ValueKind::Bool => "on, off".to_string(),
+                    ValueKind::Switch => "on, off".to_string(),
+                    ValueKind::Bool => "yes, no".to_string(),
                     ValueKind::Int { min, max, .. } => {
                         format!("{}..{}", bound(min.map(|v| v.to_string())), bound(max.map(|v| v.to_string())))
                     },
