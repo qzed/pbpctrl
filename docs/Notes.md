@@ -314,13 +314,29 @@ The app handles this via the notification: It waits two seconds for a response, 
 
 ### Custom EQ
 
-According to the app, the custom EQ uses Qualcomm's Music Processing feature (vendor `0x001d`, feature 5) instead of commands `46` / `47` (not verified with the headphones).
-It has five bands (80 Hz, 250 Hz, 1 kHz, 4 kHz, and 12 kHz) with a gain of -6 to 6 dB in steps of 0.5 dB.
-Command 5 with payload `<first> <last>` reads bands, the response contains the band range followed by seven bytes per band: frequency in Hz (u16), Q (u16, divided by 4096), filter type, and gain (s16, in 1/60 dB).
-Command 6 with payload `<first> <last> <gain:s16>...` writes gains, the app writes one band at a time.
-Command 4 returns the number of bands, and commands 0, 1, and 2 the EQ state, available presets, and selected preset.
+The custom EQ uses Qualcomm's Music Processing feature (vendor `0x001d`, feature 5) instead of commands `46` / `47`.
+It is available directly, without any of Qualcomm's setup commands (e.g. getting the API version).
 
-After reading the EQ preset (`44`), the headphones also send a Music Processing response for command 2 (selected preset) with payload `00`, without having been asked.
+| Command | Description | Payload |
+|---|---|---|
+| `00` | EQ state | `01` (enabled) |
+| `01` | Available presets | Count and IDs: `09 00 01 02 03 04 06 08 09 3f` |
+| `02` | Selected preset | Same ID as the beyerdynamic EQ preset (`44`), e.g. `05` for the custom EQ |
+| `04` | Number of bands | `05` |
+| `05` | Read bands | Request `<first> <last>`, response `<first> <last>` followed by seven bytes per band: frequency in Hz (u16), Q (u16, in 1/4096), filter type, and gain (s16, in 1/60 dB) |
+| `06` | Set gains | `<first> <last> <gain:s16>...`, empty response. The app writes one band at a time |
+
+The bands are a low shelf (type `0a`) at 150 Hz, peaking filters (type `0d`) at 250 Hz, 1 kHz, and 4 kHz, and a high shelf (type `0b`) at 8 kHz, all with Q 0.707 (filter type names inferred).
+The app labels them 80 Hz, 250 Hz, 1 kHz, 4 kHz, and 12 kHz, and offers gains from -6 to 6 dB in steps of 0.5 dB.
+Gains only take effect while the custom EQ is selected (`45` with value 5).
+
+The beyerdynamic and Qualcomm preset selections are linked: Writing the beyerdynamic preset (`45`) causes an additional Music Processing response for command 3 (set selected preset), and reading either preset (`44` or Music Processing `02`) causes an additional response for the other one.
+A client must not mistake these for responses to its own pending commands.
+
+The headphones store a single custom curve.
+Presets saved in the app (named "My EQ 1" and so on) are only stored in the app, per device.
+When the app connects while the custom EQ is selected, it reads the curve and shows the preset it last applied if the gains match (within 0.01 dB), otherwise a saved preset with the same gains, otherwise it creates a new preset for the curve (according to the app's code).
+While connected, it does not notice changes made by other clients.
 
 ### App Behavior
 
