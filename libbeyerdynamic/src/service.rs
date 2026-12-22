@@ -292,6 +292,10 @@ impl Service {
     }
 
     /// Playback state of the connected source, see [`PlayStatus`].
+    ///
+    /// Not reliable on the AVENTHO 300, which keeps responding with
+    /// [`PlayStatus::Playing`] after playback has been paused. Use
+    /// [`Event::PlayStatus`] instead, which works on both models.
     pub async fn play_status(&self) -> Result<PlayStatus, Error> {
         self.read(cmd::PLAY_STATUS, PlayStatus::decode).await
     }
