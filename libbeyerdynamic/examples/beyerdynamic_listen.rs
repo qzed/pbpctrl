@@ -65,6 +65,7 @@ fn print_event(event: &Event) {
             println!("remaining time: {} (left), {} (right)", time(left), time(right));
         },
         Event::AdaptiveAncLevel(level) => println!("adaptive-anc-level: {level}"),
+        Event::PlayStatus(status) => println!("play-status: {status}"),
         Event::Setting(value) => println!("{}: {value}", value.id()),
         Event::Unknown { command, payload } => {
             println!("unknown: command 0x{command:02x}, payload {payload:02x?}");

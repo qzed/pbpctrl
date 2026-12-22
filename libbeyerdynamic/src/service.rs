@@ -12,7 +12,7 @@ use gaia::{ClientHandle, CommandId, Packet, PacketKind};
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
-use crate::controls::{MediaControl, TouchControls, VoicePrompts};
+use crate::controls::{MediaControl, PlayStatus, TouchControls, VoicePrompts};
 use crate::settings::{InvalidValue, SettingId, SettingValue};
 use crate::types::{Battery, Color, FirmwareVersion, InvalidPayload, Model, RemainingTime};
 use crate::{FEATURE, VENDOR};
@@ -30,6 +30,7 @@ mod cmd {
     pub const ADAPTIVE_ANC_LEVEL: u8 = 0x36;
     pub const REMAINING_TIME: u8 = 0x41;
     pub const MEDIA_CONTROL: u8 = 0x48;
+    pub const PLAY_STATUS: u8 = 0x49;
     pub const NAME: u8 = 0x4a;
     pub const SET_NAME: u8 = 0x4b;
     pub const TOUCH_CONTROLS: u8 = 0x59;
@@ -112,6 +113,9 @@ pub enum Event {
     /// mode if adaptive ANC is enabled, zero when not in ANC mode.
     AdaptiveAncLevel(u8),
 
+    /// Playback state of the connected source, see [`PlayStatus`].
+    PlayStatus(PlayStatus),
+
     /// A setting has been changed.
     Setting(SettingValue),
 
@@ -127,6 +131,7 @@ impl Event {
             cmd::BATTERY => Battery::decode(&payload).map(Self::Battery),
             cmd::REMAINING_TIME => RemainingTime::decode(&payload).map(Self::RemainingTime),
             cmd::ADAPTIVE_ANC_LEVEL => single_byte(&payload).map(Self::AdaptiveAncLevel),
+            cmd::PLAY_STATUS => PlayStatus::decode(&payload).map(Self::PlayStatus),
             _ => {
                 let events: Vec<_> = SettingId::for_read_command(command)
                     .filter_map(|id| id.decode(&payload).ok())
@@ -284,6 +289,11 @@ impl Service {
     pub async fn media_control(&self, control: MediaControl) -> Result<(), Error> {
         self.write_raw(cmd::MEDIA_CONTROL, vec![control.into()]).await?;
         Ok(())
+    }
+
+    /// Playback state of the connected source, see [`PlayStatus`].
+    pub async fn play_status(&self) -> Result<PlayStatus, Error> {
+        self.read(cmd::PLAY_STATUS, PlayStatus::decode).await
     }
 
     /// Touch control configuration. Only supported by the AMIRON 300.
@@ -602,6 +612,7 @@ mod test {
         device.send(packet(PacketKind::Notification, 0x36, &[0x02])).await.unwrap();
         device.send(packet(PacketKind::Notification, 0x41, &[0x09, 0x1e, 0x09, 0x00])).await.unwrap();
         device.send(packet(PacketKind::Notification, 0x7c, &[0x01, 0x04])).await.unwrap();
+        device.send(packet(PacketKind::Notification, 0x49, &[0x00])).await.unwrap();
         device.send(packet(PacketKind::Notification, 0x7a, &[0x42])).await.unwrap();
 
         assert_eq!(events.next().await, Some(Event::Setting(SettingValue::AncMode(AncMode::Transparency))));
@@ -612,6 +623,7 @@ mod test {
         })));
         assert_eq!(events.next().await, Some(Event::Setting(SettingValue::DolbyAtmos(true))));
         assert_eq!(events.next().await, Some(Event::Setting(SettingValue::HeadTracking(false))));
+        assert_eq!(events.next().await, Some(Event::PlayStatus(PlayStatus::Playing)));
         assert_eq!(events.next().await, Some(Event::Unknown { command: 0x7a, payload: Bytes::from_static(&[0x42]) }));
     }
 }

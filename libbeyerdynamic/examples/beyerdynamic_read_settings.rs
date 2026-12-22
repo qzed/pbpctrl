@@ -55,6 +55,7 @@ async fn read(service: &Service) -> Result<()> {
     }
 
     print("color", service.color().await.map(|c| format!("{} ({:?} connected)", c.index, c.connected)));
+    print("play status", service.play_status().await);
     println!();
 
     println!("Battery:");

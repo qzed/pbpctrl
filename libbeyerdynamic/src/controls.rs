@@ -311,7 +311,52 @@ impl VoicePrompts {
 }
 
 
+/// Playback state of the connected source.
+///
+/// The device only knows this if the source reports it via AVRCP. On Linux,
+/// this requires a bridge between the media players and BlueZ, such as
+/// BlueZ's `mpris-proxy`. Otherwise, the value stays at the last known state.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoPrimitive, FromPrimitive)]
+pub enum PlayStatus {
+    Playing = 0,
+    Paused = 1,
+
+    #[num_enum(catch_all)]
+    Unknown(u8),
+}
+
+impl PlayStatus {
+    pub fn decode(payload: &[u8]) -> Result<Self, InvalidPayload> {
+        match *payload {
+            [value] => Ok(Self::from_primitive(value)),
+            _ => Err(InvalidPayload),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Playing => "playing",
+            Self::Paused => "paused",
+            Self::Unknown(_) => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for PlayStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown(value) => write!(f, "unknown ({value})"),
+            _ => write!(f, "{}", self.as_str()),
+        }
+    }
+}
+
+
 /// Media control command.
+///
+/// Without a playback state reported by the source (see [`PlayStatus`]), the
+/// AMIRON 300 responds only after about five seconds.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, IntoPrimitive)]
 pub enum MediaControl {
