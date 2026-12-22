@@ -5,7 +5,7 @@
 //!
 //! Settings and values:
 //!   anc-mode              off, transparency, anc
-//!   anc-level             1 to 5
+//!   anc-level             0 to 5
 //!   transparency-level    0 to 5
 //!   wind-noise-reduction  on, off
 //!   adaptive-anc          on, off

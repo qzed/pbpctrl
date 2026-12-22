@@ -171,7 +171,7 @@ fn bool(payload: &[u8]) -> Result<bool, InvalidPayload> {
 pub enum SettingValue {
     AncMode(AncMode),
 
-    /// 1 to 5.
+    /// 0 to 5.
     AncLevel(u8),
 
     /// 0 to 5.
@@ -206,7 +206,7 @@ impl SettingValue {
         let payload = match *self {
             Self::AncMode(AncMode::Unknown(_)) => return Err(InvalidValue),
             Self::AncMode(mode) => vec![mode.into()],
-            Self::AncLevel(level @ 1..=5) => vec![level],
+            Self::AncLevel(level @ 0..=5) => vec![level],
             Self::AncLevel(_) => return Err(InvalidValue),
             Self::TransparencyLevel(level @ 0..=5) => vec![level],
             Self::TransparencyLevel(_) => return Err(InvalidValue),
@@ -325,7 +325,7 @@ mod test {
         assert_eq!(SettingValue::AutoOff(AutoOff::After { minutes: 300 }).encode(), Ok(vec![0x01, 0x2c]));
 
         assert_eq!(SettingValue::AncMode(AncMode::Unknown(3)).encode(), Err(InvalidValue));
-        assert_eq!(SettingValue::AncLevel(0).encode(), Err(InvalidValue));
+        assert_eq!(SettingValue::AncLevel(6).encode(), Err(InvalidValue));
         assert_eq!(SettingValue::TransparencyLevel(6).encode(), Err(InvalidValue));
         assert_eq!(SettingValue::EqPreset(EqPreset::Unknown(1)).encode(), Err(InvalidValue));
     }
