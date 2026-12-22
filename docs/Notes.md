@@ -265,7 +265,7 @@ All multi-byte values below are little endian.
 |---|---|
 | `0xef00` | UI data (185 bytes): auto-rescale flag (set by the app if any gain is 0 dB or above), four zero bytes, then ten bands of 18 bytes: enabled, type (2: peaking, 3: low shelf, 4: high shelf), frequency, gain, bandwidth, and Q as s32 in hundredths (Hz, dB) |
 | `0xef10` | Extended UI data (18 bytes): category and index (both 101), sample rate mask (bit 1: 44.1 kHz, 2: 48 kHz, 5: 88.2 kHz, 6: 96 kHz), band count (u16), master gain (s32, in hundredths of a dB, 0) |
-| `0xef20` | Rescale value, twice (s32 in hundredths of a dB, 0) |
+| `0xef20` | Rescale value, twice (s32 in hundredths of a dB, see below) |
 | `0xe42c` | Coefficients: number of sample rates (u16), `00 00`, then for each rate: rate ID (as in the mask), word count, and words (see below) |
 
 The buds use five bands: a low shelf at 150 Hz, peaking filters at 250 Hz, 1 kHz, and 4 kHz, and a high shelf at 8 kHz, all with Q 0.7.
@@ -273,7 +273,7 @@ The app labels them 150 Hz, 250 Hz, 1–4 kHz, 4–8 kHz, and 8 kHz, and offers 
 
 Each coefficient set consists of the number of sections, then five 24-bit values per section and a master gain.
 Each value is stored as 32-bit value (the 24-bit value shifted left by 8) as two 16-bit words, upper half first.
-The coefficients are computed by Airoha's `libnative-peq.so` in the app; the following reproduces the stored coefficients exactly, except for single least-significant bits (verified for a curve with gains of 0 dB or above):
+The coefficients are computed by Airoha's `libnative-peq.so` in the app; the following reproduces the stored coefficients exactly, except for single least-significant bits (verified for curves with and without gains of 0 dB or above):
 
 - Sections follow the Audio EQ Cookbook for each band, normalized to `a0 = 1`, sorted by descending gain (equal gains in band order).
 - `G` is the maximum magnitude of the response over integer frequencies from 0 to `fs / 2 - 1`, and `P[j]` that of the first `j + 1` sections.
@@ -285,7 +285,10 @@ This matches the description of the library in PairFree's notes.
 Due to the master gain, the overall level drops by the maximum boost of the curve.
 
 The realtime commands are applied right away and do not change the stored curve, and are lost when the EQ preset is changed.
-`0e2b` takes the UI data followed by the rescale value (maximum of the final response in dB, in hundredths, at most 0) twice and is not answered.
+`0e2b` takes the UI data followed by the rescale value twice and is not answered.
+The rescale value is the maximum of the final response at 44.1 kHz in dB, in hundredths (truncated), and at most 0.
+The app evaluates the response at fewer frequencies than above, so its value can be slightly lower (-3.40 instead of -3.41 dB for a curve with only negative gains).
+The auto-rescale flag does not change the coefficients.
 `0e03` takes the audio path (0: A2DP) followed by the coefficients in the format of NVKey `0xe42c`, and is answered with a status byte (0: success).
 Realtime changes sent to the bud connected to the host are applied to both buds.
 
