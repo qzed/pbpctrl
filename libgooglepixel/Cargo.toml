@@ -1,0 +1,19 @@
+[package]
+name = "googlepixel"
+authors = ["Maximilian Luz <m@mxnluz.io>"]
+version = "0.1.0"
+edition = "2024"
+license = "MIT/Apache-2.0"
+description = "Access to Google Pixel Buds via the Maestro protocol"
+repository = "https://github.com/qzed/pbpctrl"
+
+[dependencies]
+futures = "0.3.31"
+maestro = { path = "../libmaestro" }
+tokio = { version = "1.44.2", features = ["sync", "time"] }
+tokio-util = { version = "0.7.14", features = ["codec"] }
+tracing = "0.1.41"
+uuid = "1.16.0"
+
+[dev-dependencies]
+tokio = { version = "1.44.2", features = ["macros", "rt", "test-util"] }
