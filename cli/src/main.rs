@@ -93,11 +93,13 @@ async fn command(args: Args, stop: CancellationToken) -> Result<()> {
     let ctx = Ctx { found, json, stop };
 
     match args.command {
-        Command::Monitor { id: None, params } => {
-            anyhow::ensure!(params.is_empty(), "parameters require a monitor");
-            cmd_monitor_changes(&ctx).await
+        Command::Monitor { id, params, all } => match Watch::new(&id, params.clone(), all)? {
+            Some(watch) => cmd_monitor_changes(&ctx, watch).await,
+            None => {
+                anyhow::ensure!(!all, "--all is only for settings, status, and changes");
+                cmd_monitor(&ctx, &id, &params).await
+            },
         },
-        Command::Monitor { id: Some(id), params } => cmd_monitor(&ctx, &id, &params).await,
         command => {
             let (device, mut driver) = connect(&ctx.found).await?;
 
@@ -360,20 +362,25 @@ enum Kind {
     States,
 }
 
+/// The group with the given ID, if the device has it.
+fn parse_group(description: &Description, group: Option<&str>) -> Result<Option<GroupId>> {
+    let Some(group) = group else {
+        return Ok(None);
+    };
+
+    let id: GroupId = group.parse()?;
+    if description.group(&id).is_none() {
+        let groups: Vec<_> = description.groups.iter().map(|g| g.id.as_str()).collect();
+        anyhow::bail!("unknown group {id}, the device has: {}", groups.join(", "));
+    }
+
+    Ok(Some(id))
+}
+
 async fn cmd_properties(ctx: &Ctx, device: &Device, kind: Kind, group: Option<String>, all: bool) -> Result<()> {
     let description = device.describe().await?;
 
-    let group = match group {
-        Some(group) => {
-            let id: GroupId = group.parse()?;
-            if description.group(&id).is_none() {
-                let groups: Vec<_> = description.groups.iter().map(|g| g.id.as_str()).collect();
-                anyhow::bail!("unknown group {id}, the device has: {}", groups.join(", "));
-            }
-            Some(id)
-        },
-        None => None,
-    };
+    let group = parse_group(&description, group.as_deref())?;
 
     let properties: Vec<_> = description.properties.iter()
         .filter(|p| p.is_setting() == (kind == Kind::Settings))
@@ -842,10 +849,51 @@ async fn cmd_source_show(ctx: &Ctx, device: &Device) -> Result<()> {
 }
 
 
+/// Which values "monitor settings", "monitor status", and "monitor changes"
+/// print.
+#[derive(Default)]
+struct Watch {
+    /// Settings or states, or both if not set.
+    kind: Option<Kind>,
+    group: Option<String>,
+    all: bool,
+}
+
+impl Watch {
+    /// The values to watch for a monitor ID, if it is not that of a monitor
+    /// of the device.
+    fn new(id: &str, mut params: Vec<String>, all: bool) -> Result<Option<Self>> {
+        let kind = match id {
+            "settings" => Some(Kind::Settings),
+            "status" => Some(Kind::States),
+            "changes" => None,
+            _ => return Ok(None),
+        };
+
+        anyhow::ensure!(params.len() <= 1, "{id} takes at most one group");
+        Ok(Some(Self { kind, group: params.pop(), all }))
+    }
+
+    fn includes(&self, property: &PropertyInfo, group: &Option<GroupId>) -> bool {
+        let kind = if property.is_setting() { Kind::Settings } else { Kind::States };
+
+        property.access.notify
+            && self.kind.is_none_or(|k| k == kind)
+            && (self.all || !property.advanced)
+            && (group.is_none() || property.group == *group)
+    }
+
+    /// Whether to watch the battery levels, which are part of the status if
+    /// not asking for a group.
+    fn battery(&self, description: &Description) -> bool {
+        self.kind != Some(Kind::Settings) && self.group.is_none() && description.features.battery
+    }
+}
+
 /// Print the values that the device reports changes of, followed by the
 /// changes, reconnecting when the connection is lost.
-async fn cmd_monitor_changes(ctx: &Ctx) -> Result<()> {
-    let mut state = State::default();
+async fn cmd_monitor_changes(ctx: &Ctx, watch: Watch) -> Result<()> {
+    let mut state = State { watch, ..State::default() };
     let mut connection = Some(connect(&ctx.found).await?);
 
     eprintln!("Waiting for changes, press Ctrl-C to stop...");
@@ -884,8 +932,11 @@ async fn cmd_monitor_changes(ctx: &Ctx) -> Result<()> {
 /// Last known values, kept across reconnects.
 #[derive(Default)]
 struct State {
+    watch: Watch,
     description: Option<Arc<Description>>,
-    battery: Option<Battery>,
+
+    /// Battery levels, if watched.
+    battery: Option<Option<Battery>>,
     values: Vec<(PropertyInfo, Option<Value>)>,
 }
 
@@ -895,10 +946,12 @@ impl State {
             .map(|(p, v)| (p.id.to_string(), v.as_ref().map(|v| output::value(&p.kind, v)).unwrap_or(Json::Null)))
             .collect::<Map<_, _>>();
 
-        json!({
-            "battery": self.battery.as_ref().map(output::battery),
-            "values": values,
-        })
+        let mut json = Map::new();
+        if let Some(battery) = &self.battery {
+            json.insert("battery".into(), battery.as_ref().map(output::battery).unwrap_or(Json::Null));
+        }
+        json.insert("values".into(), Json::Object(values));
+        Json::Object(json)
     }
 
     /// Update a value. Returns whether it is known and has changed.
@@ -914,9 +967,13 @@ impl State {
 
     /// Update the battery levels. Returns whether they have changed.
     fn update_battery(&mut self, battery: Battery) -> bool {
-        let changed = self.battery.as_ref() != Some(&battery);
-        self.battery = Some(battery);
-        changed
+        match &mut self.battery {
+            Some(old) if old.as_ref() != Some(&battery) => {
+                *old = Some(battery);
+                true
+            },
+            _ => false,
+        }
     }
 
     fn print_value(&self, id: &PropertyId) -> Result<()> {
@@ -930,8 +987,8 @@ impl State {
 
     fn print_battery(&self) -> Result<()> {
         match &self.battery {
-            Some(battery) => print_line(format!("battery: {}", output::battery_line(battery))),
-            None => Ok(()),
+            Some(Some(battery)) => print_line(format!("battery: {}", output::battery_line(battery))),
+            _ => Ok(()),
         }
     }
 }
@@ -942,11 +999,16 @@ async fn monitor_changes(ctx: &Ctx, device: &Device, state: &mut State) -> Resul
 
     let first = state.description.is_none();
     if first {
+        let group = parse_group(&description, state.watch.group.as_deref())?;
+
         state.values = description.properties.iter()
-            .filter(|p| p.access.notify)
+            .filter(|p| state.watch.includes(p, &group))
             .map(|p| (p.clone(), None))
             .collect();
+        state.battery = state.watch.battery(&description).then_some(None);
         state.description = Some(description.clone());
+
+        anyhow::ensure!(!state.values.is_empty() || state.battery.is_some(), "the device reports no changes of these");
     }
 
     // Subscribe first, so that no change is missed.
@@ -967,7 +1029,7 @@ async fn monitor_changes(ctx: &Ctx, device: &Device, state: &mut State) -> Resul
         }
     }
 
-    let battery_changed = description.features.battery && state.update_battery(device.battery().await?);
+    let battery_changed = state.battery.is_some() && state.update_battery(device.battery().await?);
 
     if ctx.json {
         print_line(state.json())?;

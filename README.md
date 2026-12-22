@@ -92,10 +92,12 @@ If a command fails, an object with an `error` field is printed instead and the e
 For errors of the device, a `kind` field tells what went wrong, e.g. `unsupported` or `connection-lost`.
 Commands without any output, such as `set`, do not print anything if successful.
 
-`pbpctrl monitor` prints one line for each change, e.g. of the battery levels, of whether the buds are in the case, or of the noise control mode.
+`pbpctrl monitor settings` and `pbpctrl monitor status` print the current values, like `pbpctrl settings` and `pbpctrl status`, followed by one line for each change, e.g. of the noise control mode, the battery levels, or whether the buds are in the case.
+`pbpctrl monitor changes` does both at once.
+Like `settings` and `status`, they take a group, e.g. `pbpctrl monitor settings noise-control`.
 With `--json`, each line contains the full state, with values being `null` until they are known:
 ```sh
-$ pbpctrl --json monitor
+$ pbpctrl --json monitor changes
 {"battery":{"case":{...},"left":{...},"right":{...}},"values":{"anc-mode":"active","left-in-case":false,"low-latency":false,"right-in-case":false,...}}
 ```
 The connection is kept open and reestablished if it is lost.
@@ -131,7 +133,7 @@ After this, battery status should be provided via UPower.
 
 Note that this, however, will only provide a single battery meter for both buds combined, and none for the case.
 For more detailed information, use `pbpctrl battery`.
-Use `pbpctrl monitor` to continuously print changes, including whether the buds are in the case and the noise-cancelling mode.
+Use `pbpctrl monitor status` to continuously print changes, including whether the buds are in the case.
 This also allows reading of the case battery as long as one bud is placed in the case (note that the case does not have a Bluetooth receiver itself).
 
 

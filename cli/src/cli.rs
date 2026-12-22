@@ -140,21 +140,26 @@ pub enum Command {
 
     /// Continuously print changes or records until stopped via Ctrl-C
     ///
-    /// Without a monitor, prints the current values that the device reports
-    /// changes of, e.g. the noise control mode and battery levels, followed by
-    /// one line for each change. With --json, each line contains the full
-    /// state, with values being null until they are known.
+    /// "monitor settings" and "monitor status" print the current values,
+    /// like "settings" and "status", followed by one line for each change.
+    /// "monitor changes" does both at once. With --json, each line contains
+    /// the full state, with values being null until they are known.
     ///
-    /// With a monitor, e.g. head-gestures, prints its records as they are
-    /// reported.
+    /// Other monitors of the device, e.g. head-gestures, print their records
+    /// as they are reported, see "actions".
     ///
     /// Keeps the connection open and reconnects if it is lost.
     Monitor {
-        /// ID of the monitor, see "actions"
-        id: Option<String>,
+        /// settings, status, changes, or the ID of a monitor of the device
+        id: String,
 
-        /// Parameters, as <param>=<value>
+        /// The group to watch with settings, status, or changes, e.g.
+        /// noise-control; parameters of other monitors, as <param>=<value>
         params: Vec<String>,
+
+        /// Include advanced values with settings, status, or changes
+        #[arg(short, long)]
+        all: bool,
     },
 
     /// Show the volume and the sound exposure (Pixel Buds)
