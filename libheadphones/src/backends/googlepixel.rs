@@ -7,10 +7,14 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
 
+use googlepixel::extras::{ActionId, BudSeal, HeadGestureKind, MonitorId, SealVerdict};
 use googlepixel::settings::{Group, SettingId, SettingValue, Values};
 use googlepixel::states::{StateValue, StateValues};
 
-use crate::backend::{Connection, DeviceOps};
+use tokio_util::sync::CancellationToken;
+
+use crate::action::{ActionInfo, FieldInfo, MonitorInfo, Record};
+use crate::backend::{Connection, DeviceOps, RecordStream};
 use crate::description::{Description, Features, FormFactor, GroupInfo, Model};
 use crate::eq::{EqBand, EqBandInfo, EqualizerInfo};
 use crate::event::Event;
@@ -94,6 +98,9 @@ impl DeviceOps for PixelBuds {
                 advanced: false,
             }));
 
+            let actions: Vec<_> = ActionId::supported(model).iter().map(action_info).collect();
+            let monitors: Vec<_> = MonitorId::supported(model).iter().map(monitor_info).collect();
+
             Ok(Description {
                 vendor: "Google".into(),
                 model: match model {
@@ -115,10 +122,10 @@ impl DeviceOps for PixelBuds {
                     }),
                     events: true,
                 },
-                groups: groups(&settings),
+                groups: groups(&settings, &actions, &monitors),
                 settings,
-                actions: Vec::new(),
-                monitors: Vec::new(),
+                actions,
+                monitors,
             })
         }.boxed()
     }
@@ -211,6 +218,67 @@ impl DeviceOps for PixelBuds {
         }.boxed()
     }
 
+    fn run<'a>(
+        &'a self,
+        action: &'a ActionInfo,
+        params: Record,
+        stop: CancellationToken,
+    ) -> BoxFuture<'a, Result<Record, Error>> {
+        async move {
+            let id: ActionId = action.id.parse().map_err(|_| Error::UnknownAction(action.id.clone()))?;
+            let mut result = Record::new();
+
+            match id {
+                ActionId::TakeAudio => self.service.take_audio(stop).await.map_err(error)?,
+                ActionId::EndTestMode => self.service.end_test_mode().await.map_err(error)?,
+                ActionId::EartipSealTest => {
+                    let sound = params.get("sound") == Some(&Value::Bool(true));
+                    let seal = self.service.test_eartip_seal(sound, stop).await.map_err(error)?;
+
+                    seal_record(&mut result, "left", &seal.left);
+                    seal_record(&mut result, "right", &seal.right);
+                },
+            }
+
+            Ok(result)
+        }.boxed()
+    }
+
+    fn monitor<'a>(
+        &'a self,
+        monitor: &'a MonitorInfo,
+        params: Record,
+        stop: CancellationToken,
+    ) -> BoxFuture<'a, Result<RecordStream, Error>> {
+        async move {
+            let id: MonitorId = monitor.id.parse().map_err(|_| Error::UnknownMonitor(monitor.id.clone()))?;
+
+            let records = match id {
+                MonitorId::HeadGestures => self.service.head_gestures(stop).await.map_err(error)?
+                    .map(|gesture| gesture.map_err(error).map(|gesture| {
+                        let mut record = Record::new()
+                            .with("gesture", Value::Choice(gesture.kind.to_number() as u32));
+
+                        if let Some(count) = gesture.count {
+                            record.push("count", Value::Int(count.into()));
+                        }
+
+                        record
+                    }))
+                    .boxed(),
+                MonitorId::MicMute => {
+                    let muted = params.get("muted") == Some(&Value::Bool(true));
+
+                    self.service.mic_mute(muted, stop).await.map_err(error)?
+                        .map(|muted| muted.map_err(error).map(|muted| Record::new().with("muted", Value::Bool(muted))))
+                        .boxed()
+                },
+            };
+
+            Ok(records)
+        }.boxed()
+    }
+
     fn events(&self, description: Arc<Description>) -> BoxFuture<'_, Result<BoxStream<'static, Event>, Error>> {
         async move {
             let events = self.service.events().map_err(error)?;
@@ -277,10 +345,16 @@ fn setting_id(setting: &SettingInfo) -> Result<SettingId, Error> {
     setting.id.parse().map_err(|_| Error::UnknownSetting(setting.id.clone()))
 }
 
-/// Groups used by the given settings, in the order of the vendor crate.
-fn groups(settings: &[SettingInfo]) -> Vec<GroupInfo> {
+/// Groups used by the given entries, in the order of the vendor crate.
+fn groups(settings: &[SettingInfo], actions: &[ActionInfo], monitors: &[MonitorInfo]) -> Vec<GroupInfo> {
+    let used: Vec<_> = settings.iter().map(|s| &s.group)
+        .chain(actions.iter().map(|a| &a.group))
+        .chain(monitors.iter().map(|m| &m.group))
+        .flatten()
+        .collect();
+
     Group::ALL.iter()
-        .filter(|group| settings.iter().any(|s| s.group.as_deref() == Some(group.name())))
+        .filter(|group| used.iter().any(|g| *g == group.name()))
         .map(|group| GroupInfo { id: group.name().into(), label: group.label().into(), description: None })
         .collect()
 }
@@ -324,11 +398,127 @@ fn choices(values: &[SettingValue]) -> Vec<Choice> {
         .collect()
 }
 
+fn action_info(id: &ActionId) -> ActionInfo {
+    let (params, result) = match id {
+        ActionId::EartipSealTest => {
+            let params = vec![FieldInfo {
+                id: "sound".into(),
+                label: "Play test sound".into(),
+                description: Some("Play a bass-heavy sound on the default audio output for the duration of the test. Otherwise, other audio needs to be played.".into()),
+                kind: ValueKind::Bool,
+                default: Some(Value::Bool(true)),
+            }];
+
+            let result = [("left", "Left bud"), ("right", "Right bud")].into_iter()
+                .flat_map(|(side, label)| seal_fields(side, label))
+                .collect();
+
+            (params, result)
+        },
+        ActionId::TakeAudio | ActionId::EndTestMode => (Vec::new(), Vec::new()),
+    };
+
+    ActionInfo {
+        id: id.name().into(),
+        label: id.label().into(),
+        description: Some(id.description().into()),
+        group: Some(id.group().name().into()),
+        params,
+        result,
+        long_running: *id == ActionId::EartipSealTest,
+        recovery: id.recovery().map(|id| id.name().into()),
+        advanced: id.is_internal(),
+    }
+}
+
+fn seal_fields(side: &str, label: &str) -> [FieldInfo; 3] {
+    let verdicts = SealVerdict::ALL.iter()
+        .enumerate()
+        .map(|(i, verdict)| Choice {
+            id: i as u32,
+            name: verdict.name().into(),
+            label: verdict.label().into(),
+            description: Some(verdict.description().into()),
+        })
+        .collect();
+
+    let score = ValueKind::Float { min: 0.0, max: f64::INFINITY, step: None, unit: None };
+
+    [
+        field(format!("{side}-seal"), format!("{label}: seal"), ValueKind::Choice(verdicts)),
+        field(format!("{side}-fit"), format!("{label}: fit score"), score.clone()),
+        field(format!("{side}-noise"), format!("{label}: noise score"), score),
+    ]
+}
+
+fn field(id: String, label: String, kind: ValueKind) -> FieldInfo {
+    FieldInfo { id, label, description: None, kind, default: None }
+}
+
+fn seal_record(record: &mut Record, side: &str, seal: &BudSeal) {
+    let verdict = SealVerdict::ALL.iter().position(|v| *v == seal.verdict).unwrap_or_default();
+    record.push(format!("{side}-seal"), Value::Choice(verdict as u32));
+
+    if let Some(fit) = seal.fit {
+        record.push(format!("{side}-fit"), Value::Float(fit.into()));
+    }
+    if let Some(noise) = seal.noise {
+        record.push(format!("{side}-noise"), Value::Float(noise.into()));
+    }
+}
+
+fn monitor_info(id: &MonitorId) -> MonitorInfo {
+    let (params, fields) = match id {
+        MonitorId::HeadGestures => {
+            let gestures = HeadGestureKind::ALL.iter()
+                .map(|kind| Choice {
+                    id: kind.to_number() as u32,
+                    name: kind.name().into(),
+                    label: kind.label().into(),
+                    description: None,
+                })
+                .collect();
+
+            let fields = vec![
+                field("gesture".into(), "Gesture".into(), ValueKind::Choice(gestures)),
+                FieldInfo {
+                    description: Some("Number of consecutive movements, where a full nod or shake counts as two.".into()),
+                    ..field("count".into(), "Count".into(), ValueKind::Int { min: 0, max: u32::MAX.into(), unit: None })
+                },
+            ];
+
+            (Vec::new(), fields)
+        },
+        MonitorId::MicMute => {
+            let params = vec![FieldInfo {
+                id: "muted".into(),
+                label: "Muted".into(),
+                description: Some("State to start with if the buds do not know it, e.g. the last reported one when starting again after the connection has been lost.".into()),
+                kind: ValueKind::Bool,
+                default: Some(Value::Bool(false)),
+            }];
+
+            (params, vec![field("muted".into(), "Muted".into(), ValueKind::Bool)])
+        },
+    };
+
+    MonitorInfo {
+        id: id.name().into(),
+        label: id.label().into(),
+        description: Some(id.description().into()),
+        group: Some(id.group().name().into()),
+        params,
+        fields,
+        advanced: false,
+    }
+}
+
 fn error(err: googlepixel::Error) -> Error {
     match err {
         googlepixel::Error::Unsupported => Error::Unsupported,
         googlepixel::Error::InvalidValue => Error::InvalidValue,
         googlepixel::Error::Unavailable => Error::Unavailable,
+        googlepixel::Error::Cancelled => Error::Cancelled,
         err => Error::backend(err),
     }
 }

@@ -8,12 +8,16 @@ description = "Unified access to headphones and earbuds of different vendors"
 repository = "https://github.com/qzed/pbpctrl"
 
 [features]
-default = ["beyerdynamic", "googlepixel"]
+default = ["beyerdynamic", "googlepixel", "sound"]
+
+# Play a sound for tests that need one, e.g. the eartip seal test of the
+# Pixel Buds. Requires ALSA on Linux.
+sound = ["googlepixel?/sound"]
 
 [dependencies]
 beyerdynamic = { path = "../libbeyerdynamic", optional = true }
 futures = "0.3.31"
-googlepixel = { path = "../libgooglepixel", optional = true }
+googlepixel = { path = "../libgooglepixel", default-features = false, optional = true }
 rfcomm = { path = "../librfcomm" }
 tokio = { version = "1.44.2", features = ["sync"] }
 tokio-util = "0.7.14"

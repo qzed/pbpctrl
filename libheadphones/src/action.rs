@@ -41,6 +41,11 @@ pub struct ActionInfo {
     /// minute, instead of completing right away.
     pub long_running: bool,
 
+    /// ID of an action that restores the normal operation of the device if
+    /// this one has not completed, e.g. because the connection has been
+    /// lost. Run it after connecting again.
+    pub recovery: Option<String>,
+
     /// Whether this is only relevant for diagnostics or setup, and should not
     /// be shown by default.
     pub advanced: bool,
