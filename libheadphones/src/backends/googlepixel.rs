@@ -93,9 +93,12 @@ impl DeviceOps for PixelBuds {
 
     fn get_many<'a>(&'a self, properties: &'a [&'a PropertyInfo]) -> BoxFuture<'a, Vec<Result<Value, Error>>> {
         async move {
-            // Read the settings together, and states one by one.
+            // Read the settings together, and the states together.
             let settings: Vec<_> = properties.iter().filter_map(|p| p.id.parse::<SettingId>().ok()).collect();
             let mut settings = self.service.get_many(&settings).await.into_iter();
+
+            let states: Vec<_> = properties.iter().filter_map(|p| p.id.parse::<StateId>().ok()).collect();
+            let mut states = self.service.states(&states).await.into_iter();
 
             let mut values = Vec::with_capacity(properties.len());
 
@@ -104,8 +107,12 @@ impl DeviceOps for PixelBuds {
                     settings.next().unwrap_or(Err(googlepixel::Error::NoData))
                         .map(|value| value.to_value())
                         .map_err(Error::from)
+                } else if property.id.parse::<StateId>().is_ok() {
+                    states.next().unwrap_or(Err(googlepixel::Error::NoData))
+                        .map(|value| value.to_value())
+                        .map_err(Error::from)
                 } else {
-                    self.get(property).await
+                    Err(Error::UnknownProperty(property.id.clone()))
                 };
 
                 values.push(value);

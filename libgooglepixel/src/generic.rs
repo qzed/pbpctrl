@@ -334,7 +334,7 @@ impl StateId {
             kind: self.kind(),
             access: Access::STATE.notify(self.notifies()),
             disconnects: false,
-            advanced: false,
+            advanced: self.is_advanced(),
         }
     }
 
@@ -349,6 +349,10 @@ impl StateId {
             | Self::LeftWeeklyExposure
             | Self::RightDailyExposure
             | Self::RightWeeklyExposure => number(Some(0.0), Unit::Percent),
+            Self::LeftDailyDose
+            | Self::LeftWeeklyDose
+            | Self::RightDailyDose
+            | Self::RightWeeklyDose => number(Some(0.0), Unit::PascalSquaredHours),
         }
     }
 }
@@ -364,7 +368,11 @@ impl StateValue {
             | Self::LeftDailyExposure(x)
             | Self::LeftWeeklyExposure(x)
             | Self::RightDailyExposure(x)
-            | Self::RightWeeklyExposure(x) => Value::Float(x.into()),
+            | Self::RightWeeklyExposure(x)
+            | Self::LeftDailyDose(x)
+            | Self::LeftWeeklyDose(x)
+            | Self::RightDailyDose(x)
+            | Self::RightWeeklyDose(x) => Value::Float(x.into()),
         }
     }
 }

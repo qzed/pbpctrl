@@ -295,6 +295,25 @@ impl Service {
     /// Read a state. Fails with [`Error::Unavailable`] if it is not available
     /// right now, e.g. the volume while nothing is played.
     pub async fn state(&self, id: StateId) -> Result<StateValue, Error> {
+        self.read_state(id, &mut StateCache::default()).await
+    }
+
+    /// Read several states, in the given order. Reads what they share once,
+    /// e.g. the sound exposure tracked by a bud. If a bud does not respond,
+    /// its other values fail with [`Error::Unavailable`] without asking it
+    /// again.
+    pub async fn states(&self, ids: &[StateId]) -> Vec<Result<StateValue, Error>> {
+        let mut cache = StateCache::default();
+        let mut values = Vec::with_capacity(ids.len());
+
+        for id in ids {
+            values.push(self.read_state(*id, &mut cache).await);
+        }
+
+        values
+    }
+
+    async fn read_state(&self, id: StateId, cache: &mut StateCache) -> Result<StateValue, Error> {
         match id {
             StateId::LeftInCase | StateId::RightInCase | StateId::LowLatency => {
                 let placement = self.runtime_info().await?.placement.ok_or(Error::NoData)?;
@@ -318,27 +337,53 @@ impl Service {
                 let live = self.call(first(service.subscribe_to_live_db()?)).await?;
                 live.volume_db().map(StateValue::Volume).ok_or(Error::Unavailable)
             },
-            StateId::LeftDailyExposure | StateId::LeftWeeklyExposure => {
-                let summary = self.exposure(Peer::LeftBtCore).await?;
+            StateId::LeftDailyExposure
+            | StateId::LeftWeeklyExposure
+            | StateId::LeftDailyDose
+            | StateId::LeftWeeklyDose => {
+                let summary = self.cached_exposure(Peer::LeftBtCore, &mut cache.left).await?;
 
                 let value = match id {
-                    StateId::LeftDailyExposure => StateValue::LeftDailyExposure(daily_percent(&summary)),
-                    _ => StateValue::LeftWeeklyExposure(weekly_percent(&summary)),
+                    StateId::LeftDailyExposure => StateValue::LeftDailyExposure(daily_percent(summary)),
+                    StateId::LeftWeeklyExposure => StateValue::LeftWeeklyExposure(weekly_percent(summary)),
+                    StateId::LeftDailyDose => StateValue::LeftDailyDose(to_pa2h(summary.daily_exposure())),
+                    _ => StateValue::LeftWeeklyDose(to_pa2h(summary.weekly_exposure())),
                 };
 
                 Ok(value)
             },
-            StateId::RightDailyExposure | StateId::RightWeeklyExposure => {
-                let summary = self.exposure(Peer::RightBtCore).await?;
+            StateId::RightDailyExposure
+            | StateId::RightWeeklyExposure
+            | StateId::RightDailyDose
+            | StateId::RightWeeklyDose => {
+                let summary = self.cached_exposure(Peer::RightBtCore, &mut cache.right).await?;
 
                 let value = match id {
-                    StateId::RightDailyExposure => StateValue::RightDailyExposure(daily_percent(&summary)),
-                    _ => StateValue::RightWeeklyExposure(weekly_percent(&summary)),
+                    StateId::RightDailyExposure => StateValue::RightDailyExposure(daily_percent(summary)),
+                    StateId::RightWeeklyExposure => StateValue::RightWeeklyExposure(weekly_percent(summary)),
+                    StateId::RightDailyDose => StateValue::RightDailyDose(to_pa2h(summary.daily_exposure())),
+                    _ => StateValue::RightWeeklyDose(to_pa2h(summary.weekly_exposure())),
                 };
 
                 Ok(value)
             },
         }
+    }
+
+    /// Sound exposure tracked by the given bud, read once. Fails with
+    /// [`Error::Unavailable`] if reading it has failed before.
+    async fn cached_exposure<'a>(
+        &self,
+        bud: Peer,
+        cache: &'a mut Option<Option<DosimeterSummary>>,
+    ) -> Result<&'a DosimeterSummary, Error> {
+        if cache.is_none() {
+            let summary = self.exposure(bud).await;
+            *cache = Some(summary.as_ref().ok().cloned());
+            summary?;
+        }
+
+        cache.as_ref().and_then(Option::as_ref).ok_or(Error::Unavailable)
     }
 
     /// Sound exposure tracked by the given bud. Fails with
@@ -474,6 +519,19 @@ impl Service {
 async fn first<T: prost::Message + Default>(mut call: StreamResponse<T>) -> Result<T, maestro::pwrpc::Error> {
     call.stream().next().await
         .unwrap_or_else(|| Err(maestro::pwrpc::Error::aborted("stream terminated without item")))
+}
+
+/// States read once when reading several, see [`Service::states`].
+#[derive(Default)]
+struct StateCache {
+    /// Sound exposure tracked by each bud, `Some(None)` if it did not respond.
+    left: Option<Option<DosimeterSummary>>,
+    right: Option<Option<DosimeterSummary>>,
+}
+
+/// Sound dose in Pa²h.
+fn to_pa2h(exposure: f32) -> f32 {
+    exposure * DosimeterSummary::EXPOSURE_TO_PA2H
 }
 
 /// Exposure in the last 24 hours, in percent of the recommended limit.

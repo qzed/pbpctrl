@@ -41,10 +41,22 @@ pub enum StateId {
     /// Sound exposure of the right bud in the last seven days, in percent of
     /// the recommended limit.
     RightWeeklyExposure,
+
+    /// Sound dose of the left bud in the last 24 hours, in Pa²h.
+    LeftDailyDose,
+
+    /// Sound dose of the left bud in the last seven days, in Pa²h.
+    LeftWeeklyDose,
+
+    /// Sound dose of the right bud in the last 24 hours, in Pa²h.
+    RightDailyDose,
+
+    /// Sound dose of the right bud in the last seven days, in Pa²h.
+    RightWeeklyDose,
 }
 
 impl StateId {
-    pub const ALL: [StateId; 9] = [
+    pub const ALL: [StateId; 13] = [
         StateId::LeftInCase,
         StateId::RightInCase,
         StateId::LowLatency,
@@ -54,6 +66,10 @@ impl StateId {
         StateId::LeftWeeklyExposure,
         StateId::RightDailyExposure,
         StateId::RightWeeklyExposure,
+        StateId::LeftDailyDose,
+        StateId::LeftWeeklyDose,
+        StateId::RightDailyDose,
+        StateId::RightWeeklyDose,
     ];
 
     /// States supported by the given model. The volume and sound exposure
@@ -77,6 +93,10 @@ impl StateId {
             Self::LeftWeeklyExposure => "left-weekly-exposure",
             Self::RightDailyExposure => "right-daily-exposure",
             Self::RightWeeklyExposure => "right-weekly-exposure",
+            Self::LeftDailyDose => "left-daily-dose",
+            Self::LeftWeeklyDose => "left-weekly-dose",
+            Self::RightDailyDose => "right-daily-dose",
+            Self::RightWeeklyDose => "right-weekly-dose",
         }
     }
 
@@ -92,6 +112,10 @@ impl StateId {
             Self::LeftWeeklyExposure => "Left bud: exposure in the last 7 days",
             Self::RightDailyExposure => "Right bud: exposure in the last 24 hours",
             Self::RightWeeklyExposure => "Right bud: exposure in the last 7 days",
+            Self::LeftDailyDose => "Left bud: sound dose in the last 24 hours",
+            Self::LeftWeeklyDose => "Left bud: sound dose in the last 7 days",
+            Self::RightDailyDose => "Right bud: sound dose in the last 24 hours",
+            Self::RightWeeklyDose => "Right bud: sound dose in the last 7 days",
         }
     }
 
@@ -111,6 +135,12 @@ impl StateId {
             },
             Self::LeftWeeklyExposure | Self::RightWeeklyExposure => {
                 "Sound exposure measured by the bud in the last 7 days, relative to the limit recommended by the WHO. Not available while the bud is not reachable, e.g. in the closed case."
+            },
+            Self::LeftDailyDose | Self::RightDailyDose => {
+                "Sound dose measured by the bud in the last 24 hours, which the exposure relates to the recommended limit. Not available while the bud is not reachable, e.g. in the closed case."
+            },
+            Self::LeftWeeklyDose | Self::RightWeeklyDose => {
+                "Sound dose measured by the bud in the last 7 days, which the exposure relates to the recommended limit. Not available while the bud is not reachable, e.g. in the closed case."
             },
         }
     }
@@ -132,8 +162,18 @@ impl StateId {
             | Self::LeftDailyExposure
             | Self::LeftWeeklyExposure
             | Self::RightDailyExposure
-            | Self::RightWeeklyExposure => Group::Hearing,
+            | Self::RightWeeklyExposure
+            | Self::LeftDailyDose
+            | Self::LeftWeeklyDose
+            | Self::RightDailyDose
+            | Self::RightWeeklyDose => Group::Hearing,
         }
+    }
+
+    /// Whether this state is only of interest for details, e.g. the sound
+    /// dose, which the exposure shows relative to the recommended limit.
+    pub fn is_advanced(&self) -> bool {
+        matches!(self, Self::LeftDailyDose | Self::LeftWeeklyDose | Self::RightDailyDose | Self::RightWeeklyDose)
     }
 }
 
@@ -166,6 +206,10 @@ pub enum StateValue {
     LeftWeeklyExposure(f32),
     RightDailyExposure(f32),
     RightWeeklyExposure(f32),
+    LeftDailyDose(f32),
+    LeftWeeklyDose(f32),
+    RightDailyDose(f32),
+    RightWeeklyDose(f32),
 }
 
 impl StateValue {
@@ -180,6 +224,10 @@ impl StateValue {
             Self::LeftWeeklyExposure(_) => StateId::LeftWeeklyExposure,
             Self::RightDailyExposure(_) => StateId::RightDailyExposure,
             Self::RightWeeklyExposure(_) => StateId::RightWeeklyExposure,
+            Self::LeftDailyDose(_) => StateId::LeftDailyDose,
+            Self::LeftWeeklyDose(_) => StateId::LeftWeeklyDose,
+            Self::RightDailyDose(_) => StateId::RightDailyDose,
+            Self::RightWeeklyDose(_) => StateId::RightWeeklyDose,
         }
     }
 
@@ -196,6 +244,10 @@ impl fmt::Display for StateValue {
             | Self::LeftWeeklyExposure(x)
             | Self::RightDailyExposure(x)
             | Self::RightWeeklyExposure(x) => write!(f, "{x:.1}%"),
+            Self::LeftDailyDose(x)
+            | Self::LeftWeeklyDose(x)
+            | Self::RightDailyDose(x)
+            | Self::RightWeeklyDose(x) => write!(f, "{x:.2e} Pa²h"),
         }
     }
 }
