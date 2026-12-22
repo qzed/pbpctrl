@@ -6,29 +6,39 @@
 
 use headphones_model as generic;
 use headphones_model::{
-    Access, Change, Choice, ChoiceName, Description, Details, EqBandInfo, EqualizerInfo, Features, FormFactor,
+    Access, ActionInfo, Change, Choice, ChoiceName, Description, Details, EqBandInfo, EqualizerInfo, Features, FormFactor,
     GroupId, GroupInfo, Part, PropertyId, PropertyInfo, Value, ValueKind, known,
 };
 
 use num_enum::FromPrimitive;
 
+use crate::controls::{Action, Gesture, MediaControl, PlayStatus, Side, Slot, VoicePrompts};
 use crate::settings::{AutoOff, Group, InvalidValue, Language, LedBrightness, SettingId, SettingValue, Values};
 use crate::types::{self, AncMode, EqPreset, Model};
 use crate::{eq, Error, Event, Service};
 
 
 impl Service {
-    /// Description of the device, with the settings it supports.
+    /// Description of the device, with the properties it supports, see
+    /// [`Property::supported`].
     pub async fn describe(&self) -> Result<Description, Error> {
         let model = self.model().await?;
+        let settings = self.supported_settings().await?;
 
-        let properties: Vec<_> = self.supported_settings().await?.into_iter()
-            .map(|id| id.info(model))
+        let properties: Vec<_> = Property::supported(model, &settings).iter()
+            .map(|property| property.info(model))
             .collect();
 
+        let actions: Vec<_> = MediaControl::ALL.iter().map(MediaControl::info).collect();
+
         // Groups used, in the order of this crate.
+        let used: Vec<_> = properties.iter().map(|p| &p.group)
+            .chain(actions.iter().map(|a| &a.group))
+            .flatten()
+            .collect();
+
         let groups = Group::ALL.iter()
-            .filter(|group| properties.iter().any(|p| p.group.as_deref() == Some(group.name())))
+            .filter(|group| used.iter().any(|g| *g == group.name()))
             .map(Group::info)
             .collect();
 
@@ -55,10 +65,104 @@ impl Service {
                 changes: true,
             },
             properties,
-            actions: Vec::new(),
+            actions,
             monitors: Vec::new(),
             groups,
         })
+    }
+
+    /// Read a property.
+    pub async fn read_property(&self, property: Property) -> Result<Value, Error> {
+        let value = match property {
+            Property::Setting(id) => self.get(id).await?.to_value(),
+            Property::Name => Value::Text(self.name().await?),
+            Property::TouchControl(slot) => {
+                let action = self.touch_controls().await?.get(slot).ok_or(Error::Unsupported)?;
+                Value::Choice(u8::from(action).into())
+            },
+            Property::VoicePrompt(ty) => Value::Bool(self.voice_prompts().await?.get(ty).ok_or(Error::Unsupported)?),
+            Property::PlayStatus => Value::Choice(u8::from(self.play_status().await?).into()),
+            Property::AdaptiveAncLevel => Value::Int(self.adaptive_anc_level().await?.into()),
+        };
+
+        Ok(value)
+    }
+
+    /// Read several properties, in the given order. Properties stored
+    /// together, e.g. touch control slots, are read once.
+    pub async fn read_properties(&self, properties: &[Property]) -> Vec<Result<Value, Error>> {
+        let settings: Vec<_> = properties.iter()
+            .filter_map(|p| match p {
+                Property::Setting(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+
+        let mut settings = self.get_many(&settings).await.into_iter();
+        let mut touch_controls = None;
+        let mut voice_prompts = None;
+
+        let mut values = Vec::with_capacity(properties.len());
+
+        for property in properties {
+            let value = match *property {
+                Property::Setting(_) => {
+                    settings.next().unwrap_or(Err(Error::Unsupported)).map(|value| value.to_value())
+                },
+                Property::TouchControl(slot) => {
+                    if touch_controls.is_none() {
+                        touch_controls = self.touch_controls().await.ok();
+                    }
+
+                    match &touch_controls {
+                        Some(controls) => controls.get(slot)
+                            .map(|action| Value::Choice(u8::from(action).into()))
+                            .ok_or(Error::Unsupported),
+                        None => self.read_property(*property).await,
+                    }
+                },
+                Property::VoicePrompt(ty) => {
+                    if voice_prompts.is_none() {
+                        voice_prompts = self.voice_prompts().await.ok();
+                    }
+
+                    match &voice_prompts {
+                        Some(prompts) => prompts.get(ty).map(Value::Bool).ok_or(Error::Unsupported),
+                        None => self.read_property(*property).await,
+                    }
+                },
+                property => self.read_property(property).await,
+            };
+
+            values.push(value);
+        }
+
+        values
+    }
+
+    /// Change a property. The value must have the right type, but is not
+    /// checked against the offered values.
+    pub async fn write_property(&self, property: Property, value: &Value) -> Result<(), Error> {
+        match (property, value) {
+            (Property::Setting(id), value) => {
+                let value = id.from_value(value).map_err(|_| Error::InvalidValue)?;
+                self.set(value).await
+            },
+            (Property::Name, Value::Text(name)) => self.set_name(name).await,
+            (Property::TouchControl(slot), Value::Choice(n)) => {
+                let action = Action::from_primitive(u8::try_from(*n).map_err(|_| Error::InvalidValue)?);
+                self.set_touch_control(slot, action).await
+            },
+            (Property::VoicePrompt(ty), Value::Bool(on)) => self.set_voice_prompt(ty, *on).await,
+            (Property::PlayStatus | Property::AdaptiveAncLevel, _) => Err(Error::Unsupported),
+            _ => Err(Error::InvalidValue),
+        }
+    }
+
+    /// Run an action, see [`MediaControl::info`].
+    pub async fn run_action(&self, id: &generic::ActionId) -> Result<(), Error> {
+        let control: MediaControl = id.parse().map_err(|_| Error::Unsupported)?;
+        self.media_control(control).await
     }
 
     /// Battery levels with the remaining times, if reported.
@@ -101,6 +205,192 @@ impl Service {
         Ok(details)
     }
 }
+
+/// Property of a device in the generic model: a setting, or one of the
+/// values with commands of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Property {
+    Setting(SettingId),
+
+    /// Name of the device, see [`Service::name`].
+    Name,
+
+    /// Action of a touch control slot, see [`Service::touch_controls`].
+    TouchControl(Slot),
+
+    /// Whether a voice prompt type is enabled, see [`VoicePrompts`].
+    VoicePrompt(u8),
+
+    /// Playback state of the connected source, see [`Service::play_status`].
+    PlayStatus,
+
+    /// Current level of adaptive ANC, see [`Service::adaptive_anc_level`].
+    AdaptiveAncLevel,
+}
+
+/// Longest name the app allows, in bytes. The devices accept one more.
+pub const NAME_MAX_BYTES: usize = 30;
+
+impl Property {
+    /// Properties of the given model, with the given supported settings.
+    pub fn supported(model: Model, settings: &[SettingId]) -> Vec<Property> {
+        let mut properties: Vec<_> = settings.iter().copied().map(Property::Setting).collect();
+
+        properties.push(Property::Name);
+        properties.extend(Slot::offered(model).into_iter().map(Property::TouchControl));
+        properties.extend(VoicePrompts::offered(model).iter().copied().map(Property::VoicePrompt));
+        properties.push(Property::PlayStatus);
+
+        if model == Model::Amiron300 {
+            properties.push(Property::AdaptiveAncLevel);
+        }
+
+        properties
+    }
+
+    /// The property with the given ID on the given model.
+    pub fn from_id(id: &str, model: Model) -> Option<Property> {
+        if let Ok(setting) = id.parse() {
+            return Some(Property::Setting(setting));
+        }
+
+        let slots = Side::ALL.into_iter()
+            .flat_map(|side| Gesture::ALL.into_iter().map(move |gesture| Slot::new(side, gesture)))
+            .map(Property::TouchControl);
+
+        let prompts = (0..0x40).map(Property::VoicePrompt);
+
+        [Property::Name, Property::PlayStatus, Property::AdaptiveAncLevel].into_iter()
+            .chain(slots)
+            .chain(prompts)
+            .find(|property| property.id(model) == id)
+    }
+
+    /// ID of this property on the given model, a well-known one where it
+    /// applies. Voice prompt types are named differently per model.
+    pub fn id(&self, model: Model) -> PropertyId {
+        let id = match self {
+            Self::Setting(id) => return id.id(),
+            Self::Name => return known::property::NAME,
+            Self::PlayStatus => return PropertyId::from_static("play-status"),
+            Self::AdaptiveAncLevel => return PropertyId::from_static("adaptive-anc-level"),
+            Self::TouchControl(slot) => format!("touch-{}-{}", slot.side.as_str(), slot.gesture.as_str()),
+            Self::VoicePrompt(ty) => match VoicePrompts::name(model, *ty) {
+                Some(name) => format!("voice-prompt-{name}"),
+                None => format!("voice-prompt-{ty}"),
+            },
+        };
+
+        PropertyId::new(id).expect("names are valid IDs")
+    }
+
+    /// Description of this property on the given model.
+    pub fn info(&self, model: Model) -> PropertyInfo {
+        let info = |label: String, description: &str, group: Option<Group>, kind, access| PropertyInfo {
+            id: self.id(model),
+            label,
+            description: Some(description.into()),
+            group: group.map(|g| g.id()),
+            kind,
+            access,
+            disconnects: false,
+            advanced: false,
+        };
+
+        match self {
+            Self::Setting(id) => id.info(model),
+            Self::Name => PropertyInfo {
+                disconnects: model == Model::Amiron300,
+                ..info(
+                    "Name".into(),
+                    "Name of the device, as shown when connecting to it.",
+                    Some(Group::Device),
+                    ValueKind::Text { min_bytes: 1, max_bytes: NAME_MAX_BYTES },
+                    Access::SETTING,
+                )
+            },
+            Self::TouchControl(slot) => {
+                let actions = slot.gesture.offered_actions(model).iter()
+                    .map(|action| Choice {
+                        number: u8::from(*action).into(),
+                        name: ChoiceName::from_static(action.as_str()),
+                        label: action.label().into(),
+                        description: None,
+                    })
+                    .collect();
+
+                info(
+                    format!("{}: {}", slot.side.label(), slot.gesture.label()),
+                    "Action for this gesture on this side.",
+                    Some(Group::Controls),
+                    ValueKind::Choice(actions),
+                    Access::SETTING,
+                )
+            },
+            Self::VoicePrompt(ty) => info(
+                VoicePrompts::label(model, *ty).map(Into::into).unwrap_or_else(|| format!("Type {ty}")),
+                "Whether this voice prompt is played.",
+                Some(Group::VoicePrompts),
+                ValueKind::Bool,
+                Access::SETTING,
+            ),
+            Self::PlayStatus => {
+                let states = PlayStatus::ALL.iter()
+                    .map(|status| Choice {
+                        number: u8::from(*status).into(),
+                        name: ChoiceName::from_static(status.as_str()),
+                        label: status.label().into(),
+                        description: None,
+                    })
+                    .collect();
+
+                // Only the AMIRON 300 reports the right state when reading.
+                let access = match model {
+                    Model::Amiron300 => Access::STATE.notify(true),
+                    _ => Access { read: false, write: false, notify: true },
+                };
+
+                info(
+                    "Playback".into(),
+                    "Whether the connected source is playing, if it reports this.",
+                    None,
+                    ValueKind::Choice(states),
+                    access,
+                )
+            },
+            Self::AdaptiveAncLevel => info(
+                "Adaptive noise cancelling level".into(),
+                "Current level of adaptive noise cancelling, zero when not in noise cancelling mode.",
+                Some(Group::NoiseControl),
+                ValueKind::Int { min: Some(0), max: None, unit: None },
+                Access::STATE.notify(true),
+            ),
+        }
+    }
+}
+
+
+impl MediaControl {
+    pub fn id(&self) -> generic::ActionId {
+        generic::ActionId::from_static(self.name())
+    }
+
+    /// Description of this command as action.
+    pub fn info(&self) -> ActionInfo {
+        ActionInfo {
+            id: self.id(),
+            label: self.label().into(),
+            description: Some(self.description().into()),
+            group: Some(Group::Controls.id()),
+            params: Vec::new(),
+            result: Vec::new(),
+            long_running: false,
+            recovery: None,
+            advanced: false,
+        }
+    }
+}
+
 
 /// Treat information the device does not provide as missing.
 fn optional<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
@@ -330,15 +620,16 @@ pub fn battery_levels(battery: types::Battery, remaining: Option<types::Remainin
 /// Converts events to changes in the generic model, see
 /// [`Service::events`]. Combines battery levels and remaining times, which
 /// are reported separately.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Changes {
+    model: Model,
     battery: Option<types::Battery>,
     remaining: Option<types::RemainingTime>,
 }
 
 impl Changes {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(model: Model) -> Self {
+        Self { model, battery: None, remaining: None }
     }
 
     /// The change for an event, if any.
@@ -353,11 +644,14 @@ impl Changes {
                 Change::Battery(battery_levels(self.battery?, self.remaining))
             },
             Event::Setting(value) => Change::Property { id: value.id().id(), value: Some(value.to_value()) },
-            Event::AdaptiveAncLevel(level) => Change::Other {
-                label: "Adaptive noise cancelling level".into(),
-                value: level.to_string(),
+            Event::AdaptiveAncLevel(level) => Change::Property {
+                id: Property::AdaptiveAncLevel.id(self.model),
+                value: Some(Value::Int(level.into())),
             },
-            Event::PlayStatus(status) => Change::Other { label: "Playback".into(), value: status.to_string() },
+            Event::PlayStatus(status) => Change::Property {
+                id: Property::PlayStatus.id(self.model),
+                value: Some(Value::Choice(u8::from(status).into())),
+            },
             Event::Unknown { .. } => return None,
         };
 
@@ -400,6 +694,46 @@ mod test {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_properties() {
+        for model in MODELS {
+            let properties = Property::supported(model, SettingId::supported(model));
+            let ids: Vec<_> = properties.iter().map(|p| p.id(model)).collect();
+
+            for (i, (property, id)) in properties.iter().zip(&ids).enumerate() {
+                // IDs are unique and lead back to the property.
+                assert!(!ids[..i].contains(id), "{id}");
+                assert_eq!(Property::from_id(id, model), Some(*property), "{id}");
+
+                let info = property.info(model);
+                assert_eq!(info.id, *id);
+
+                // Touch controls offer actions.
+                if let Property::TouchControl(_) = property {
+                    assert!(matches!(&info.kind, ValueKind::Choice(c) if !c.is_empty()), "{id}");
+                }
+            }
+        }
+
+        let amiron = Property::supported(Model::Amiron300, SettingId::supported(Model::Amiron300));
+        let ids: Vec<_> = amiron.iter().map(|p| p.id(Model::Amiron300)).collect();
+        assert!(ids.contains(&PropertyId::from_static("touch-left-double-tap")));
+        assert!(ids.contains(&PropertyId::from_static("voice-prompt-anc-on")));
+        assert!(ids.contains(&known::property::NAME));
+
+        // The name is limited to what the app allows, and restarts the AMIRON 300.
+        let name = Property::Name.info(Model::Amiron300);
+        assert!(name.disconnects);
+        assert!(!name.kind.contains(&Value::Text("x".repeat(31))));
+
+        // The AVENTHO 300 only reports the play status.
+        let play_status = Property::PlayStatus.info(Model::Aventho300);
+        assert!(!play_status.access.read && play_status.access.notify);
+
+        assert_eq!(Property::from_id("touch-left-four-taps", Model::Amiron300), Some(Property::TouchControl(Slot::new(Side::Left, Gesture::FourTaps))));
+        assert_eq!(Property::from_id("touch-up-single-tap", Model::Amiron300), None);
     }
 
     #[test]
@@ -452,7 +786,7 @@ mod test {
 
     #[test]
     fn test_changes() {
-        let mut changes = Changes::new();
+        let mut changes = Changes::new(Model::Aventho300);
 
         // Remaining times are only reported with battery levels.
         let remaining = types::RemainingTime::Headset { time: Duration::from_secs(3600) };
@@ -462,6 +796,10 @@ mod test {
         let Some(Change::Battery(battery)) = battery else { panic!() };
         assert_eq!(battery.levels[0].percent, Some(80));
         assert_eq!(battery.levels[0].remaining, Some(Duration::from_secs(3600)));
+
+        let change = changes.convert(Event::PlayStatus(PlayStatus::Paused));
+        let expected = Change::Property { id: PropertyId::from_static("play-status"), value: Some(Value::Choice(1)) };
+        assert_eq!(change, Some(expected));
 
         let change = changes.convert(Event::Setting(SettingValue::AncMode(AncMode::Anc)));
         let expected = Change::Property { id: PropertyId::from_static("anc-mode"), value: Some(Value::Choice(2)) };

@@ -19,9 +19,4 @@ pub enum Change {
 
     /// Battery levels have changed.
     Battery(Battery),
-
-    /// Other information provided by the vendor crate, e.g. the playback
-    /// state, as a human-readable label and value.
-    // TODO: Replace by properties of the vendor crate.
-    Other { label: String, value: String },
 }

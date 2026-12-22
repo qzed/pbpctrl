@@ -14,8 +14,11 @@ pub mod property {
     /// Whether the low latency mode is on, e.g. for games, as switch.
     pub const LOW_LATENCY: PropertyId = PropertyId::from_static("low-latency");
 
+    /// Name of the device, as shown when connecting to it, as text.
+    pub const NAME: PropertyId = PropertyId::from_static("name");
+
     /// All well-known properties.
-    pub const ALL: [PropertyId; 2] = [ANC_MODE, LOW_LATENCY];
+    pub const ALL: [PropertyId; 3] = [ANC_MODE, LOW_LATENCY, NAME];
 }
 
 /// Well-known groups, in the order frontends should show them.

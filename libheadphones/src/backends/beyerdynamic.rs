@@ -9,10 +9,12 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
 
-use beyerdynamic::generic::Changes;
-use beyerdynamic::settings::SettingId;
+use beyerdynamic::generic::{Changes, Property};
 use beyerdynamic::Transport;
 
+use tokio_util::sync::CancellationToken;
+
+use crate::action::{ActionInfo, Record};
 use crate::backend::{ChangeStream, Connection, DeviceOps};
 use crate::change::Change;
 use crate::description::Description;
@@ -78,25 +80,29 @@ impl DeviceOps for Headphones {
 
     fn get<'a>(&'a self, property: &'a PropertyInfo) -> BoxFuture<'a, Result<Value, Error>> {
         async move {
-            let id = setting_id(property)?;
-            let value = self.service.get(id).await.map_err(Error::from)?;
-
-            Ok(value.to_value())
+            let property = self.property(property).await?;
+            Ok(self.service.read_property(property).await?)
         }.boxed()
     }
 
     fn get_many<'a>(&'a self, properties: &'a [&'a PropertyInfo]) -> BoxFuture<'a, Vec<Result<Value, Error>>> {
         async move {
-            let ids: Vec<_> = properties.iter().map(|p| setting_id(p)).collect();
-            let known: Vec<_> = ids.iter().filter_map(|id| id.as_ref().ok().copied()).collect();
-            let mut values = self.service.get_many(&known).await.into_iter();
+            let mut known = Vec::new();
+            let mut checked = Vec::with_capacity(properties.len());
 
-            ids.into_iter()
-                .map(|id| match id {
-                    Ok(_) => values.next()
-                        .unwrap_or(Err(beyerdynamic::Error::Unsupported))
-                        .map(|value| value.to_value())
-                        .map_err(Error::from),
+            for property in properties {
+                let property = self.property(property).await;
+                if let Ok(property) = &property {
+                    known.push(*property);
+                }
+                checked.push(property);
+            }
+
+            let mut values = self.service.read_properties(&known).await.into_iter();
+
+            checked.into_iter()
+                .map(|property| match property {
+                    Ok(_) => values.next().unwrap_or(Err(beyerdynamic::Error::Unsupported)).map_err(Error::from),
                     Err(err) => Err(err),
                 })
                 .collect()
@@ -105,10 +111,20 @@ impl DeviceOps for Headphones {
 
     fn set<'a>(&'a self, property: &'a PropertyInfo, value: Value) -> BoxFuture<'a, Result<(), Error>> {
         async move {
-            let id = setting_id(property)?;
-            let value = id.from_value(&value).map_err(|_| Error::InvalidValue)?;
+            let property = self.property(property).await?;
+            Ok(self.service.write_property(property, &value).await?)
+        }.boxed()
+    }
 
-            self.service.set(value).await.map_err(Error::from)
+    fn run<'a>(
+        &'a self,
+        action: &'a ActionInfo,
+        _params: Record,
+        _stop: CancellationToken,
+    ) -> BoxFuture<'a, Result<Record, Error>> {
+        async move {
+            self.service.run_action(&action.id).await?;
+            Ok(Record::new())
         }.boxed()
     }
 
@@ -154,8 +170,9 @@ impl DeviceOps for Headphones {
 
     fn changes(&self, description: Arc<Description>) -> BoxFuture<'_, Result<ChangeStream, Error>> {
         async move {
+            let model = self.service.model().await?;
             let events = self.service.events().await?;
-            let mut changes = Changes::new();
+            let mut changes = Changes::new(model);
 
             let changes = events
                 .filter_map(move |event| {
@@ -174,7 +191,11 @@ impl DeviceOps for Headphones {
     }
 }
 
-fn setting_id(property: &PropertyInfo) -> Result<SettingId, Error> {
-    property.id.parse().map_err(|_| Error::UnknownProperty(property.id.clone()))
+impl Headphones {
+    /// The property of the vendor crate for a property of the description.
+    async fn property(&self, property: &PropertyInfo) -> Result<Property, Error> {
+        let model = self.service.model().await?;
+        Property::from_id(&property.id, model).ok_or_else(|| Error::UnknownProperty(property.id.clone()))
+    }
 }
 

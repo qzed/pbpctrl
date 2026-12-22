@@ -52,7 +52,6 @@ async fn listen(device: &Device) -> Result<()> {
                     .collect();
                 println!("battery: {}", levels.join(", "));
             },
-            Change::Other { label, value } => println!("{label}: {value}"),
         }
     }
 
