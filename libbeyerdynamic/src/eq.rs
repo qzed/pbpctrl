@@ -37,8 +37,11 @@ pub(crate) mod cmd {
     pub const SET_GAINS: u8 = 0x06;
 }
 
-/// Gain range offered by the app, in dB. The app uses steps of 0.5 dB.
+/// Gain range offered by the app, in dB, see [`GAIN_STEP`].
 pub const GAIN_RANGE: std::ops::RangeInclusive<f32> = -6.0..=6.0;
+
+/// Steps of the gains offered by the app, in dB.
+pub const GAIN_STEP: f32 = 0.5;
 
 /// Units of gain and Q values per dB and per 1, respectively, on the AVENTHO
 /// 300.
