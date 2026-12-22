@@ -74,7 +74,7 @@ fn push_pairs(pairs: &mut Vec<String>, prefix: &str, fields: &[FieldInfo], recor
         match (field.map(|f| &f.kind), v) {
             (Some(ValueKind::Record(inner)), Value::Record(r)) => push_pairs(pairs, &format!("{prefix}{id}."), inner, r),
             (None, Value::Record(r)) => push_pairs(pairs, &format!("{prefix}{id}."), &[], r),
-            (Some(kind), v) => pairs.push(format!("{prefix}{id}={}", kind.format(v))),
+            (Some(kind), v) => pairs.push(format!("{prefix}{id}={}", show(kind, v))),
             (None, v) => pairs.push(format!("{prefix}{id}={v}")),
         }
     }
@@ -142,6 +142,15 @@ pub fn battery_level(level: &BatteryLevel) -> String {
     }
 
     text
+}
+
+/// Text form of a value: numbers rounded and with their unit, e.g. `0.2%`,
+/// and other values in the form "set" takes, e.g. choices by name.
+pub fn show(kind: &ValueKind, value: &Value) -> String {
+    match kind {
+        ValueKind::Int { .. } | ValueKind::Float { .. } => kind.label(value),
+        _ => kind.format(value),
+    }
 }
 
 /// Text form of battery levels on one line, e.g. `left 64%, charging;
@@ -255,6 +264,15 @@ mod test {
                 description: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn test_show() {
+        let percent = ValueKind::Float { min: Some(0.0), max: None, step: None, unit: Some(Unit::Percent) };
+        assert_eq!(show(&percent, &Value::Float(0.20403824746608734)), "0.2%");
+
+        let choice = ValueKind::Choice(choices());
+        assert_eq!(show(&choice, &Value::Choice(1)), "anc");
     }
 
     #[test]

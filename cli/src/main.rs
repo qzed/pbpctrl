@@ -443,7 +443,7 @@ async fn cmd_properties(ctx: &Ctx, device: &Device, kind: Kind, group: Option<St
             .filter(|(p, _)| p.group.as_ref() == id)
             .map(|(property, value)| {
                 let value = match value {
-                    Some(Ok(value)) => property.format(value),
+                    Some(Ok(value)) => output::show(&property.kind, value),
                     Some(Err(Error::Unsupported | Error::Unavailable)) => "unavailable".into(),
                     Some(Err(err)) => format!("error: {err}"),
                     None => "reported only".into(),
@@ -555,9 +555,10 @@ async fn cmd_describe(ctx: &Ctx, device: &Device, id: &str) -> Result<()> {
     // Choices with their labels and descriptions.
     if let Some(ValueKind::Choice(choices) | ValueKind::Flags { choices, .. }) = property.as_ref().map(|p| &p.kind) {
         print_line("")?;
+        let width = choices.iter().map(|c| c.name.as_str().len()).max().unwrap_or(0);
         for choice in choices {
             let text = choice.description.as_ref().map(|d| format!(": {d}")).unwrap_or_default();
-            print_line(format!("  {:<24} {}{text}", choice.name, choice.label))?;
+            print_line(format!("  {:<width$}  {}{text}", choice.name.as_str(), choice.label))?;
         }
     }
 
@@ -591,7 +592,7 @@ async fn cmd_get(ctx: &Ctx, device: &Device, ids: &[String]) -> Result<()> {
         let property = description.property(id).expect("value was read");
 
         out.insert(id.to_string(), output::value(&property.kind, &value));
-        lines.push((id.to_string(), property.format(&value)));
+        lines.push((id.to_string(), output::show(&property.kind, &value)));
     }
 
     if ctx.json {
@@ -663,7 +664,7 @@ async fn cmd_cycle(ctx: &Ctx, device: &Device, id: &str, reverse: bool) -> Resul
     if ctx.json {
         print_line(json!({ id.to_string(): output::value(&property.kind, &next) }))
     } else {
-        print_line(property.format(&next))
+        print_line(output::show(&property.kind, &next))
     }
 }
 
@@ -1070,7 +1071,7 @@ impl Printed {
             print_line(format!("battery: {}", output::battery_line(&battery)))?;
         }
         for (property, value) in changed {
-            let value = value.map(|v| property.format(&v)).unwrap_or_else(|| "unknown".into());
+            let value = value.map(|v| output::show(&property.kind, &v)).unwrap_or_else(|| "unknown".into());
             print_line(format!("{}: {value}", property.id))?;
         }
 
