@@ -615,6 +615,9 @@ struct SubscriptionState {
     pending: VecDeque<Event>,
     battery: Option<Battery>,
     states: Vec<StateValue>,
+
+    /// The buds report each change of a setting twice.
+    settings: Vec<SettingValue>,
 }
 
 impl Subscriptions {
@@ -668,6 +671,17 @@ impl SubscriptionState {
         }
     }
 
+    /// Report a setting unless it repeats the last report.
+    fn on_setting(&mut self, value: SettingValue) {
+        match self.settings.iter_mut().find(|s| s.id() == value.id()) {
+            Some(last) if *last == value => return,
+            Some(last) => *last = value,
+            None => self.settings.push(value),
+        }
+
+        self.pending.push_back(Event::Setting(value));
+    }
+
     /// Report a state if it has changed.
     fn on_state(&mut self, value: StateValue) {
         match self.states.iter_mut().find(|s| s.id() == value.id()) {
@@ -688,13 +702,13 @@ impl SubscriptionState {
 
                 for id in SettingId::for_raw(value.id()) {
                     if let Some(value) = id.decode(&value) {
-                        self.pending.push_back(Event::Setting(value));
+                        self.on_setting(value);
                     }
                 }
             },
             Some(settings_rsp::ValueOneof::TransientState(state)) => {
                 if let Some(TransientState::BedtimeMode(on)) = state.value_oneof.map(TransientState::from) {
-                    self.pending.push_back(Event::Setting(SettingValue::BedtimeModeActive(on)));
+                    self.on_setting(SettingValue::BedtimeModeActive(on));
                 }
             },
             None => {},
