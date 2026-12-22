@@ -7,11 +7,11 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
 
-use beyerdynamic::settings::{SettingId, Values};
+use beyerdynamic::settings::{Group, SettingId, Values};
 use beyerdynamic::Transport;
 
 use crate::backend::{Connection, DeviceOps};
-use crate::description::{Description, Features, FormFactor, Model};
+use crate::description::{Description, Features, FormFactor, GroupInfo, Model};
 use crate::eq::{frequency_label, EqBand, EqBandInfo, EqualizerInfo};
 use crate::event::Event;
 use crate::info::{Battery, BatteryLevel, Details, Part};
@@ -71,13 +71,13 @@ impl DeviceOps for Headphones {
             let model = self.service.model().await.map_err(error)?;
             let supported = self.service.supported_settings().await.map_err(error)?;
 
-            let settings = supported.into_iter()
+            let settings: Vec<_> = supported.into_iter()
                 .map(|id| SettingInfo {
                     id: id.name().into(),
                     label: id.label().into(),
                     description: Some(id.description().into()),
                     category: Category::Setting,
-                    group: None,
+                    group: Some(id.group().name().into()),
                     kind: kind(id.values(model)),
                     disconnects: id.disconnects(model),
                     advanced: false,
@@ -106,10 +106,10 @@ impl DeviceOps for Headphones {
                     }),
                     events: true,
                 },
+                groups: groups(&settings),
                 settings,
                 actions: Vec::new(),
                 monitors: Vec::new(),
-                groups: Vec::new(),
             })
         }.boxed()
     }
@@ -290,6 +290,14 @@ fn optional<T>(result: Result<T, beyerdynamic::Error>) -> Result<Option<T>, Erro
 
 fn setting_id(setting: &SettingInfo) -> Result<SettingId, Error> {
     setting.id.parse().map_err(|_| Error::UnknownSetting(setting.id.clone()))
+}
+
+/// Groups used by the given settings, in the order of the vendor crate.
+fn groups(settings: &[SettingInfo]) -> Vec<GroupInfo> {
+    Group::ALL.iter()
+        .filter(|group| settings.iter().any(|s| s.group.as_deref() == Some(group.name())))
+        .map(|group| GroupInfo { id: group.name().into(), label: group.label().into(), description: None })
+        .collect()
 }
 
 fn kind(values: Values) -> ValueKind {
