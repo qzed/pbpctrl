@@ -13,6 +13,7 @@ bytes = "1.10.1"
 futures = "0.3.32"
 gaia = { path = "../libgaia" }
 num_enum = "0.7.3"
+rfcomm = { path = "../librfcomm" }
 tokio = { version = "1.44.2", features = ["sync", "time"] }
 tokio-util = { version = "0.7.14", features = ["codec"] }
 tracing = "0.1.41"
@@ -20,6 +21,5 @@ uuid = "1.16.0"
 
 [dev-dependencies]
 anyhow = "1.0.98"
-rfcomm = { path = "../librfcomm" }
 tokio = { version = "1.44.2", features = ["rt", "macros", "signal", "io-util", "time", "test-util"] }
 tracing-subscriber = "0.3.19"

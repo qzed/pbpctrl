@@ -19,6 +19,7 @@
 //! - [`service`]: High-level access to information, settings, and events.
 
 use gaia::VendorId;
+use tokio::io::{AsyncRead, AsyncWrite};
 use uuid::{uuid, Uuid};
 
 pub mod codec;
@@ -39,6 +40,36 @@ pub const VENDOR: VendorId = VendorId(0x2e50);
 
 /// The GAIA feature ID under which all commands are sent.
 pub const FEATURE: u8 = 0x11;
+
+
+/// Whether a device is supported, based on the information the system has
+/// about it, without connecting. See [`Transport::detect`].
+pub fn is_compatible(info: &rfcomm::DeviceInfo) -> bool {
+    Transport::detect(info).is_some()
+}
+
+/// GAIA client for a connection to a device.
+pub type Client<T> = gaia::Client<Link<T>>;
+
+/// Set up the protocol on a connection opened to the RFCOMM service of the
+/// given transport, see [`Transport::uuid`].
+///
+/// The returned client must be run, see [`gaia::Client::run`], for the
+/// service to work.
+pub fn connect<T>(io: T, transport: Transport) -> (Client<T>, Service)
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    let (link, race) = Link::new(io, transport.codec());
+    let client = gaia::Client::new(link);
+
+    let service = match transport {
+        Transport::Spp => Service::new(client.handle()).with_race(race),
+        Transport::Gaia => Service::new(client.handle()),
+    };
+
+    (client, service)
+}
 
 
 /// Transport used to communicate with the device.
@@ -73,13 +104,50 @@ impl Transport {
         }
     }
 
-    /// Select the transport based on the services advertised by a device.
-    pub fn detect(services: &[Uuid]) -> Option<Transport> {
-        Self::ALL.into_iter().find(|t| services.contains(&t.uuid()))
+    /// Select the transport based on the information the system has about a
+    /// device, without connecting.
+    ///
+    /// The service UUIDs are specific to beyerdynamic. However, the AMIRON
+    /// 300 also has a separate Bluetooth LE identity, which advertises the
+    /// same UUID as GATT service, but cannot be used for RFCOMM. As only
+    /// Bluetooth Classic devices have a device class, this is used to tell
+    /// them apart.
+    pub fn detect(info: &rfcomm::DeviceInfo) -> Option<Transport> {
+        info.class?;
+
+        Self::ALL.into_iter().find(|t| info.services.contains(&t.uuid()))
     }
 
     /// Create a codec for this transport.
     pub fn codec(&self) -> Codec {
         Codec::new(self.version())
+    }
+}
+
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_compatible() {
+        let other = uuid!("0000110b-0000-1000-8000-00805f9b34fb");
+
+        let info = |class: Option<u32>, services: &[Uuid]| {
+            let mut info = rfcomm::DeviceInfo::default();
+            info.class = class;
+            info.services = services.to_vec();
+            info
+        };
+
+        assert!(is_compatible(&info(Some(0x240404), &[other, Transport::Spp.uuid()])));
+        assert!(is_compatible(&info(Some(0x2c4404), &[Transport::Gaia.uuid()])));
+        assert!(!is_compatible(&info(Some(0x240404), &[other])));
+
+        // Bluetooth LE identity of the AMIRON 300.
+        assert!(!is_compatible(&info(None, &[other, Transport::Spp.uuid()])));
+
+        let both = info(Some(0x240404), &[Transport::Gaia.uuid(), Transport::Spp.uuid()]);
+        assert_eq!(Transport::detect(&both), Some(Transport::Spp));
     }
 }

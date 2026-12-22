@@ -23,7 +23,7 @@ pub async fn connect(address: &str) -> Result<(Client<Link<Stream>>, race::Handl
     println!("  address:   {}", dev.address());
     println!("  connected: {}", info.connected);
 
-    let transport = Transport::detect(&info.services)
+    let transport = Transport::detect(&info)
         .context("device does not advertise a supported service")?;
 
     println!("  transport: {transport:?}");
