@@ -29,10 +29,10 @@ mod cmd {
 
 /// Time after writing the ANC mode during which it must not be read.
 ///
-/// Switching takes two to three seconds. Reading the mode within about one
-/// second after writing it cancels the switch, and reading it before the
-/// switch has completed returns the previous mode.
-pub const ANC_MODE_SETTLE_TIME: Duration = Duration::from_secs(3);
+/// On the AMIRON 300, reading the mode returns the new one about 2.3 seconds
+/// after the write has been acknowledged, and the previous one before that.
+/// Reading it within the first 0.7 to 1 second cancels the switch.
+pub const ANC_MODE_SETTLE_TIME: Duration = Duration::from_millis(2500);
 
 
 /// Error returned by [`Service`] operations.
