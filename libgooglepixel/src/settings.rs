@@ -168,8 +168,8 @@ impl SettingId {
         match self {
             Self::AncMode => "anc-mode",
             Self::AncGestureLoop => "anc-gesture-loop",
-            Self::HoldLeft => "hold-left",
-            Self::HoldRight => "hold-right",
+            Self::HoldLeft => "touch-left-long-press",
+            Self::HoldRight => "touch-right-long-press",
             Self::Gestures => "gestures",
             Self::HeadGestures => "head-gestures",
             Self::TapToMute => "tap-to-mute",
@@ -366,8 +366,8 @@ impl SettingId {
         match self {
             Self::AncMode => "Noise control",
             Self::AncGestureLoop => "Noise control gesture",
-            Self::HoldLeft => "Touch and hold: left",
-            Self::HoldRight => "Touch and hold: right",
+            Self::HoldLeft => "Left: Touch and hold",
+            Self::HoldRight => "Right: Touch and hold",
             Self::Gestures => "Touch controls",
             Self::HeadGestures => "Head gestures",
             Self::TapToMute => "Tap to mute",
