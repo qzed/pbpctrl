@@ -23,5 +23,5 @@ uuid = "1.16.0"
 anyhow = "1.0.98"
 beyerdynamic = { path = "../libbeyerdynamic" }
 googlepixel = { path = "../libgooglepixel" }
-tokio = { version = "1.44.2", features = ["macros", "rt", "time"] }
+tokio = { version = "1.44.2", features = ["macros", "rt", "signal", "time"] }
 tracing-subscriber = "0.3.19"

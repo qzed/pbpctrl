@@ -3,10 +3,13 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use futures::stream::BoxStream;
 use tokio::sync::OnceCell;
 
 use crate::backend::DeviceOps;
 use crate::description::Description;
+use crate::eq::EqBand;
+use crate::event::Event;
 use crate::info::{Battery, Details};
 use crate::settings::{SettingInfo, Value};
 use crate::Error;
@@ -101,6 +104,57 @@ impl Device {
     /// [`Features::details`]: crate::Features::details
     pub async fn details(&self) -> Result<Details, Error> {
         self.inner.ops.details().await
+    }
+
+    /// Bands of the stored custom EQ, with their gains. Fails with
+    /// [`Error::Unsupported`] if the device has no custom EQ, see
+    /// [`Features::equalizer`].
+    ///
+    /// [`Features::equalizer`]: crate::Features::equalizer
+    pub async fn equalizer(&self) -> Result<Vec<EqBand>, Error> {
+        self.inner.ops.equalizer().await
+    }
+
+    /// Store the gains of the custom EQ, one for each band of
+    /// [`Device::equalizer`], and select it where needed. Only accepts gains
+    /// offered by the vendor, see [`EqualizerInfo`]. Fails with
+    /// [`Error::InvalidValue`] otherwise.
+    ///
+    /// [`EqualizerInfo`]: crate::EqualizerInfo
+    pub async fn set_equalizer(&self, gains: &[f32]) -> Result<(), Error> {
+        self.check_gains(gains).await?;
+        self.inner.ops.set_equalizer(gains).await
+    }
+
+    /// Apply gains of the custom EQ without storing them, e.g. while the
+    /// user moves a slider. Only available if
+    /// [`EqualizerInfo::preview`] is set. The vendor crate may have further
+    /// requirements, e.g. that the custom EQ is selected.
+    ///
+    /// [`EqualizerInfo::preview`]: crate::EqualizerInfo::preview
+    pub async fn preview_equalizer(&self, gains: &[f32]) -> Result<(), Error> {
+        self.check_gains(gains).await?;
+        self.inner.ops.preview_equalizer(gains).await
+    }
+
+    async fn check_gains(&self, gains: &[f32]) -> Result<(), Error> {
+        let description = self.describe().await?;
+        let info = description.features.equalizer.ok_or(Error::Unsupported)?;
+
+        if gains.iter().all(|g| info.contains(*g)) {
+            Ok(())
+        } else {
+            Err(Error::InvalidValue)
+        }
+    }
+
+    /// Changes reported by the device, e.g. setting changes and battery
+    /// levels. Ends when the device stops reporting, usually because the
+    /// connection has been lost: the [`Driver`](crate::Driver) then tells
+    /// why. Each call creates a separate stream.
+    pub async fn events(&self) -> Result<BoxStream<'static, Event>, Error> {
+        let description = self.describe().await?;
+        self.inner.ops.events(description).await
     }
 
     /// Change a setting to a value that is not necessarily offered by the

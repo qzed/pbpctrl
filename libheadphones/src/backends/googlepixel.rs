@@ -1,14 +1,18 @@
 //! Backend for Google Pixel Buds.
 
 use std::any::Any;
+use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use futures::FutureExt;
+use futures::stream::BoxStream;
+use futures::{FutureExt, StreamExt};
 
 use googlepixel::settings::{SettingId, Values};
 
 use crate::backend::{Connection, DeviceOps};
 use crate::description::{Description, Features, FormFactor, Model};
+use crate::eq::{EqBand, EqualizerInfo};
+use crate::event::Event;
 use crate::info::{Battery, BatteryLevel, ChargingState, Details, Part};
 use crate::settings::{Choice, SettingInfo, Value, ValueKind};
 use crate::{Backend, Device, Driver, Error};
@@ -82,7 +86,17 @@ impl DeviceOps for PixelBuds {
                     model => Model::Known(model.to_string()),
                 },
                 form_factor: Some(FormFactor::Earbuds),
-                features: Features { battery: true, details: true },
+                features: Features {
+                    battery: true,
+                    details: true,
+                    equalizer: Some(EqualizerInfo {
+                        min: *googlepixel::types::EQ_GAIN_RANGE.start(),
+                        max: *googlepixel::types::EQ_GAIN_RANGE.end(),
+                        step: None,
+                        preview: false,
+                    }),
+                    events: true,
+                },
                 settings,
             })
         }.boxed()
@@ -110,30 +124,7 @@ impl DeviceOps for PixelBuds {
     fn battery(&self) -> BoxFuture<'_, Result<Battery, Error>> {
         async move {
             let battery = self.service.battery().await.map_err(error)?;
-
-            let level = |part, level: Option<googlepixel::types::BatteryLevel>| {
-                use googlepixel::types::ChargingState as C;
-
-                BatteryLevel {
-                    part,
-                    percent: level.map(|l| l.percent),
-                    charging: level.and_then(|l| match l.charging {
-                        C::NotCharging => Some(ChargingState::NotCharging),
-                        C::Charging => Some(ChargingState::Charging),
-                        C::ChargingWireless => Some(ChargingState::ChargingWirelessly),
-                        C::Unknown => None,
-                    }),
-                    remaining: None,
-                }
-            };
-
-            let levels = vec![
-                level(Part::Left, battery.left),
-                level(Part::Right, battery.right),
-                level(Part::Case, battery.case),
-            ];
-
-            Ok(Battery { levels })
+            Ok(convert_battery(&battery))
         }.boxed()
     }
 
@@ -173,6 +164,89 @@ impl DeviceOps for PixelBuds {
             Ok(details)
         }.boxed()
     }
+
+    fn equalizer(&self) -> BoxFuture<'_, Result<Vec<EqBand>, Error>> {
+        async move {
+            let bands = self.service.custom_eq().await.map_err(error)?;
+
+            let bands = bands.into_iter()
+                .map(|band| EqBand { label: band.name.into(), frequency: None, gain: band.gain })
+                .collect();
+
+            Ok(bands)
+        }.boxed()
+    }
+
+    fn set_equalizer<'a>(&'a self, gains: &'a [f32]) -> BoxFuture<'a, Result<(), Error>> {
+        async move {
+            self.service.set_custom_eq(gains).await.map_err(error)
+        }.boxed()
+    }
+
+    fn events(&self, description: Arc<Description>) -> BoxFuture<'_, Result<BoxStream<'static, Event>, Error>> {
+        async move {
+            let events = self.service.events().map_err(error)?;
+
+            let events = events
+                // Errors mean that the buds stopped reporting, see the driver.
+                .scan((), |_, event| {
+                    let event = event.inspect_err(|err| tracing::debug!("events ended: {err}")).ok();
+                    std::future::ready(event)
+                })
+                .filter_map(move |event| std::future::ready(convert_event(&description, event)));
+
+            Ok(events.boxed())
+        }.boxed()
+    }
+}
+
+fn convert_event(description: &Description, event: googlepixel::Event) -> Option<Event> {
+    use googlepixel::Event as E;
+
+    let event = match event {
+        E::Setting(value) => {
+            let setting = description.setting(value.id().name())?;
+            let value = setting.kind.from_number(value.to_number()).ok()?;
+            Event::Setting { id: setting.id.clone(), value }
+        },
+        E::Battery(battery) => Event::Battery(convert_battery(&battery)),
+        E::Placement(placement) => Event::Placement {
+            left_in_case: placement.left_in_case,
+            right_in_case: placement.right_in_case,
+        },
+        E::LowLatencyMode(on) => Event::Other {
+            label: "Low latency mode".into(),
+            value: if on { "on" } else { "off" }.into(),
+        },
+    };
+
+    Some(event)
+}
+
+fn convert_battery(battery: &googlepixel::types::Battery) -> Battery {
+    let level = |part, level: Option<googlepixel::types::BatteryLevel>| {
+        use googlepixel::types::ChargingState as C;
+
+        BatteryLevel {
+            part,
+            percent: level.map(|l| l.percent),
+            charging: level.and_then(|l| match l.charging {
+                C::NotCharging => Some(ChargingState::NotCharging),
+                C::Charging => Some(ChargingState::Charging),
+                C::ChargingWireless => Some(ChargingState::ChargingWirelessly),
+                C::Unknown => None,
+            }),
+            remaining: None,
+        }
+    };
+
+    let levels = vec![
+        level(Part::Left, battery.left),
+        level(Part::Right, battery.right),
+        level(Part::Case, battery.case),
+    ];
+
+    Battery { levels }
 }
 
 fn setting_id(setting: &SettingInfo) -> Result<SettingId, Error> {
@@ -205,5 +279,46 @@ fn error(err: googlepixel::Error) -> Error {
         googlepixel::Error::Unsupported => Error::Unsupported,
         googlepixel::Error::InvalidValue => Error::InvalidValue,
         err => Error::backend(err),
+    }
+}
+
+
+#[cfg(test)]
+mod test {
+    use googlepixel::settings::SettingValue;
+    use googlepixel::maestro::service::settings::AncState;
+
+    use super::*;
+
+    #[test]
+    fn test_convert_event() {
+        let setting = |id: SettingId| SettingInfo {
+            id: id.name().into(),
+            label: id.label().into(),
+            description: None,
+            kind: kind(id.values(googlepixel::Model::PixelBudsPro2)),
+            disconnects: false,
+            advanced: false,
+        };
+
+        let description = Description {
+            vendor: "Google".into(),
+            model: crate::Model::Known("Pixel Buds Pro 2".into()),
+            form_factor: Some(FormFactor::Earbuds),
+            features: Features::default(),
+            settings: vec![setting(SettingId::AncMode), setting(SettingId::Mono)],
+        };
+
+        let event = googlepixel::Event::Setting(SettingValue::AncMode(AncState::Aware));
+        let expected = Event::Setting { id: "anc-mode".into(), value: Value::Choice(3) };
+        assert_eq!(convert_event(&description, event), Some(expected));
+
+        let event = googlepixel::Event::Setting(SettingValue::Mono(true));
+        let expected = Event::Setting { id: "mono".into(), value: Value::Bool(true) };
+        assert_eq!(convert_event(&description, event), Some(expected));
+
+        // Settings not in the description are not reported.
+        let event = googlepixel::Event::Setting(SettingValue::CaseSounds(true));
+        assert_eq!(convert_event(&description, event), None);
     }
 }

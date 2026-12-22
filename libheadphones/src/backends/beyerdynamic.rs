@@ -1,15 +1,19 @@
 //! Backend for beyerdynamic headphones.
 
 use std::any::Any;
+use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use futures::FutureExt;
+use futures::stream::BoxStream;
+use futures::{FutureExt, StreamExt};
 
 use beyerdynamic::settings::{SettingId, Values};
 use beyerdynamic::Transport;
 
 use crate::backend::{Connection, DeviceOps};
 use crate::description::{Description, Features, FormFactor, Model};
+use crate::eq::{frequency_label, EqBand, EqualizerInfo};
+use crate::event::Event;
 use crate::info::{Battery, BatteryLevel, Details, Part};
 use crate::settings::{Choice, SettingInfo, Value, ValueKind};
 use crate::{Backend, Device, Driver, Error};
@@ -88,7 +92,17 @@ impl DeviceOps for Headphones {
                     model => Model::Known(model.to_string()),
                 },
                 form_factor,
-                features: Features { battery: true, details: true },
+                features: Features {
+                    battery: true,
+                    details: true,
+                    equalizer: model.has_custom_eq().then(|| EqualizerInfo {
+                        min: *beyerdynamic::eq::GAIN_RANGE.start(),
+                        max: *beyerdynamic::eq::GAIN_RANGE.end(),
+                        step: Some(beyerdynamic::eq::GAIN_STEP),
+                        preview: model.can_preview_custom_eq(),
+                    }),
+                    events: true,
+                },
                 settings,
             })
         }.boxed()
@@ -114,38 +128,11 @@ impl DeviceOps for Headphones {
     }
 
     fn battery(&self) -> BoxFuture<'_, Result<Battery, Error>> {
-        use beyerdynamic::types::{Battery as B, RemainingTime as R};
-
         async move {
             let battery = self.service.battery().await.map_err(error)?;
             let remaining = optional(self.service.remaining_time().await)?;
 
-            let level = |part, percent, remaining| BatteryLevel { part, percent, charging: None, remaining };
-
-            let levels = match battery {
-                B::Headset { level: percent } => {
-                    let remaining = match remaining {
-                        Some(R::Headset { time }) => Some(time),
-                        _ => None,
-                    };
-
-                    vec![level(Part::Device, Some(percent), remaining)]
-                },
-                B::Earbuds { left, right, case } => {
-                    let (left_time, right_time) = match remaining {
-                        Some(R::Earbuds { left, right }) => (left, right),
-                        _ => (None, None),
-                    };
-
-                    vec![
-                        level(Part::Left, left, left_time),
-                        level(Part::Right, right, right_time),
-                        level(Part::Case, case, None),
-                    ]
-                },
-            };
-
-            Ok(Battery { levels })
+            Ok(convert_battery(battery, remaining))
         }.boxed()
     }
 
@@ -180,6 +167,110 @@ impl DeviceOps for Headphones {
             Ok(details)
         }.boxed()
     }
+
+    fn equalizer(&self) -> BoxFuture<'_, Result<Vec<EqBand>, Error>> {
+        async move {
+            let bands = self.service.custom_eq().await.map_err(error)?;
+
+            let bands = bands.into_iter()
+                .map(|band| EqBand {
+                    label: frequency_label(band.frequency),
+                    frequency: Some(band.frequency),
+                    gain: band.gain,
+                })
+                .collect();
+
+            Ok(bands)
+        }.boxed()
+    }
+
+    fn set_equalizer<'a>(&'a self, gains: &'a [f32]) -> BoxFuture<'a, Result<(), Error>> {
+        async move {
+            self.service.set_custom_eq(gains).await.map_err(error)
+        }.boxed()
+    }
+
+    fn preview_equalizer<'a>(&'a self, gains: &'a [f32]) -> BoxFuture<'a, Result<(), Error>> {
+        async move {
+            self.service.preview_custom_eq(gains).await.map_err(error)
+        }.boxed()
+    }
+
+    fn events(&self, description: Arc<Description>) -> BoxFuture<'_, Result<BoxStream<'static, Event>, Error>> {
+        async move {
+            let events = self.service.events().await.map_err(error)?;
+
+            // Battery levels and remaining times are reported separately.
+            let mut battery = None;
+            let mut remaining = None;
+
+            let events = events.filter_map(move |event| {
+                use beyerdynamic::Event as E;
+
+                let event = match event {
+                    E::Battery(value) => {
+                        battery = Some(value);
+                        Some(Event::Battery(convert_battery(value, remaining)))
+                    },
+                    E::RemainingTime(value) => {
+                        remaining = Some(value);
+                        battery.map(|battery| Event::Battery(convert_battery(battery, remaining)))
+                    },
+                    E::Setting(value) => description.setting(value.id().name()).and_then(|setting| {
+                        let value = setting.kind.from_number(value.to_number()).ok()?;
+                        Some(Event::Setting { id: setting.id.clone(), value })
+                    }),
+                    E::AdaptiveAncLevel(level) => Some(Event::Other {
+                        label: "Adaptive noise cancelling level".into(),
+                        value: level.to_string(),
+                    }),
+                    E::PlayStatus(status) => Some(Event::Other {
+                        label: "Playback".into(),
+                        value: status.to_string(),
+                    }),
+                    E::Unknown { .. } => None,
+                };
+
+                std::future::ready(event)
+            });
+
+            Ok(events.boxed())
+        }.boxed()
+    }
+}
+
+fn convert_battery(
+    battery: beyerdynamic::types::Battery,
+    remaining: Option<beyerdynamic::types::RemainingTime>,
+) -> Battery {
+    use beyerdynamic::types::{Battery as B, RemainingTime as R};
+
+    let level = |part, percent, remaining| BatteryLevel { part, percent, charging: None, remaining };
+
+    let levels = match battery {
+        B::Headset { level: percent } => {
+            let remaining = match remaining {
+                Some(R::Headset { time }) => Some(time),
+                _ => None,
+            };
+
+            vec![level(Part::Device, Some(percent), remaining)]
+        },
+        B::Earbuds { left, right, case } => {
+            let (left_time, right_time) = match remaining {
+                Some(R::Earbuds { left, right }) => (left, right),
+                _ => (None, None),
+            };
+
+            vec![
+                level(Part::Left, left, left_time),
+                level(Part::Right, right, right_time),
+                level(Part::Case, case, None),
+            ]
+        },
+    };
+
+    Battery { levels }
 }
 
 /// Treat information the device does not provide as missing.

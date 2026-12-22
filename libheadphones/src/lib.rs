@@ -11,11 +11,15 @@
 //! - [`description`]: What a device is and which settings it has.
 //! - [`settings`]: Generic setting model.
 //! - [`info`]: Battery levels and device details.
+//! - [`eq`]: Custom EQ.
+//! - [`event`]: Changes reported by a device.
 
 pub mod backend;
 pub mod backends;
 pub mod description;
 pub mod device;
+pub mod eq;
+pub mod event;
 pub mod info;
 pub mod registry;
 pub mod settings;
@@ -24,6 +28,8 @@ mod error;
 
 pub use backend::{Backend, Connection, DeviceOps, Driver};
 pub use description::{Description, Features, FormFactor, Model};
+pub use eq::{EqBand, EqualizerInfo};
+pub use event::Event;
 pub use info::{Battery, BatteryLevel, ChargingState, Details, Part};
 pub use device::Device;
 pub use error::Error;

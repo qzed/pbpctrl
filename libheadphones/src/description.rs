@@ -2,12 +2,13 @@
 
 use std::fmt;
 
+use crate::eq::EqualizerInfo;
 use crate::settings::SettingInfo;
 
 
 /// Description of a connected device, see
 /// [`Device::describe`](crate::Device::describe).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Description {
     /// Vendor, e.g. `Google`.
     pub vendor: String,
@@ -56,13 +57,19 @@ impl fmt::Display for Model {
 
 
 /// Features available for a device in addition to the settings.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Features {
     /// Battery levels, see [`Device::battery`](crate::Device::battery).
     pub battery: bool,
 
     /// Device details, see [`Device::details`](crate::Device::details).
     pub details: bool,
+
+    /// Custom EQ, see [`Device::equalizer`](crate::Device::equalizer).
+    pub equalizer: Option<EqualizerInfo>,
+
+    /// Reported changes, see [`Device::events`](crate::Device::events).
+    pub events: bool,
 }
 
 

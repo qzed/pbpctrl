@@ -2,10 +2,14 @@
 
 use std::any::Any;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use futures::future::BoxFuture;
+use futures::stream::BoxStream;
 
 use crate::description::Description;
+use crate::eq::EqBand;
+use crate::event::Event;
 use crate::info::{Battery, Details};
 use crate::settings::{SettingInfo, Value};
 use crate::{Device, Error};
@@ -71,6 +75,31 @@ pub trait DeviceOps: Send + Sync {
     /// Device details, see [`Device::details`]. Must be implemented if the
     /// description lists this feature.
     fn details(&self) -> BoxFuture<'_, Result<Details, Error>> {
+        Box::pin(async { Err(Error::Unsupported) })
+    }
+
+    /// Bands of the custom EQ, see [`Device::equalizer`]. Must be
+    /// implemented if the description lists this feature.
+    fn equalizer(&self) -> BoxFuture<'_, Result<Vec<EqBand>, Error>> {
+        Box::pin(async { Err(Error::Unsupported) })
+    }
+
+    /// Store gains of the custom EQ, see [`Device::set_equalizer`]. Must
+    /// reject gains that cannot be sent to the device, e.g. a wrong number.
+    fn set_equalizer<'a>(&'a self, _gains: &'a [f32]) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async { Err(Error::Unsupported) })
+    }
+
+    /// Apply gains of the custom EQ without storing them, see
+    /// [`Device::preview_equalizer`].
+    fn preview_equalizer<'a>(&'a self, _gains: &'a [f32]) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async { Err(Error::Unsupported) })
+    }
+
+    /// Changes reported by the device, see [`Device::events`]. Setting
+    /// changes are reported for the settings of the description, with values
+    /// of their kind.
+    fn events(&self, _description: Arc<Description>) -> BoxFuture<'_, Result<BoxStream<'static, Event>, Error>> {
         Box::pin(async { Err(Error::Unsupported) })
     }
 }
