@@ -1,72 +1,177 @@
+use clap::{Parser, Subcommand};
 use rfcomm::Address;
-use clap::{Parser, Subcommand, ValueEnum};
-
-use maestro::service::settings;
 
 
-/// Control Google Pixel Buds Pro from the command line
+/// Control headphones and earbuds from the command line
+///
+/// Supports Google Pixel Buds and beyerdynamic AMIRON 300 and AVENTHO 300.
+/// Settings, actions, and monitors are named by their IDs, e.g. anc-mode. Use
+/// "settings", "status", and "actions" to list those of a device, and
+/// "describe" for details and the values they take.
 #[derive(Debug, Parser)]
-#[command(author, version, about, long_about = None)]
+#[command(author, version, about)]
 pub struct Args {
-    /// Device to use (search for compatible device if unspecified)
-    #[arg(short, long, global=true)]
+    /// Device to use (first connected supported device if unspecified)
+    #[arg(short, long, global = true)]
     pub device: Option<Address>,
 
     /// Print output and errors as JSON
     ///
-    /// Prints a single object, or one object per line for each event when using
-    /// "monitor". Errors are printed as object with an "error" field. Commands
-    /// without output do not print anything if successful. All other messages
-    /// are printed to stderr.
-    #[arg(long, global=true)]
+    /// Prints a single object, or one object per line for each change or
+    /// record when using "monitor". Errors are printed as object with an
+    /// "error" field. Commands without output do not print anything if
+    /// successful. All other messages are printed to stderr.
+    #[arg(long, global = true)]
     pub json: bool,
 
     #[command(subcommand)]
-    pub command: Command
+    pub command: Command,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Show device information
-    Show {
-        #[command(subcommand)]
-        command: ShowCommand
+    /// List paired supported devices
+    Devices,
+
+    /// Show the vendor, model, name, firmware versions, and serial numbers
+    Info,
+
+    /// Show battery levels
+    Battery,
+
+    /// List settings and their values
+    Settings {
+        /// Only list the settings of this group, e.g. noise-control
+        group: Option<String>,
+
+        /// Include advanced settings, e.g. for debugging
+        #[arg(short, long)]
+        all: bool,
     },
 
-    /// Read settings value
+    /// Show battery levels and the current state of the device
+    ///
+    /// Lists the values that are reported by the device and cannot be
+    /// changed, e.g. whether the buds are in the case.
+    Status {
+        /// Only list the values of this group, e.g. hearing
+        group: Option<String>,
+
+        /// Include advanced values, e.g. for debugging
+        #[arg(short, long)]
+        all: bool,
+    },
+
+    /// Show what a setting, value, action, or monitor is, and the values it
+    /// takes
+    Describe {
+        /// ID of the setting, value, action, or monitor, e.g. anc-mode
+        id: String,
+    },
+
+    /// Read settings or values
     Get {
-        #[command(subcommand)]
-        setting: GetSetting
+        /// IDs of the settings or values, e.g. anc-mode
+        #[arg(required = true)]
+        ids: Vec<String>,
     },
 
-    /// Write settings value
+    /// Change a setting
+    ///
+    /// Only accepts values offered by the vendor, see "describe". Use --force
+    /// to send others, e.g. levels the vendor app does not offer.
     Set {
-        #[command(subcommand)]
-        setting: SetSetting
+        /// ID of the setting, e.g. anc-mode
+        id: String,
+
+        /// New value, e.g. "anc", "on", "3", or "anc,transparency" for
+        /// several choices
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+
+        /// Send values the vendor does not offer, at your own risk
+        #[arg(long)]
+        force: bool,
     },
 
-    /// Control which of the connected devices audio is played from
+    /// Switch a setting to its next value, e.g. for key bindings
+    ///
+    /// Steps through the offered choices of a setting in order, or turns a
+    /// switch on or off. Prints the new value.
+    Cycle {
+        /// ID of the setting, e.g. anc-mode
+        id: String,
+
+        /// Switch to the previous value instead
+        #[arg(short, long)]
+        reverse: bool,
+    },
+
+    /// Show or change the gains of the custom EQ
+    Eq {
+        /// New gains in dB, one for each band, from low to high frequencies
+        #[arg(allow_negative_numbers = true)]
+        gains: Vec<f32>,
+
+        /// Apply the gains without storing them, if the device supports it
+        #[arg(long, requires = "gains")]
+        preview: bool,
+    },
+
+    /// List actions and monitors
+    Actions,
+
+    /// Run an action, e.g. next-track
+    ///
+    /// Press Ctrl-C to stop long-running actions, which then restore the
+    /// normal operation of the device.
+    Run {
+        /// ID of the action
+        id: String,
+
+        /// Parameters, as <param>=<value>
+        params: Vec<String>,
+    },
+
+    /// Continuously print changes or records until stopped via Ctrl-C
+    ///
+    /// Without a monitor, prints the current values that the device reports
+    /// changes of, e.g. the noise control mode and battery levels, followed by
+    /// one line for each change. With --json, each line contains the full
+    /// state, with values being null until they are known.
+    ///
+    /// With a monitor, e.g. head-gestures, prints its records as they are
+    /// reported.
+    ///
+    /// Keeps the connection open and reconnects if it is lost.
+    Monitor {
+        /// ID of the monitor, see "actions"
+        id: Option<String>,
+
+        /// Parameters, as <param>=<value>
+        params: Vec<String>,
+    },
+
+    /// Show the volume and the sound exposure (Pixel Buds)
+    Hearing,
+
+    /// Control which of the connected devices audio is played from (Pixel
+    /// Buds)
     Source {
         #[command(subcommand)]
-        command: SourceCommand
+        command: SourceCommand,
     },
 
-    /// Run a test
+    /// Run a test (Pixel Buds)
     Test {
         #[command(subcommand)]
-        command: TestCommand
-    },
-
-    /// Continuously print events until stopped via Ctrl-C
-    Monitor {
-        #[command(subcommand)]
-        command: MonitorCommand
+        command: TestCommand,
     },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum SourceCommand {
-    /// Show whether audio is played from this or another connected device
+    /// Show whether audio is played from another connected device
     Show,
 
     /// Switch audio to this device
@@ -93,406 +198,4 @@ pub enum TestCommand {
         #[arg(long)]
         no_sound: bool,
     },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum MonitorCommand {
-    /// Print battery, placement, and noise-cancelling changes
-    ///
-    /// Prints the current values, followed by one line for each change. Keeps
-    /// the connection open and reconnects if it is lost. All other messages are
-    /// printed to stderr.
-    Runtime,
-
-    /// Print head gestures (nodding and shaking) as they are detected
-    ///
-    /// Put in both buds and nod or shake your head. This does not require any
-    /// incoming call or notification. The count increases with each consecutive
-    /// movement, with a full nod or shake (e.g., down and up) counting as two.
-    HeadGestures,
-
-    /// Print microphone mute changes made by tapping a bud during a call
-    ///
-    /// Prints "muted" or "unmuted" on each change, starting out as unmuted.
-    /// Requires the tap-to-mute setting to be enabled. All other messages are
-    /// printed to stderr.
-    ///
-    /// Note: The buds only report the tap and do not mute the microphone by
-    /// themselves. See the README for an example on how to do this. Only run
-    /// this command during calls.
-    MicMute,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum ShowCommand {
-    /// Show software information.
-    Software,
-
-    /// Show hardware information.
-    Hardware,
-
-    /// Show runtime information.
-    Runtime,
-
-    /// Show battery status.
-    Battery,
-
-    /// Show hearing wellness information (current volume and sound exposure).
-    Hearing,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum GetSetting {
-    /// Get automatic over-the-air update status
-    AutoOta,
-
-    /// Get on-head-detection state (enabled/disabled)
-    Ohd,
-
-    /// Get the flag indicating whether the out-of-box experience phase is
-    /// finished
-    OobeIsFinished,
-
-    /// Get gesture state (enabled/disabled)
-    Gestures,
-
-    /// Get diagnostics state (enabled/disabled)
-    Diagnostics,
-
-    /// Get out-of-box-experience mode state (enabled/disabled)
-    OobeMode,
-
-    /// Get hold-gesture action
-    GestureControl,
-
-    /// Get multipoint audio state (enabled/disabled)
-    Multipoint,
-
-    /// Get adaptive noise-cancelling gesture loop
-    AncGestureLoop,
-
-    /// Get adaptive noise-cancelling state
-    Anc,
-
-    /// Get volume-dependent EQ state (enabled/disabled)
-    VolumeEq,
-
-    /// Get 5-band EQ
-    Eq,
-
-    /// Get volume balance
-    Balance,
-
-    /// Get mono output state
-    Mono,
-
-    /// Get volume exposure notifications state (enabled/disabled)
-    VolumeExposureNotifications,
-
-    /// Get automatic transparency mode state (enabled/disabled)
-    SpeechDetection,
-
-    /// Get case sounds state (enabled/disabled)
-    CaseSounds,
-
-    /// Get bud return sound state (enabled/disabled)
-    BudReturnSound,
-
-    /// Get head gesture state (enabled/disabled)
-    HeadGestures,
-
-    /// Get Pixel Watch bedtime mode state (enabled/disabled)
-    BedtimeMode,
-
-    /// Get whether bedtime mode is currently active
-    BedtimeModeActive,
-
-    /// Get automatic noise-cancelling for live translate state
-    /// (enabled/disabled)
-    LiveTranslateAnc,
-
-    /// Get tap-to-mute state (enabled/disabled)
-    TapToMute,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum SetSetting {
-    /// Enable/disable automatic over-the-air updates
-    ///
-    /// Note: Updates are initiated by the Google Buds app on your phone. This
-    /// flag controls whether updates can be done automatically when the device
-    /// is not in use.
-    AutoOta {
-        /// Whether to enable or disable automatic over-the-air (OTA) updates
-        #[arg(action=clap::ArgAction::Set)]
-        value: bool,
-    },
-
-    /// Enable/disable on-head detection
-    Ohd {
-        /// Whether to enable or disable on-head detection
-        #[arg(action=clap::ArgAction::Set)]
-        value: bool,
-    },
-
-    /// Set the flag indicating whether the out-of-box experience phase is
-    /// finished
-    ///
-    /// Note: You normally do not want to change this flag. It is used to
-    /// indicate whether the out-of-box experience (OOBE) phase has been
-    /// concluded, i.e., the setup wizard has been run and the device has been
-    /// set up.
-    OobeIsFinished {
-        /// Whether the OOBE setup has been finished
-        #[arg(action=clap::ArgAction::Set)]
-        value: bool,
-    },
-
-    /// Enable/disable gestures
-    Gestures {
-        /// Whether to enable or disable gestures
-        #[arg(action=clap::ArgAction::Set)]
-        value: bool,
-    },
-
-    /// Enable/disable diagnostics
-    ///
-    /// Note: This will also cause the Google Buds app on your phone to send
-    /// diagnostics data to Google.
-    Diagnostics {
-        /// Whether to enable or disable diagnostics
-        #[arg(action=clap::ArgAction::Set)]
-        value: bool,
-    },
-
-    /// Enable/disable out-of-box-experience mode
-    ///
-    /// Note: You normally do not want to enable this mode. It is used to
-    /// intercept and block touch gestures during the setup wizard.
-    OobeMode {
-        /// Whether to enable or disable the out-of-box experience mode
-        #[arg(action=clap::ArgAction::Set)]
-        value: bool,
-    },
-
-    /// Set hold-gesture action
-    GestureControl {
-        /// Left gesture action
-        #[arg(value_enum)]
-        left: HoldGestureAction,
-
-        /// Right gesture action
-        #[arg(value_enum)]
-        right: HoldGestureAction,
-    },
-
-    /// Enable/disable multipoint audio
-    Multipoint {
-        /// Whether to enable or disable multipoint audio
-        #[arg(action=clap::ArgAction::Set)]
-        value: bool,
-    },
-
-    /// Set adaptive noise-cancelling gesture loop
-    AncGestureLoop {
-        /// Enable 'off' mode in loop
-        #[arg(action=clap::ArgAction::Set)]
-        off: bool,
-
-        /// Enable 'active' mode in loop
-        #[arg(action=clap::ArgAction::Set)]
-        active: bool,
-
-        /// Enable 'aware' mode in loop
-        #[arg(action=clap::ArgAction::Set)]
-        aware: bool,
-
-        /// Enable 'adaptive' mode in loop
-        #[arg(action=clap::ArgAction::Set)]
-        adaptive: bool,
-    },
-
-    /// Set adaptive noise-cancelling state
-    Anc {
-        /// New ANC state or action to change state
-        #[arg(value_enum)]
-        value: AncState,
-    },
-
-    /// Enable/disable volume-dependent EQ
-    VolumeEq {
-        /// Whether to enable or disable volume-dependent EQ
-        #[arg(action=clap::ArgAction::Set)]
-        value: bool,
-    },
-
-    /// Set 5-band EQ
-    Eq {
-        /// Low-bass band (min: -6.0, max: 6.0)
-        #[arg(value_parser=parse_eq_value)]
-        low_bass: f32,
-
-        /// Bass band (min: -6.0, max: 6.0)
-        #[arg(value_parser=parse_eq_value)]
-        bass: f32,
-
-        /// Mid band (min: -6.0, max: 6.0)
-        #[arg(value_parser=parse_eq_value)]
-        mid: f32,
-
-        /// Treble band (min: -6.0, max: 6.0)
-        #[arg(value_parser=parse_eq_value)]
-        treble: f32,
-
-        /// Upper treble band (min: -6.0, max: 6.0)
-        #[arg(value_parser=parse_eq_value)]
-        upper_treble: f32,
-    },
-
-    /// Set volume balance
-    Balance {
-        /// Volume balance from -100 (left) to +100 (right)
-        #[arg(value_parser=parse_balance)]
-        value: i32,
-    },
-
-    /// Set mono output
-    Mono {
-        /// Whether to force mono output
-        #[arg(action=clap::ArgAction::Set)]
-        value: bool,
-    },
-
-    /// Enable/disable volume level exposure notifications
-    VolumeExposureNotifications {
-        /// Whether to enable or disable volume level exposure notifications
-        #[arg(action=clap::ArgAction::Set)]
-        value: bool,
-    },
-
-    /// Enable/disable automatic transparency mode via speech detection
-    SpeechDetection {
-        /// Whether to enable or disable the automatic transparency mode via speech detection
-        #[arg(action=clap::ArgAction::Set)]
-        value: bool,
-    },
-
-    /// Enable/disable case sounds
-    ///
-    /// Case sounds are played by the case for, e.g., charging status and
-    /// battery level.
-    CaseSounds {
-        /// Whether to enable or disable case sounds
-        #[arg(action=clap::ArgAction::Set)]
-        value: bool,
-    },
-
-    /// Enable/disable the bud return sound
-    ///
-    /// The bud return sound is played when a bud is put back into the case.
-    BudReturnSound {
-        /// Whether to enable or disable the bud return sound
-        #[arg(action=clap::ArgAction::Set)]
-        value: bool,
-    },
-
-    /// Enable/disable head gestures (Pixel Buds Pro 2 only)
-    ///
-    /// Head gestures allow you to, e.g., accept or reject calls by nodding or
-    /// shaking your head.
-    HeadGestures {
-        /// Whether to enable or disable head gestures
-        #[arg(action=clap::ArgAction::Set)]
-        value: bool,
-    },
-
-    /// Enable/disable Pixel Watch bedtime mode
-    ///
-    /// If enabled, touch controls, on-head detection, and low battery chimes
-    /// are disabled while bedtime mode is active on a connected Pixel Watch.
-    BedtimeMode {
-        /// Whether to enable or disable bedtime mode
-        #[arg(action=clap::ArgAction::Set)]
-        value: bool,
-    },
-
-    /// Enter/leave bedtime mode
-    ///
-    /// While active, touch controls, on-head detection, and low battery chimes
-    /// are disabled. This does not require a Pixel Watch.
-    BedtimeModeActive {
-        /// Whether to enter or leave bedtime mode
-        #[arg(action=clap::ArgAction::Set)]
-        value: bool,
-    },
-
-    /// Enable/disable automatic noise-cancelling for live translate
-    ///
-    /// If enabled, automatically switch to active noise-cancelling when the
-    /// conversation mode of live translate is active.
-    LiveTranslateAnc {
-        /// Whether to enable or disable automatic noise-cancelling
-        #[arg(action=clap::ArgAction::Set)]
-        value: bool,
-    },
-
-    /// Enable/disable tap-to-mute
-    ///
-    /// If enabled, a single tap on either bud mutes or unmutes the microphone
-    /// during a call. Note: This also needs to be supported by the connected
-    /// device and the app used for the call.
-    TapToMute {
-        /// Whether to enable or disable tap-to-mute
-        #[arg(action=clap::ArgAction::Set)]
-        value: bool,
-    },
-}
-
-#[derive(Debug, ValueEnum, Clone, Copy)]
-pub enum AncState {
-    Off,
-    Active,
-    Aware,
-    Adaptive,
-    CycleNext,
-    CyclePrev,
-}
-
-#[derive(Debug, ValueEnum, Clone, Copy)]
-pub enum HoldGestureAction {
-    Anc,
-    Assistant,
-}
-
-impl From<HoldGestureAction> for settings::RegularActionTarget {
-    fn from(value: HoldGestureAction) -> Self {
-        match value {
-            HoldGestureAction::Anc => settings::RegularActionTarget::AncControl,
-            HoldGestureAction::Assistant => settings::RegularActionTarget::AssistantQuery,
-        }
-    }
-}
-
-fn parse_eq_value(s: &str) -> std::result::Result<f32, String> {
-    let val = s.parse().map_err(|e| format!("{e}"))?;
-
-    if val > settings::EqBands::MAX_VALUE {
-        Err(format!("exceeds maximum of {}", settings::EqBands::MAX_VALUE))
-    } else if val < settings::EqBands::MIN_VALUE {
-        Err(format!("exceeds minimum of {}", settings::EqBands::MIN_VALUE))
-    } else {
-        Ok(val)
-    }
-}
-
-fn parse_balance(s: &str) -> std::result::Result<i32, String> {
-    let val = s.parse().map_err(|e| format!("{e}"))?;
-
-    if val > 100 {
-        Err("exceeds maximum of 100".to_string())
-    } else if val < -100 {
-        Err("exceeds minimum of -100".to_string())
-    } else {
-        Ok(val)
-    }
 }

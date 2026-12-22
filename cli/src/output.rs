@@ -1,0 +1,255 @@
+//! Text and JSON forms of the values of devices.
+
+use std::io::Write;
+
+use serde_json::{json, Map, Value as Json};
+
+use headphones::{
+    Battery, BatteryLevel, Choice, Error, FieldInfo, PropertyInfo, Record, Value, ValueKind,
+};
+
+
+/// Print a line to stdout, failing instead of panicking if it is closed.
+pub fn print_line(line: impl std::fmt::Display) -> anyhow::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{line}")?;
+    stdout.flush()?;
+    Ok(())
+}
+
+
+/// JSON form of a value: choices by their names, numbers as numbers.
+pub fn value(kind: &ValueKind, value: &Value) -> Json {
+    let choice = |choices: &[Choice], number: u32| match choices.iter().find(|c| c.number == number) {
+        Some(choice) => json!(choice.name.as_str()),
+        None => json!(number),
+    };
+
+    match (kind, value) {
+        (ValueKind::Choice(choices), Value::Choice(number)) => choice(choices, *number),
+        (ValueKind::Flags { choices, .. }, Value::Flags(numbers)) => {
+            numbers.iter().map(|n| choice(choices, *n)).collect()
+        },
+        (_, Value::Bool(on)) => json!(on),
+        (_, Value::Int(v)) => json!(v),
+        (_, Value::Float(v)) => json!(v),
+        (_, Value::Choice(number)) => json!(number),
+        (_, Value::Flags(numbers)) => json!(numbers),
+        (_, Value::Text(text)) => json!(text),
+    }
+}
+
+/// JSON form of a record, as object of its fields.
+pub fn record(fields: &[FieldInfo], record: &Record) -> Json {
+    let values = record.values.iter()
+        .map(|(id, v)| {
+            let v = match fields.iter().find(|f| f.id == *id) {
+                Some(field) => value(&field.kind, v),
+                None => json!(v.to_string()),
+            };
+
+            (id.to_string(), v)
+        })
+        .collect::<Map<_, _>>();
+
+    Json::Object(values)
+}
+
+/// Text form of a record, as `<field>=<value>` pairs, e.g. for scripts.
+pub fn record_pairs(fields: &[FieldInfo], record: &Record) -> String {
+    let pairs: Vec<_> = record.values.iter()
+        .map(|(id, v)| match fields.iter().find(|f| f.id == *id) {
+            Some(field) => format!("{id}={}", field.kind.format(v)),
+            None => format!("{id}={v}"),
+        })
+        .collect();
+
+    pairs.join(" ")
+}
+
+/// Text form of a record, as one `<label>: <value>` line for each field.
+pub fn record_lines(fields: &[FieldInfo], record: &Record) -> Vec<(String, String)> {
+    record.values.iter()
+        .map(|(id, v)| match fields.iter().find(|f| f.id == *id) {
+            Some(field) => (field.label.clone(), field.kind.label(v)),
+            None => (id.to_string(), v.to_string()),
+        })
+        .collect()
+}
+
+
+/// JSON form of battery levels, as object by part.
+pub fn battery(battery: &Battery) -> Json {
+    let levels = battery.levels.iter()
+        .map(|level| {
+            let value = json!({
+                "percent": level.percent,
+                "charging": level.charging.map(|c| c.name()),
+                "remaining": level.remaining.map(|t| t.as_secs()),
+            });
+
+            (level.part.name().to_string(), value)
+        })
+        .collect::<Map<_, _>>();
+
+    Json::Object(levels)
+}
+
+/// Text form of a battery level, e.g. `64%, charging, 5h 12min left`.
+pub fn battery_level(level: &BatteryLevel) -> String {
+    let mut text = match level.percent {
+        Some(percent) => format!("{percent}%"),
+        None => "unknown".into(),
+    };
+
+    if let Some(charging) = level.charging {
+        text += &format!(", {charging}");
+    }
+
+    if let Some(remaining) = level.remaining {
+        let minutes = remaining.as_secs() / 60;
+        text += &format!(", {}h {:02}min left", minutes / 60, minutes % 60);
+    }
+
+    text
+}
+
+/// Text form of battery levels on one line, e.g. `left 64%, right 55%`.
+pub fn battery_line(battery: &Battery) -> String {
+    let levels: Vec<_> = battery.levels.iter()
+        .map(|level| match level.percent {
+            Some(percent) => format!("{} {percent}%", level.part.name()),
+            None => format!("{} unknown", level.part.name()),
+        })
+        .collect();
+
+    levels.join(", ")
+}
+
+
+/// The values a kind takes, e.g. `off, anc, transparency` or `0..5`.
+pub fn offered(kind: &ValueKind) -> String {
+    let names = |choices: &[Choice]| {
+        choices.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")
+    };
+
+    let range = |min: Option<String>, max: Option<String>| match (min, max) {
+        (Some(min), Some(max)) => format!("{min}..{max}"),
+        (Some(min), None) => format!("{min} or more"),
+        (None, Some(max)) => format!("up to {max}"),
+        (None, None) => "any number".into(),
+    };
+
+    match kind {
+        ValueKind::Bool => "on, off".into(),
+        ValueKind::Int { min, max, unit } => {
+            let unit = unit.map(|u| u.symbol()).unwrap_or_default();
+            format!("{}{unit}", range(min.map(|v| v.to_string()), max.map(|v| v.to_string())))
+        },
+        ValueKind::Float { min, max, step, unit } => {
+            let unit = unit.map(|u| u.symbol()).unwrap_or_default();
+            let step = step.map(|s| format!(" in steps of {s}")).unwrap_or_default();
+            format!("{}{unit}{step}", range(min.map(|v| v.to_string()), max.map(|v| v.to_string())))
+        },
+        ValueKind::Choice(choices) => names(choices),
+        ValueKind::Flags { choices, min } => {
+            let at_least = if *min > 0 { format!(", at least {min}") } else { String::new() };
+            format!("any of {}{at_least}, separated by commas", names(choices))
+        },
+        ValueKind::Text { min_bytes, max_bytes } => match max_bytes {
+            Some(max) => format!("text of {min_bytes} to {max} bytes"),
+            None => "text".into(),
+        },
+    }
+}
+
+/// How a property can be accessed, e.g. `read, write, reported`.
+pub fn access(property: &PropertyInfo) -> String {
+    let access = property.access;
+    let names = [(access.read, "read"), (access.write, "write"), (access.notify, "reported")];
+
+    names.iter().filter(|(on, _)| *on).map(|(_, name)| *name).collect::<Vec<_>>().join(", ")
+}
+
+
+/// Stable name of the kind of an error, for scripts.
+pub fn error_kind(err: &Error) -> &'static str {
+    match err {
+        Error::Bluetooth(_) => "bluetooth",
+        Error::NoBackend => "no-backend",
+        Error::Unsupported => "unsupported",
+        Error::UnknownProperty(_) => "unknown-property",
+        Error::ReadOnly(_) => "read-only",
+        Error::NotReadable(_) => "not-readable",
+        Error::UnknownAction(_) => "unknown-action",
+        Error::UnknownMonitor(_) => "unknown-monitor",
+        Error::InvalidParam(_) => "invalid-param",
+        Error::Cancelled => "cancelled",
+        Error::InvalidValue => "invalid-value",
+        Error::Unavailable => "unavailable",
+        Error::ConnectionLost(_) => "connection-lost",
+        Error::NoResponse => "no-response",
+        Error::Rejected(_) => "rejected",
+        Error::Backend(_) => "backend",
+        _ => "other",
+    }
+}
+
+/// JSON form of an error, with the kind of the error if known.
+pub fn error(err: &anyhow::Error) -> Json {
+    let kind = err.chain()
+        .find_map(|e| e.downcast_ref::<Error>())
+        .map(error_kind);
+
+    match kind {
+        Some(kind) => json!({ "error": format!("{err:#}"), "kind": kind }),
+        None => json!({ "error": format!("{err:#}") }),
+    }
+}
+
+
+#[cfg(test)]
+mod test {
+    use headphones::{ChoiceName, Unit};
+
+    use super::*;
+
+    fn choices() -> Vec<Choice> {
+        ["off", "anc"].iter().enumerate()
+            .map(|(i, name)| Choice {
+                number: i as u32,
+                name: ChoiceName::new(*name).unwrap(),
+                label: name.to_uppercase(),
+                description: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_value() {
+        let kind = ValueKind::Choice(choices());
+        assert_eq!(value(&kind, &Value::Choice(1)), json!("anc"));
+        assert_eq!(value(&kind, &Value::Choice(7)), json!(7));
+
+        let kind = ValueKind::Flags { choices: choices(), min: 1 };
+        assert_eq!(value(&kind, &Value::Flags(vec![0, 1])), json!(["off", "anc"]));
+
+        assert_eq!(value(&ValueKind::Bool, &Value::Bool(true)), json!(true));
+        assert_eq!(value(&ValueKind::Int { min: None, max: None, unit: None }, &Value::Int(-3)), json!(-3));
+    }
+
+    #[test]
+    fn test_offered() {
+        assert_eq!(offered(&ValueKind::Choice(choices())), "off, anc");
+        assert_eq!(offered(&ValueKind::Int { min: Some(0), max: Some(5), unit: None }), "0..5");
+
+        let kind = ValueKind::Float { min: Some(-6.0), max: Some(6.0), step: Some(0.5), unit: Some(Unit::Decibel) };
+        assert_eq!(offered(&kind), "-6..6 dB in steps of 0.5");
+    }
+
+    #[test]
+    fn test_error() {
+        let err = anyhow::Error::from(Error::Unsupported).context("reading anc-mode");
+        assert_eq!(error(&err), json!({ "error": "reading anc-mode: not supported by the device", "kind": "unsupported" }));
+    }
+}
