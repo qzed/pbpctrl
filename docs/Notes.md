@@ -256,8 +256,7 @@ Like the mode, a new level takes a moment to apply, about 0.3 seconds: Reading i
 The custom EQ is not set via the commands above, but via RACE.
 When connecting, the app reads the NVKeys (persistent configuration entries) `0xe401`, `0xe402`, `0xef00`, and `0xef10` via RACE command `0x0a00`, and the status via `0x0901`.
 While a band is being changed, the app sends the EQ parameters via `0x0e2b` (same format as NVKey `0xef00`) and filter coefficients computed by the app via `0x0e03`, which are applied immediately.
-To save the EQ, the app then writes the NVKeys `0xef00`, `0xef10`, `0xef20`, `0xe42c`, and `0xe402` via `0x0a03` and `0x0a01`, on the other bud via the relay commands `0x0d00` and `0x0d01`, and applies them via `0x09fd` and `0x0900`.
-Finally, it selects the custom EQ via command `45` with value 5.
+To save the EQ, the app then writes the NVKeys `0xef00`, `0xef10`, `0xef20`, `0xe42c`, and `0xe402` to both buds and selects the PEQ group holding the custom curve (see below).
 
 NVKeys are read with `0a00 <id:u16> <max-length:u16>` (the app uses 1000), the response is `<length:u16> <data>`.
 All multi-byte values below are little endian.
@@ -285,10 +284,40 @@ The coefficients are computed by Airoha's `libnative-peq.so` in the app; the fol
 This matches the description of the library in PairFree's notes.
 Due to the master gain, the overall level drops by the maximum boost of the curve.
 
-The realtime commands are applied right away and do not change the stored curve, and the buds return to the stored curve when the EQ preset is changed.
+The realtime commands are applied right away and do not change the stored curve, and are lost when the EQ preset is changed.
 `0e2b` takes the UI data followed by the rescale value (maximum of the final response in dB, in hundredths, at most 0) twice and is not answered.
 `0e03` takes the audio path (0: A2DP) followed by the coefficients in the format of NVKey `0xe42c`, and is answered with a status byte (0: success).
 Realtime changes sent to the bud connected to the host are applied to both buds.
+
+#### PEQ groups
+
+The DSP plays one PEQ group at a time, each with its own coefficients, stored in a separate NVKey.
+NVKey `0xe402` lists the groups: their count (u16), then for each group the number of entries (u16) and entries of audio path (u16) and coefficient NVKey (u16).
+On the AMIRON 300, group 1 (coefficients `0xe410`) is flat, group 2 (`0xe411`) is the bass boost, groups 3 to 6 use `0xe412` to `0xe415`, and group 7 uses `0xe42c`, the custom curve.
+Groups 1 and 2 have a second entry with more sections, for an audio path other than A2DP.
+`0900 00 00 <group>` selects a group (response `00 00 <status>`), and `0901 00 00` reads it (response `00 00 00 <group>`).
+
+The EQ preset (command `45`) also selects a group: off and custom select group 1, bass boost selects group 2.
+The custom preset therefore plays a flat curve after switching presets, until group 7 is selected again.
+The app does this by saving the curve again whenever a custom preset is chosen.
+
+#### Saving
+
+The app writes each NVKey to the partner bud first and then to the bud connected to the host, and stops at the first failure without restoring anything:
+
+1. The realtime commands above.
+2. `0xef00`, `0xef10`, and `0xef20`. Before writing `0xef10` to the partner bud, the app reclaims the length of `0xef00` instead.
+3. `0xe42c`, after reading `0xe401` and `0xe402`.
+4. `0xe402`, unchanged as it already contains `0xe42c`, followed by reclaiming the length of `0xe401` without writing it.
+5. `09fd 00 2c e4` on both buds (response: status), reading `0xe401` and `0xe402` again, `0900` with the group of `0xe42c` in `0xe402`, and `0901`.
+
+Except for `0xef20`, each write is preceded by `0a03 <length:u16>`, which reclaims flash space and is answered with a status byte that is non-zero on success.
+NVKeys are written with `0a01 <id:u16> <data>`, answered with a status byte (0: success).
+While LDAC is off, the app stores only coefficients for 44.1 and 48 kHz (sample rate mask `0x06`), and all four rates otherwise (`0x66`).
+
+Commands for the partner bud are relayed: `0d00` lists the possible destinations as pairs of type and ID (`05 06` on the AMIRON 300, type 5 being the partner).
+`0d01 <type> <id> <frame>` relays a complete RACE frame.
+The bud connected to the host answers with a response and forwards the partner's response frame as indication `0d01 <type> <id> <frame>`.
 
 ## beyerdynamic AVENTHO 300
 
