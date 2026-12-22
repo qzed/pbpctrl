@@ -11,7 +11,7 @@ use crate::description::Description;
 use crate::eq::EqBand;
 use crate::event::Event;
 use crate::info::{Battery, Details};
-use crate::settings::{SettingInfo, Value};
+use crate::settings::{Category, SettingInfo, Value};
 use crate::Error;
 
 
@@ -63,7 +63,7 @@ impl Device {
         Ok(description.clone())
     }
 
-    /// Description of the setting with the given ID.
+    /// Description of the setting or state with the given ID.
     pub async fn setting(&self, id: &str) -> Result<SettingInfo, Error> {
         self.describe().await?
             .setting(id)
@@ -71,16 +71,17 @@ impl Device {
             .ok_or_else(|| Error::UnknownSetting(id.into()))
     }
 
-    /// Read a setting.
+    /// Read a setting or state.
     pub async fn get(&self, id: &str) -> Result<Value, Error> {
         let setting = self.setting(id).await?;
         self.inner.ops.get(&setting).await
     }
 
     /// Change a setting. Only accepts the values offered by the vendor, see
-    /// [`SettingInfo::kind`]. Fails with [`Error::InvalidValue`] otherwise.
+    /// [`SettingInfo::kind`]. Fails with [`Error::InvalidValue`] otherwise,
+    /// and with [`Error::ReadOnly`] for states.
     pub async fn set(&self, id: &str, value: Value) -> Result<(), Error> {
-        let setting = self.setting(id).await?;
+        let setting = self.writable(id).await?;
 
         if !setting.kind.contains(&value) {
             return Err(Error::InvalidValue);
@@ -159,10 +160,21 @@ impl Device {
 
     /// Change a setting to a value that is not necessarily offered by the
     /// vendor, e.g. a level the app does not offer. The value must still
-    /// have the right type, and the vendor crate may still reject it.
+    /// have the right type, and the vendor crate may still reject it. States
+    /// cannot be changed this way either.
     pub async fn set_unchecked(&self, id: &str, value: Value) -> Result<(), Error> {
-        let setting = self.setting(id).await?;
+        let setting = self.writable(id).await?;
         self.inner.ops.set(&setting, value).await
+    }
+
+    /// Description of the setting with the given ID, if it can be changed.
+    async fn writable(&self, id: &str) -> Result<SettingInfo, Error> {
+        let setting = self.setting(id).await?;
+
+        match setting.category {
+            Category::Setting => Ok(setting),
+            Category::State => Err(Error::ReadOnly(setting.id)),
+        }
     }
 }
 

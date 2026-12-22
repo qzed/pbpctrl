@@ -8,8 +8,8 @@
 //! - [`backend`]: Interface for adding support for a vendor.
 //! - [`registry`]: Finding supported devices and connecting to them.
 //! - [`device`]: Access to a connected device.
-//! - [`description`]: What a device is and which settings it has.
-//! - [`settings`]: Generic setting model.
+//! - [`description`]: What a device is, and which settings and states it has.
+//! - [`settings`]: Generic value model of settings and states.
 //! - [`info`]: Battery levels and device details.
 //! - [`eq`]: Custom EQ.
 //! - [`event`]: Changes reported by a device.
@@ -27,11 +27,11 @@ pub mod settings;
 mod error;
 
 pub use backend::{Backend, Connection, DeviceOps, Driver};
-pub use description::{Description, Features, FormFactor, Model};
+pub use description::{Description, Features, FormFactor, GroupInfo, Model};
 pub use eq::{EqBand, EqualizerInfo};
 pub use event::Event;
 pub use info::{Battery, BatteryLevel, ChargingState, Details, Part};
 pub use device::Device;
 pub use error::Error;
 pub use registry::{Found, Registry};
-pub use settings::{Choice, SettingInfo, Value, ValueKind};
+pub use settings::{Category, Choice, SettingInfo, Unit, Value, ValueKind};

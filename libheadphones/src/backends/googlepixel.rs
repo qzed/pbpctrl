@@ -14,7 +14,7 @@ use crate::description::{Description, Features, FormFactor, Model};
 use crate::eq::{EqBand, EqualizerInfo};
 use crate::event::Event;
 use crate::info::{Battery, BatteryLevel, ChargingState, Details, Part};
-use crate::settings::{Choice, SettingInfo, Value, ValueKind};
+use crate::settings::{Category, Choice, SettingInfo, Value, ValueKind};
 use crate::{Backend, Device, Driver, Error};
 
 
@@ -73,6 +73,8 @@ impl DeviceOps for PixelBuds {
                     id: id.name().into(),
                     label: id.label().into(),
                     description: Some(id.description().into()),
+                    category: Category::Setting,
+                    group: None,
                     kind: kind(id.values(model)),
                     disconnects: false,
                     advanced: id.is_internal(),
@@ -98,6 +100,7 @@ impl DeviceOps for PixelBuds {
                     events: true,
                 },
                 settings,
+                groups: Vec::new(),
             })
         }.boxed()
     }
@@ -256,7 +259,7 @@ fn setting_id(setting: &SettingInfo) -> Result<SettingId, Error> {
 fn kind(values: Values) -> ValueKind {
     match values {
         Values::Bool => ValueKind::Bool,
-        Values::Range(range) => ValueKind::Int { min: (*range.start()).into(), max: (*range.end()).into() },
+        Values::Range(range) => ValueKind::Int { min: (*range.start()).into(), max: (*range.end()).into(), unit: None },
         Values::List(values) => {
             let choices = values.iter()
                 .filter_map(|value| {
@@ -296,6 +299,8 @@ mod test {
             id: id.name().into(),
             label: id.label().into(),
             description: None,
+            category: Category::Setting,
+            group: None,
             kind: kind(id.values(googlepixel::Model::PixelBudsPro2)),
             disconnects: false,
             advanced: false,
@@ -307,6 +312,7 @@ mod test {
             form_factor: Some(FormFactor::Earbuds),
             features: Features::default(),
             settings: vec![setting(SettingId::AncMode), setting(SettingId::Mono)],
+            groups: Vec::new(),
         };
 
         let event = googlepixel::Event::Setting(SettingValue::AncMode(AncState::Aware));

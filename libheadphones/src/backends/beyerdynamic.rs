@@ -15,7 +15,7 @@ use crate::description::{Description, Features, FormFactor, Model};
 use crate::eq::{frequency_label, EqBand, EqualizerInfo};
 use crate::event::Event;
 use crate::info::{Battery, BatteryLevel, Details, Part};
-use crate::settings::{Choice, SettingInfo, Value, ValueKind};
+use crate::settings::{Category, Choice, SettingInfo, Value, ValueKind};
 use crate::{Backend, Device, Driver, Error};
 
 
@@ -76,6 +76,8 @@ impl DeviceOps for Headphones {
                     id: id.name().into(),
                     label: id.label().into(),
                     description: Some(id.description().into()),
+                    category: Category::Setting,
+                    group: None,
                     kind: kind(id.values(model)),
                     disconnects: id.disconnects(model),
                     advanced: false,
@@ -104,6 +106,7 @@ impl DeviceOps for Headphones {
                     events: true,
                 },
                 settings,
+                groups: Vec::new(),
             })
         }.boxed()
     }
@@ -289,7 +292,7 @@ fn setting_id(setting: &SettingInfo) -> Result<SettingId, Error> {
 fn kind(values: Values) -> ValueKind {
     match values {
         Values::Bool => ValueKind::Bool,
-        Values::Range(range) => ValueKind::Int { min: (*range.start()).into(), max: (*range.end()).into() },
+        Values::Range(range) => ValueKind::Int { min: (*range.start()).into(), max: (*range.end()).into(), unit: None },
         Values::List(values) => {
             let choices = values.iter()
                 .filter_map(|value| {

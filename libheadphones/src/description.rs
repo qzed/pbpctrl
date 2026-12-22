@@ -1,4 +1,5 @@
-//! Description of a connected device: what it is and which settings it has.
+//! Description of a connected device: what it is, and which settings and
+//! states it has.
 
 use std::fmt;
 
@@ -23,15 +24,42 @@ pub struct Description {
     /// Features available in addition to the settings.
     pub features: Features,
 
-    /// Settings supported by the device.
+    /// Settings and states of the device, see [`SettingInfo::category`].
     pub settings: Vec<SettingInfo>,
+
+    /// Groups of related settings and states, in the order to show them.
+    pub groups: Vec<GroupInfo>,
 }
 
 impl Description {
-    /// The setting with the given ID.
+    /// The setting or state with the given ID.
     pub fn setting(&self, id: &str) -> Option<&SettingInfo> {
         self.settings.iter().find(|s| s.id == id)
     }
+
+    /// The group with the given ID.
+    pub fn group(&self, id: &str) -> Option<&GroupInfo> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+
+    /// Settings and states of the given group, or the ones without group.
+    pub fn grouped<'a>(&'a self, group: Option<&'a str>) -> impl Iterator<Item = &'a SettingInfo> + 'a {
+        self.settings.iter().filter(move |s| s.group.as_deref() == group)
+    }
+}
+
+
+/// Group of related settings and states, e.g. `Voice prompts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupInfo {
+    /// Stable ID, in kebab case, e.g. `voice-prompts`.
+    pub id: String,
+
+    /// Short human-readable name, e.g. `Voice prompts`.
+    pub label: String,
+
+    /// Human-readable description, e.g. for tooltips.
+    pub description: Option<String>,
 }
 
 

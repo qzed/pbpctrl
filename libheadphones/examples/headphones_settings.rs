@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use headphones::{Device, Registry, ValueKind};
+use headphones::{Category, Choice, Device, Registry, ValueKind};
 
 
 fn main() -> Result<()> {
@@ -57,23 +57,32 @@ async fn command(device: &Device, args: &[&str], force: bool) -> Result<()> {
                     Err(err) => format!("error: {err}"),
                 };
 
+                let choices = |choices: &[Choice]| choices.iter()
+                    .map(|c| format!("{} ({})", c.name, c.id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+
                 let offered = match &setting.kind {
                     ValueKind::Bool => "on, off".to_string(),
-                    ValueKind::Int { min, max } => format!("{min}..{max}"),
-                    ValueKind::Choice(choices) => choices.iter()
-                        .map(|c| format!("{} ({})", c.name, c.id))
-                        .collect::<Vec<_>>()
-                        .join(", "),
+                    ValueKind::Int { min, max, .. } => format!("{min}..{max}"),
+                    ValueKind::Float { min, max, step: Some(step), .. } => format!("{min}..{max} by {step}"),
+                    ValueKind::Float { min, max, step: None, .. } => format!("{min}..{max}"),
+                    ValueKind::Choice(c) => choices(c),
+                    ValueKind::Flags { choices: c, min } => format!("at least {min} of: {}", choices(c)),
+                    ValueKind::Text { min_bytes, max_bytes } => format!("text, {min_bytes}..{max_bytes} bytes"),
                 };
 
-                let flags = [(setting.advanced, "advanced"), (setting.disconnects, "disconnects")]
+                let state = setting.category == Category::State;
+                let group = setting.group.as_deref().unwrap_or_default();
+
+                let flags = [(state, "state"), (setting.advanced, "advanced"), (setting.disconnects, "disconnects")]
                     .iter()
                     .filter(|(on, _)| *on)
                     .map(|(_, name)| *name)
                     .collect::<Vec<_>>()
                     .join(", ");
 
-                println!("{:<32} {:<14} [{offered}] {flags}", setting.id, value);
+                println!("{:<32} {:<14} [{offered}] {group} {flags}", setting.id, value);
                 println!("    {}: {}", setting.label, setting.description.as_deref().unwrap_or("-"));
             }
         },

@@ -14,6 +14,9 @@ pub enum Error {
     /// The device does not have a setting with the given ID.
     UnknownSetting(String),
 
+    /// The setting with the given ID is a state, which can only be read.
+    ReadOnly(String),
+
     /// The value does not have the right type, is not offered, or cannot be
     /// sent to the device.
     InvalidValue,
@@ -35,6 +38,7 @@ impl fmt::Display for Error {
             Self::Bluetooth(err) => write!(f, "{err}"),
             Self::Unsupported => write!(f, "not supported by the device"),
             Self::UnknownSetting(id) => write!(f, "the device has no setting '{id}'"),
+            Self::ReadOnly(id) => write!(f, "'{id}' is reported by the device and cannot be changed"),
             Self::InvalidValue => write!(f, "invalid value"),
             Self::Backend(err) => write!(f, "{err}"),
         }
@@ -45,7 +49,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Bluetooth(err) => Some(err),
-            Self::Unsupported | Self::UnknownSetting(_) | Self::InvalidValue => None,
+            Self::Unsupported | Self::UnknownSetting(_) | Self::ReadOnly(_) | Self::InvalidValue => None,
             Self::Backend(err) => Some(err.as_ref()),
         }
     }
