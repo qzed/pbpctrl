@@ -36,12 +36,12 @@ pub enum ActionId {
     /// Test the seal of the eartips, see [`Service::test_eartip_seal`].
     EartipSealTest,
 
-    /// End the test mode, see [`Service::end_test_mode`].
-    EndTestMode,
+    /// End an eartip seal test that has not completed, see [`Service::end_eartip_seal_test`].
+    EartipSealTestEnd,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 3] = [ActionId::TakeAudio, ActionId::EartipSealTest, ActionId::EndTestMode];
+    pub const ALL: [ActionId; 3] = [ActionId::TakeAudio, ActionId::EartipSealTest, ActionId::EartipSealTestEnd];
 
     /// Actions supported by the given model. The eartip seal test is only
     /// known to be supported by the Pixel Buds Pro 2.
@@ -57,7 +57,7 @@ impl ActionId {
         match self {
             Self::TakeAudio => "take-audio",
             Self::EartipSealTest => "eartip-seal-test",
-            Self::EndTestMode => "end-test-mode",
+            Self::EartipSealTestEnd => "eartip-seal-test-end",
         }
     }
 
@@ -66,7 +66,7 @@ impl ActionId {
         match self {
             Self::TakeAudio => "Switch audio to this device",
             Self::EartipSealTest => "Eartip seal test",
-            Self::EndTestMode => "End test mode",
+            Self::EartipSealTestEnd => "End eartip seal test",
         }
     }
 
@@ -80,8 +80,8 @@ impl ActionId {
             Self::EartipSealTest => {
                 "Check the seal of the eartips, which takes up to 40 seconds. Put in both buds, make sure that they are the current audio output, set the volume to around 50%, pause any other audio, and stay still in a quiet environment while the test is running. This plays a bass-heavy sound for the duration of the test. If no sound is played, play steady music with a lot of bass instead."
             },
-            Self::EndTestMode => {
-                "Switch the buds back to their normal mode after a test that has not completed, e.g. because the connection has been lost."
+            Self::EartipSealTestEnd => {
+                "Switch the buds back to their normal mode after an eartip seal test that has not completed, e.g. because the connection has been lost."
             },
         }
     }
@@ -90,7 +90,7 @@ impl ActionId {
     pub fn group(&self) -> Group {
         match self {
             Self::TakeAudio => Group::Connection,
-            Self::EartipSealTest | Self::EndTestMode => Group::Device,
+            Self::EartipSealTest | Self::EartipSealTestEnd => Group::Device,
         }
     }
 
@@ -98,14 +98,14 @@ impl ActionId {
     /// completed, e.g. because the connection has been lost.
     pub fn recovery(&self) -> Option<ActionId> {
         match self {
-            Self::EartipSealTest => Some(Self::EndTestMode),
-            Self::TakeAudio | Self::EndTestMode => None,
+            Self::EartipSealTest => Some(Self::EartipSealTestEnd),
+            Self::TakeAudio | Self::EartipSealTestEnd => None,
         }
     }
 
     /// Whether this action is only needed in exceptional cases.
     pub fn is_internal(&self) -> bool {
-        matches!(self, Self::EndTestMode)
+        matches!(self, Self::EartipSealTestEnd)
     }
 }
 
@@ -430,7 +430,7 @@ impl Service {
     /// audio being played.
     ///
     /// If the test does not complete, e.g. because the connection has been
-    /// lost, the buds may stay in test mode, see [`Service::end_test_mode`].
+    /// lost, the buds may stay in test mode, see [`Service::end_eartip_seal_test`].
     pub async fn test_eartip_seal(&self, play_sound: bool, stop: CancellationToken) -> Result<SealTest, Error> {
         const MODE_DELAY: Duration = Duration::from_millis(1600);
 
@@ -489,9 +489,10 @@ impl Service {
         Ok(SealTest { left: seal(left), right: seal(right) })
     }
 
-    /// Switch the buds back to their normal operating mode after a test that
-    /// has not completed, e.g. because the connection has been lost.
-    pub async fn end_test_mode(&self) -> Result<(), Error> {
+    /// Switch the buds back to their normal operating mode after an eartip
+    /// seal test that has not completed, e.g. because the connection has been
+    /// lost.
+    pub async fn end_eartip_seal_test(&self) -> Result<(), Error> {
         self.set_test_mode(false).await
     }
 

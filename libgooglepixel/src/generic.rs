@@ -435,7 +435,7 @@ impl ActionId {
 
                 (params, result)
             },
-            Self::TakeAudio | Self::EndTestMode => (Vec::new(), Vec::new()),
+            Self::TakeAudio | Self::EartipSealTestEnd => (Vec::new(), Vec::new()),
         };
 
         ActionInfo {

@@ -161,7 +161,7 @@ impl DeviceOps for PixelBuds {
 
             match id {
                 ActionId::TakeAudio => self.service.take_audio(stop).await.map_err(Error::from)?,
-                ActionId::EndTestMode => self.service.end_test_mode().await.map_err(Error::from)?,
+                ActionId::EartipSealTestEnd => self.service.end_eartip_seal_test().await.map_err(Error::from)?,
                 ActionId::EartipSealTest => {
                     let sound = params.get(PARAM_SOUND) == Some(&Value::Bool(true));
                     let seal = self.service.test_eartip_seal(sound, stop).await.map_err(Error::from)?;
