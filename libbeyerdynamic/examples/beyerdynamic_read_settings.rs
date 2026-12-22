@@ -24,8 +24,8 @@ async fn run() -> Result<()> {
 
     let address = std::env::args().nth(1).expect("need device address as argument");
 
-    let mut client = common::connect(&address).await?;
-    let service = Service::new(client.handle());
+    let (mut client, race) = common::connect(&address).await?;
+    let service = Service::new(client.handle()).with_race(race);
 
     tokio::select! {
         res = client.run() => {
@@ -103,7 +103,7 @@ async fn read(service: &Service) -> Result<()> {
         Err(e) => println!("  error: {e}"),
     }
 
-    if model == Model::Aventho300 {
+    if !matches!(model, Model::Unknown(_)) {
         println!();
         println!("Custom EQ:");
         match service.custom_eq().await {

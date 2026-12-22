@@ -1,10 +1,18 @@
-//! Custom EQ of the AVENTHO 300.
+//! Custom EQ.
 //!
-//! The AVENTHO 300 uses Qualcomm's Music Processing feature (vendor `0x001d`,
-//! feature 5) for the bands of the custom EQ, while the EQ preset, including
-//! selecting the custom EQ, is set via [`SettingValue::EqPreset`].
+//! The EQ preset, including selecting the custom EQ, is set via
+//! [`SettingValue::EqPreset`], while the bands of the custom EQ are accessed
+//! via the protocols of the chip vendors:
 //!
-//! The device stores a single custom curve. Presets saved in the beyerdynamic
+//! - The AVENTHO 300 uses Qualcomm's Music Processing feature (vendor
+//!   `0x001d`, feature 5). Gains are written band by band and stored right
+//!   away.
+//! - The AMIRON 300 uses Airoha's PEQ via RACE (see the `airoha` crate),
+//!   where the client calculates the filter coefficients. Curves are either
+//!   applied without storing them, or stored, which requires writing them to
+//!   both buds.
+//!
+//! Devices store a single custom curve. Presets saved in the beyerdynamic
 //! app only exist in the app: When the app connects and finds a curve that
 //! does not match any of its presets, it creates a new one for it.
 //!
@@ -13,7 +21,6 @@
 use std::fmt;
 
 use gaia::VendorId;
-use num_enum::{FromPrimitive, IntoPrimitive};
 
 use crate::types::InvalidPayload;
 
@@ -33,22 +40,43 @@ pub(crate) mod cmd {
 /// Gain range offered by the app, in dB. The app uses steps of 0.5 dB.
 pub const GAIN_RANGE: std::ops::RangeInclusive<f32> = -6.0..=6.0;
 
-/// Units of gain and Q values per dB and per 1, respectively.
+/// Units of gain and Q values per dB and per 1, respectively, on the AVENTHO
+/// 300.
 const GAIN_SCALE: f32 = 60.0;
 const Q_SCALE: f32 = 4096.0;
 
 
-/// Filter type of a band. Names inferred from the band layout (low shelf,
-/// peaking, ..., high shelf).
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoPrimitive, FromPrimitive)]
+/// Filter type of a band.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterType {
-    LowShelf = 0x0a,
-    HighShelf = 0x0b,
-    Peaking = 0x0d,
+    LowShelf,
+    Peaking,
+    HighShelf,
 
-    #[num_enum(catch_all)]
+    /// Other type, with the value used by the device.
     Unknown(u8),
+}
+
+impl FilterType {
+    /// Type values used by Qualcomm's Music Processing. Names inferred from
+    /// the band layout (low shelf, peaking, ..., high shelf).
+    fn from_qualcomm(value: u8) -> Self {
+        match value {
+            0x0a => Self::LowShelf,
+            0x0b => Self::HighShelf,
+            0x0d => Self::Peaking,
+            v => Self::Unknown(v),
+        }
+    }
+
+    pub(crate) fn from_airoha(value: airoha::peq::FilterType) -> Self {
+        match value {
+            airoha::peq::FilterType::LowShelf => Self::LowShelf,
+            airoha::peq::FilterType::Peaking => Self::Peaking,
+            airoha::peq::FilterType::HighShelf => Self::HighShelf,
+            airoha::peq::FilterType::Unknown(v) => Self::Unknown(v),
+        }
+    }
 }
 
 impl fmt::Display for FilterType {
@@ -64,32 +92,22 @@ impl fmt::Display for FilterType {
 
 
 /// Band of the custom EQ.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Band {
     /// Center or corner frequency in Hz.
-    pub frequency: u16,
+    pub frequency: f32,
 
-    /// Q in units of 1/4096.
-    pub q_raw: u16,
+    pub q: f32,
 
     pub filter: FilterType,
 
-    /// Gain in units of 1/60 dB.
-    pub gain_raw: i16,
+    /// Gain in dB.
+    pub gain: f32,
 }
 
 impl Band {
-    pub fn q(&self) -> f32 {
-        self.q_raw as f32 / Q_SCALE
-    }
-
-    /// Gain in dB.
-    pub fn gain(&self) -> f32 {
-        self.gain_raw as f32 / GAIN_SCALE
-    }
-
-    /// Decode a list of bands, as returned when reading bands
-    /// `<first> <last>`.
+    /// Decode a list of bands, as returned by the AVENTHO 300 when reading
+    /// bands `<first> <last>`.
     pub fn decode_list(payload: &[u8]) -> Result<Vec<Band>, InvalidPayload> {
         let [first, last, data @ ..] = payload else {
             return Err(InvalidPayload);
@@ -102,10 +120,10 @@ impl Band {
 
         let bands = bands.iter()
             .map(|&[f0, f1, q0, q1, ty, g0, g1]| Band {
-                frequency: u16::from_be_bytes([f0, f1]),
-                q_raw: u16::from_be_bytes([q0, q1]),
-                filter: FilterType::from_primitive(ty),
-                gain_raw: i16::from_be_bytes([g0, g1]),
+                frequency: u16::from_be_bytes([f0, f1]) as f32,
+                q: u16::from_be_bytes([q0, q1]) as f32 / Q_SCALE,
+                filter: FilterType::from_qualcomm(ty),
+                gain: i16::from_be_bytes([g0, g1]) as f32 / GAIN_SCALE,
             })
             .collect();
 
@@ -115,7 +133,7 @@ impl Band {
 
 impl fmt::Display for Band {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} Hz, {}, Q {:.3}: {:+.1} dB", self.frequency, self.filter, self.q(), self.gain())
+        write!(f, "{} Hz, {}, Q {:.3}: {:+.1} dB", self.frequency, self.filter, self.q, self.gain)
     }
 }
 
@@ -154,13 +172,13 @@ mod test {
         let bands = Band::decode_list(&payload).unwrap();
         let frequencies: Vec<_> = bands.iter().map(|b| b.frequency).collect();
 
-        assert_eq!(frequencies, [150, 250, 1000, 4000, 8000]);
+        assert_eq!(frequencies, [150.0, 250.0, 1000.0, 4000.0, 8000.0]);
         assert_eq!(bands[0].filter, FilterType::LowShelf);
         assert_eq!(bands[2].filter, FilterType::Peaking);
         assert_eq!(bands[4].filter, FilterType::HighShelf);
-        assert_eq!(bands[0].gain(), 6.0);
-        assert_eq!(bands[4].gain(), -1.5);
-        assert!((bands[1].q() - 0.707).abs() < 0.001);
+        assert_eq!(bands[0].gain, 6.0);
+        assert_eq!(bands[4].gain, -1.5);
+        assert!((bands[1].q - 0.707).abs() < 0.001);
 
         // Single band, as read with `00 00`.
         let single = [0x00, 0x00, 0x00, 0x96, 0x0b, 0x4f, 0x0a, 0x00, 0x00];

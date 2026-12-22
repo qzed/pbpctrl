@@ -3,8 +3,9 @@
 //! On Airoha-based devices, the settings channel carries Airoha RACE frames in
 //! addition to the GAIA-framed beyerdynamic commands. The device may send
 //! those by itself, e.g. after the codec has been changed. As RACE payloads
-//! can contain the GAIA start-of-frame marker, they need to be skipped as
-//! whole frames instead of being passed to the GAIA decoder.
+//! can contain the GAIA start-of-frame marker, they need to be decoded as
+//! whole frames instead of being passed to the GAIA decoder. RACE frames used
+//! for firmware updates are skipped.
 //!
 //! RACE frames have the format `<head> <type> <length:u16> <command:u16>
 //! <payload>` in little endian, where the head is `0x05` (or `0x15` for
@@ -16,20 +17,25 @@ use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::{Decoder, Encoder, Framed};
 
+use airoha::race;
 use gaia::Packet;
 use gaia::codec::SOF;
 
 
 fn is_race_head(b: u8) -> bool {
-    b == 0x05 || b == 0x15
-}
-
-fn is_race_type(b: u8) -> bool {
-    (0x5a..=0x5d).contains(&b)
+    b == race::HEAD || b == race::HEAD_FOTA
 }
 
 
-/// Codec for the settings channel: GAIA frames, skipping RACE frames.
+/// Frame on the settings channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Frame {
+    Gaia(Packet),
+    Race(race::Frame),
+}
+
+
+/// Codec for the settings channel: GAIA and RACE frames.
 #[derive(Debug, Clone)]
 pub struct Codec {
     gaia: gaia::Codec,
@@ -53,7 +59,7 @@ impl Codec {
 }
 
 impl Decoder for Codec {
-    type Item = Packet;
+    type Item = Frame;
     type Error = std::io::Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
@@ -63,7 +69,7 @@ impl Decoder for Codec {
             };
 
             if head == SOF {
-                return self.gaia.decode(src);
+                return Ok(self.gaia.decode(src)?.map(Frame::Gaia));
             }
 
             if is_race_head(head) {
@@ -71,20 +77,30 @@ impl Decoder for Codec {
                     return Ok(None);
                 }
 
-                if is_race_type(src[1]) {
-                    if src.len() < 4 {
+                if race::Frame::is_start(head, src[1]) {
+                    let Some(frame_len) = race::Frame::len(src) else {
                         return Ok(None);
-                    }
+                    };
 
-                    let frame_len = 4 + u16::from_le_bytes([src[2], src[3]]) as usize;
                     if src.len() < frame_len {
                         src.reserve(frame_len - src.len());
                         return Ok(None);
                     }
 
-                    tracing::debug!(frame=?&src[..frame_len], "skipping RACE frame");
-                    src.advance(frame_len);
-                    continue;
+                    if head == race::HEAD_FOTA {
+                        tracing::debug!(frame=?&src[..frame_len], "skipping RACE FOTA frame");
+                        src.advance(frame_len);
+                        continue;
+                    }
+
+                    match race::Frame::decode(src) {
+                        Ok(Some(frame)) => return Ok(Some(Frame::Race(frame))),
+                        Ok(None) => return Ok(None),
+                        Err(_) => {
+                            tracing::warn!("skipping invalid RACE frame");
+                            continue;
+                        },
+                    }
                 }
             }
 
@@ -102,19 +118,17 @@ impl Decoder for Codec {
     }
 }
 
-impl Encoder<&Packet> for Codec {
+impl Encoder<Frame> for Codec {
     type Error = std::io::Error;
 
-    fn encode(&mut self, packet: &Packet, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        self.gaia.encode(packet, dst)
-    }
-}
-
-impl Encoder<Packet> for Codec {
-    type Error = std::io::Error;
-
-    fn encode(&mut self, packet: Packet, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        self.gaia.encode(&packet, dst)
+    fn encode(&mut self, frame: Frame, dst: &mut BytesMut) -> Result<(), Self::Error> {
+        match frame {
+            Frame::Gaia(packet) => self.gaia.encode(&packet, dst),
+            Frame::Race(frame) => {
+                frame.encode(dst);
+                Ok(())
+            },
+        }
     }
 }
 
@@ -126,16 +140,25 @@ mod test {
     use bytes::{BufMut, Bytes};
     use gaia::{CommandId, PacketKind, VendorId};
 
-    fn decode_all(raw: &[u8]) -> Vec<Packet> {
+    fn decode_all(raw: &[u8]) -> Vec<Frame> {
         let mut codec = Codec::new(4);
         let mut buf = BytesMut::from(raw);
-        let mut packets = Vec::new();
+        let mut frames = Vec::new();
 
-        while let Some(packet) = codec.decode(&mut buf).unwrap() {
-            packets.push(packet);
+        while let Some(frame) = codec.decode(&mut buf).unwrap() {
+            frames.push(frame);
         }
 
-        packets
+        frames
+    }
+
+    fn gaia(frames: Vec<Frame>) -> Vec<Packet> {
+        frames.into_iter()
+            .filter_map(|f| match f {
+                Frame::Gaia(p) => Some(p),
+                Frame::Race(_) => None,
+            })
+            .collect()
     }
 
     fn response(id: u8, payload: &'static [u8]) -> Packet {
@@ -148,7 +171,7 @@ mod test {
     }
 
     #[test]
-    fn test_skip_race() {
+    fn test_race() {
         // GAIA frames with a RACE response containing a complete GAIA frame
         // in its payload, and a RACE indication as sent by the AMIRON 300.
         let raw = [
@@ -159,8 +182,11 @@ mod test {
         ];
 
         assert_eq!(decode_all(&raw), vec![
-            response(0x60, &[0x02]),
-            response(0x06, &[0x5a, 0x55, 0x19]),
+            Frame::Gaia(response(0x60, &[0x02])),
+            Frame::Race(race::Frame::new(race::FrameKind::Response, 0x0a00,
+                &[0xff, 0x04, 0x00, 0x01, 0x2e, 0x50, 0x23, 0x60][..])),
+            Frame::Race(race::Frame::new(race::FrameKind::Indication, 0x0d00, &[0x00, 0x00][..])),
+            Frame::Gaia(response(0x06, &[0x5a, 0x55, 0x19])),
         ]);
     }
 
@@ -171,7 +197,7 @@ mod test {
             0xff, 0x04, 0x00, 0x01, 0x2e, 0x50, 0x23, 0x60, 0x02,
         ];
 
-        assert_eq!(decode_all(&raw), vec![response(0x60, &[0x02])]);
+        assert_eq!(gaia(decode_all(&raw)), vec![response(0x60, &[0x02])]);
     }
 
     #[test]
@@ -184,16 +210,19 @@ mod test {
         // feed byte by byte, the GAIA frame must be decoded exactly once at the end
         let mut codec = Codec::new(4);
         let mut buf = BytesMut::new();
-        let mut packets = Vec::new();
+        let mut frames = Vec::new();
 
         for b in raw {
             buf.put_u8(b);
-            while let Some(packet) = codec.decode(&mut buf).unwrap() {
-                packets.push(packet);
+            while let Some(frame) = codec.decode(&mut buf).unwrap() {
+                frames.push(frame);
             }
         }
 
-        assert_eq!(packets, vec![response(0x60, &[0x02])]);
+        assert_eq!(frames, vec![
+            Frame::Race(race::Frame::new(race::FrameKind::Response, 0x0e03, &[0x00][..])),
+            Frame::Gaia(response(0x60, &[0x02])),
+        ]);
         assert!(buf.is_empty());
     }
 }

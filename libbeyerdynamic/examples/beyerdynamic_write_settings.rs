@@ -50,8 +50,8 @@ async fn run() -> Result<()> {
     let id: SettingId = args[1].parse().ok().context("unknown setting")?;
     let value = parse_value(id, &args[2])?;
 
-    let mut client = common::connect(&args[0]).await?;
-    let service = Service::new(client.handle());
+    let (mut client, race) = common::connect(&args[0]).await?;
+    let service = Service::new(client.handle()).with_race(race);
 
     tokio::select! {
         res = client.run() => {

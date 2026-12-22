@@ -8,6 +8,7 @@ description = "Client for the settings protocol of beyerdynamic headphones, such
 repository = "https://github.com/qzed/pbpctrl"
 
 [dependencies]
+airoha = { path = "../libairoha" }
 bytes = "1.10.1"
 futures = "0.3.32"
 gaia = { path = "../libgaia" }

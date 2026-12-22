@@ -9,12 +9,13 @@
 //!
 //! Tested with the AMIRON 300 and the AVENTHO 300.
 //!
-//! - [`codec`]: Frame codec, skipping Airoha RACE frames sent on the same
-//!   channel.
+//! - [`codec`]: Frame codec for GAIA frames and the Airoha RACE frames sent on
+//!   the same channel.
+//! - [`link`]: Connection splitting GAIA and RACE frames.
 //! - [`types`]: Types of the information provided by the device.
 //! - [`settings`]: Settings that can be read and changed.
 //! - [`controls`]: Touch controls, voice prompts, and media control.
-//! - [`eq`]: Custom EQ of the AVENTHO 300.
+//! - [`eq`]: Custom EQ.
 //! - [`service`]: High-level access to information, settings, and events.
 
 use gaia::VendorId;
@@ -23,11 +24,13 @@ use uuid::{uuid, Uuid};
 pub mod codec;
 pub mod controls;
 pub mod eq;
+pub mod link;
 pub mod settings;
 pub mod service;
 pub mod types;
 
 pub use codec::Codec;
+pub use link::Link;
 pub use service::{Error, Event, Service};
 
 

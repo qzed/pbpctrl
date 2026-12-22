@@ -62,7 +62,13 @@ pub enum Error {
     /// The value or command cannot be sent to the device.
     InvalidValue,
 
-    /// The operation is not supported by this model.
+    /// RACE communication with the device failed.
+    Race(airoha::race::Error),
+
+    /// The PEQ configuration of the device could not be processed.
+    Peq(airoha::peq::Error),
+
+    /// The operation is not supported by this model or connection.
     Unsupported,
 }
 
@@ -74,7 +80,9 @@ impl fmt::Display for Error {
                 write!(f, "invalid payload for command 0x{command:02x}: {payload:02x?}")
             },
             Self::InvalidValue => write!(f, "invalid value"),
-            Self::Unsupported => write!(f, "not supported by this model"),
+            Self::Race(e) => write!(f, "{e}"),
+            Self::Peq(e) => write!(f, "{e}"),
+            Self::Unsupported => write!(f, "not supported by this model or connection"),
         }
     }
 }
@@ -83,6 +91,8 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Gaia(e) => Some(e),
+            Self::Race(e) => Some(e),
+            Self::Peq(e) => Some(e),
             _ => None,
         }
     }
@@ -91,6 +101,18 @@ impl std::error::Error for Error {
 impl From<gaia::Error> for Error {
     fn from(e: gaia::Error) -> Self {
         Self::Gaia(e)
+    }
+}
+
+impl From<airoha::race::Error> for Error {
+    fn from(e: airoha::race::Error) -> Self {
+        Self::Race(e)
+    }
+}
+
+impl From<airoha::peq::Error> for Error {
+    fn from(e: airoha::peq::Error) -> Self {
+        Self::Peq(e)
     }
 }
 
@@ -162,6 +184,7 @@ impl Event {
 #[derive(Debug, Clone)]
 pub struct Service {
     handle: ClientHandle,
+    race: Option<airoha::race::Handle>,
     state: Arc<State>,
 }
 
@@ -176,8 +199,20 @@ impl Service {
     pub fn new(handle: ClientHandle) -> Self {
         Self {
             handle,
+            race: None,
             state: Arc::default(),
         }
+    }
+
+    /// Use the given RACE channel, which carries the custom EQ of Airoha-based
+    /// devices such as the AMIRON 300. See [`crate::Link`].
+    pub fn with_race(mut self, race: airoha::race::Handle) -> Self {
+        self.race = Some(race);
+        self
+    }
+
+    fn race(&self) -> Result<&airoha::race::Handle, Error> {
+        self.race.as_ref().ok_or(Error::Unsupported)
     }
 
     /// Register for notifications. Required for the AVENTHO 300 to send any,
@@ -332,10 +367,100 @@ impl Service {
         Ok(())
     }
 
-    /// Bands of the custom EQ. Only supported by the AVENTHO 300.
+    /// Bands of the custom EQ. On the AMIRON 300, this requires a RACE
+    /// channel (see [`Service::with_race`]) and returns the stored curve, not
+    /// one applied via [`Service::preview_custom_eq`].
     pub async fn custom_eq(&self) -> Result<Vec<eq::Band>, Error> {
-        self.require_model(Model::Aventho300).await?;
+        match self.model().await? {
+            Model::Aventho300 => self.custom_eq_qualcomm().await,
+            Model::Amiron300 => self.custom_eq_airoha().await,
+            Model::Unknown(_) => Err(Error::Unsupported),
+        }
+    }
 
+    async fn custom_eq_airoha(&self) -> Result<Vec<eq::Band>, Error> {
+        let ui = self.peq_ui_data().await?;
+
+        let bands = ui.enabled()
+            .map(|b| eq::Band {
+                frequency: b.frequency as f32 / 100.0,
+                q: b.q as f32 / 100.0,
+                filter: eq::FilterType::from_airoha(b.filter),
+                gain: b.gain as f32 / 100.0,
+            })
+            .collect();
+
+        Ok(bands)
+    }
+
+    async fn peq_ui_data(&self) -> Result<airoha::peq::UiData, Error> {
+        use airoha::{nvkey, peq};
+
+        let data = nvkey::read(self.race()?, peq::NVKEY_UI_DATA).await?;
+        Ok(peq::UiData::decode(&data)?)
+    }
+
+    /// Apply the given gains to the custom EQ without storing them, in dB,
+    /// see [`eq::GAIN_RANGE`]. Only supported by the AMIRON 300, which
+    /// requires a RACE channel (see [`Service::with_race`]).
+    ///
+    /// The custom EQ must be selected (see
+    /// [`EqPreset::Custom`](crate::types::EqPreset::Custom)). The buds return
+    /// to the stored curve when the EQ preset is changed. Takes one gain for
+    /// each band of [`Service::custom_eq`], and keeps their other parameters.
+    ///
+    /// Filter coefficients are calculated like the beyerdynamic app does,
+    /// which has been verified for curves with at least one gain of 0 dB or
+    /// more.
+    pub async fn preview_custom_eq(&self, gains: &[f32]) -> Result<(), Error> {
+        use airoha::peq::{self, Coefficients, SampleRate, UiBand, UiExt};
+        use airoha::nvkey;
+
+        self.require_model(Model::Amiron300).await?;
+        let race = self.race()?;
+
+        if gains.iter().any(|g| !eq::GAIN_RANGE.contains(g)) {
+            return Err(Error::InvalidValue);
+        }
+
+        let mut ui = self.peq_ui_data().await?;
+        let ext = UiExt::decode(&nvkey::read(race, peq::NVKEY_UI_EXT).await?)?;
+
+        // The app reads the master gain from the device, but its effect on
+        // the coefficients has not been verified. It is zero in practice.
+        if ext.master_gain != 0 {
+            return Err(Error::Unsupported);
+        }
+
+        let gains: Vec<f64> = gains.iter().map(|g| *g as f64).collect();
+        if !ui.set_gains(&gains) {
+            return Err(Error::InvalidValue);
+        }
+
+        let filters: Vec<_> = ui.enabled().map(UiBand::filter).collect();
+        let sets = ext.sample_rates().into_iter()
+            .map(|rate| Coefficients::generate(&filters, rate))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let Some(reference) = sets.iter().find(|s| s.rate == SampleRate::R44_1) else {
+            return Err(Error::Peq(peq::Error::InvalidData));
+        };
+
+        // Like the app: UI data first (not answered), then the coefficients.
+        race.send(peq::CMD_REALTIME_UI, peq::realtime_ui_payload(&ui, reference.rescale()))?;
+
+        let command = peq::CMD_REALTIME_COEFFICIENTS;
+        let payload = peq::realtime_coefficients_payload(peq::PATH_A2DP, &sets);
+        let response = race.call(command, payload).await?;
+
+        match response[..] {
+            [0] => Ok(()),
+            [status] => Err(airoha::race::Error::Status { command, status }.into()),
+            _ => Err(airoha::race::Error::InvalidResponse { command, payload: response }.into()),
+        }
+    }
+
+    async fn custom_eq_qualcomm(&self) -> Result<Vec<eq::Band>, Error> {
         let count = self.eq_call(eq::cmd::BAND_COUNT, Bytes::new()).await?;
         let count = match count[..] {
             [count] if count > 0 => count,
@@ -498,16 +623,17 @@ mod test {
     use tokio::io::DuplexStream;
     use tokio_util::codec::Framed;
 
-    type Device = Framed<DuplexStream, Codec>;
+    type Device = Framed<DuplexStream, gaia::Codec>;
 
     fn setup() -> (Service, Device) {
         let (host, device) = tokio::io::duplex(1024);
 
-        let mut client = Client::new(Codec::new(4).wrap(host));
-        let service = Service::new(client.handle());
+        let (link, race) = crate::Link::new(host, Codec::new(4));
+        let mut client = Client::new(link);
+        let service = Service::new(client.handle()).with_race(race);
         tokio::spawn(async move { client.run().await });
 
-        (service, Codec::new(4).wrap(device))
+        (service, gaia::Codec::new(4).wrap(device))
     }
 
     fn packet(kind: PacketKind, id: u8, payload: &[u8]) -> Packet {
@@ -646,6 +772,87 @@ mod test {
         result.unwrap();
         assert_eq!(value.unwrap(), SettingValue::AncMode(AncMode::Off));
         assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn test_preview_custom_eq() {
+        use airoha::peq::{self, FilterType, UiBand, UiData};
+        use airoha::race::{self, FrameKind};
+
+        let (host, device) = tokio::io::duplex(1024);
+        let mut client = Client::new(gaia::Codec::new(4).wrap(host));
+        let (race, mut port) = race::channel();
+        let service = Service::new(client.handle()).with_race(race);
+        tokio::spawn(async move { client.run().await });
+        let mut device = gaia::Codec::new(4).wrap(device);
+
+        // UI data like on the AMIRON 300: five enabled bands.
+        let band = |filter, frequency| UiBand {
+            enabled: true, filter, frequency, gain: 0, bandwidth: frequency * 100 / 70, q: 70,
+        };
+        let disabled = UiBand { enabled: false, filter: FilterType::Peaking, frequency: 0, gain: 0, bandwidth: 0, q: 0 };
+        let ui = UiData {
+            auto_rescale: true,
+            reserved: [0; 4],
+            bands: [
+                band(FilterType::LowShelf, 15000), band(FilterType::Peaking, 25000),
+                band(FilterType::Peaking, 100000), band(FilterType::Peaking, 400000),
+                band(FilterType::HighShelf, 800000),
+                disabled, disabled, disabled, disabled, disabled,
+            ],
+        };
+        let ext = [0x65, 0, 0, 0, 0x65, 0, 0, 0, 0x06, 0, 0, 0, 0x05, 0, 0, 0, 0, 0];
+
+        let nvkey_response = |data: &[u8]| {
+            let mut payload = (data.len() as u16).to_le_bytes().to_vec();
+            payload.extend_from_slice(data);
+            race::Frame::new(FrameKind::Response, 0x0a00, payload)
+        };
+
+        let fake = async {
+            respond(&mut device, 0x00, &[0x02]).await;
+
+            let read = port.outgoing.recv().await.unwrap();
+            assert_eq!((read.command, &read.payload[..]), (0x0a00, &[0x00, 0xef, 0xe8, 0x03][..]));
+            port.incoming.send(nvkey_response(&ui.encode())).unwrap();
+
+            let read = port.outgoing.recv().await.unwrap();
+            assert_eq!(&read.payload[..2], &[0x10, 0xef]);
+            port.incoming.send(nvkey_response(&ext)).unwrap();
+
+            let ui_frame = port.outgoing.recv().await.unwrap();
+            let coefficients = port.outgoing.recv().await.unwrap();
+            port.incoming.send(race::Frame::new(FrameKind::Response, 0x0e03, &[0x00][..])).unwrap();
+
+            (ui_frame, coefficients)
+        };
+
+        let (result, (ui_frame, coefficients)) = tokio::join!(
+            service.preview_custom_eq(&[6.0, 0.0, 0.0, 0.0, -1.5]),
+            fake,
+        );
+        result.unwrap();
+
+        // UI data with the new gains and a rescale value of 0, twice.
+        assert_eq!(ui_frame.command, 0x0e2b);
+        assert_eq!(&ui_frame.payload[185..], &[0; 8]);
+        let sent = UiData::decode(&ui_frame.payload[..185]).unwrap();
+        let gains: Vec<i32> = sent.enabled().map(|b| b.gain).collect();
+        assert_eq!(gains, [600, 0, 0, 0, -150]);
+        assert_eq!(sent.bands[0].bandwidth, ui.bands[0].bandwidth);
+
+        // Coefficients for the A2DP path and the sample rates of the device
+        // (44.1 and 48 kHz).
+        assert_eq!(coefficients.command, 0x0e03);
+        assert_eq!(coefficients.payload[0], peq::PATH_A2DP);
+        let sets = peq::decode_table(&coefficients.payload[1..]).unwrap();
+        let rates: Vec<_> = sets.iter().map(|s| s.rate).collect();
+        assert_eq!(rates, [peq::SampleRate::R44_1, peq::SampleRate::R48]);
+        assert_eq!(sets[0].stages.len(), 5);
+
+        // Out of range.
+        let result = service.preview_custom_eq(&[7.0, 0.0, 0.0, 0.0, 0.0]).await;
+        assert!(matches!(result, Err(Error::InvalidValue)));
     }
 
     #[tokio::test]

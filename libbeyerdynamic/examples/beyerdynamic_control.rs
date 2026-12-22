@@ -10,6 +10,8 @@
 //!   touch <side> <gesture> <action>     change a touch control (AMIRON 300), e.g. right long-press volume-up
 //!   media <play-pause|next|previous>    control media playback
 //!   eq <band> <gain>                    set the gain of a custom EQ band in dB (AVENTHO 300)
+//!   eq-preview <gain>...                apply gains for all custom EQ bands in dB without
+//!                                       storing them (AMIRON 300, custom EQ must be selected)
 
 mod common;
 
@@ -31,8 +33,8 @@ async fn run() -> Result<()> {
         bail!("usage: beyerdynamic_control <address> <command> [args...]");
     }
 
-    let mut client = common::connect(&args[0]).await?;
-    let service = Service::new(client.handle());
+    let (mut client, race) = common::connect(&args[0]).await?;
+    let service = Service::new(client.handle()).with_race(race);
 
     tokio::select! {
         res = client.run() => {
@@ -115,6 +117,14 @@ async fn command(service: &Service, command: &str, args: &[String]) -> Result<()
             let bands = service.custom_eq().await?;
             let band = bands.get(band as usize).context("no such band")?;
             println!("{band}");
+        },
+        ("eq-preview", gains) if !gains.is_empty() => {
+            let gains = gains.iter()
+                .map(|g| g.parse::<f32>().context("invalid gain"))
+                .collect::<Result<Vec<_>>>()?;
+
+            service.preview_custom_eq(&gains).await?;
+            println!("Applied {gains:?}");
         },
         _ => bail!("invalid command or arguments"),
     }

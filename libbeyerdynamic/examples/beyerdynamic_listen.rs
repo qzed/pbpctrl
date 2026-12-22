@@ -22,8 +22,8 @@ async fn run() -> Result<()> {
 
     let address = std::env::args().nth(1).expect("need device address as argument");
 
-    let mut client = common::connect(&address).await?;
-    let service = Service::new(client.handle());
+    let (mut client, race) = common::connect(&address).await?;
+    let service = Service::new(client.handle()).with_race(race);
     let mut events = service.events()?;
 
     // Required for the AVENTHO 300.
