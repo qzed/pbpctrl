@@ -4,6 +4,7 @@
 /// What the custom EQ of a device offers, see
 /// [`Features::equalizer`](crate::Features::equalizer).
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EqualizerInfo {
     /// Bands, from low to high frequencies. Gains are given in this order.
     pub bands: Vec<EqBandInfo>,
@@ -47,6 +48,7 @@ impl EqualizerInfo {
 
 /// Description of a band of the custom EQ.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EqBandInfo {
     /// Short human-readable name, e.g. `Bass` or `100 Hz`.
     pub label: String,
@@ -65,6 +67,7 @@ impl EqBandInfo {
 
 /// Band of the custom EQ, with its gain.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EqBand {
     /// Short human-readable name, e.g. `Bass` or `100 Hz`.
     pub label: String,

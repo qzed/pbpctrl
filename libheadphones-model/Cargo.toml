@@ -1,0 +1,18 @@
+[package]
+name = "headphones-model"
+authors = ["Maximilian Luz <m@mxnluz.io>"]
+version = "0.1.0"
+edition = "2024"
+license = "MIT/Apache-2.0"
+description = "Data model for describing and controlling headphones and earbuds of different vendors"
+repository = "https://github.com/qzed/pbpctrl"
+
+[features]
+# Serialization of the model, e.g. to JSON.
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"], optional = true }
+
+[dev-dependencies]
+serde_json = "1.0"

@@ -45,7 +45,7 @@ impl Registry {
     pub async fn discover(&self, session: &rfcomm::Session) -> Result<Vec<Found>, Error> {
         let mut found = Vec::new();
 
-        for device in session.paired_devices().await? {
+        for device in session.paired_devices().await.map_err(Error::bluetooth)? {
             let info = match device.info().await {
                 Ok(info) => info,
                 Err(err) => {
@@ -71,7 +71,7 @@ impl Registry {
 
     /// Find the backend for a specific device.
     pub async fn find(&self, device: rfcomm::Device) -> Result<Found, Error> {
-        let info = device.info().await?;
+        let info = device.info().await.map_err(Error::bluetooth)?;
         let backend = self.probe(&info).ok_or(Error::Unsupported)?;
 
         Ok(Found { device, info, backend })

@@ -10,6 +10,9 @@ repository = "https://github.com/qzed/pbpctrl"
 [features]
 default = ["beyerdynamic", "googlepixel", "sound"]
 
+# Serialization of the data model, e.g. to JSON.
+serde = ["headphones-model/serde"]
+
 # Play a sound for tests that need one, e.g. the eartip seal test of the
 # Pixel Buds. Requires ALSA on Linux.
 sound = ["googlepixel?/sound"]
@@ -17,6 +20,7 @@ sound = ["googlepixel?/sound"]
 [dependencies]
 beyerdynamic = { path = "../libbeyerdynamic", optional = true }
 futures = "0.3.31"
+headphones-model = { path = "../libheadphones-model" }
 googlepixel = { path = "../libgooglepixel", default-features = false, optional = true }
 rfcomm = { path = "../librfcomm" }
 tokio = { version = "1.44.2", features = ["sync"] }

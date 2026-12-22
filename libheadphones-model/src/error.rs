@@ -7,7 +7,7 @@ use crate::{ActionId, FieldId, MonitorId, SettingId};
 #[derive(Debug)]
 pub enum Error {
     /// Bluetooth error, e.g. when connecting.
-    Bluetooth(rfcomm::Error),
+    Bluetooth(Box<dyn std::error::Error + Send + Sync>),
 
     /// The device does not support the device or operation, or no backend
     /// supports the device.
@@ -45,6 +45,11 @@ pub enum Error {
 }
 
 impl Error {
+    /// Wrap a Bluetooth error, e.g. when connecting.
+    pub fn bluetooth(err: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Bluetooth(Box::new(err))
+    }
+
     /// Wrap an error of a vendor crate.
     pub fn backend(err: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self::Backend(Box::new(err))
@@ -72,7 +77,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Bluetooth(err) => Some(err),
+            Self::Bluetooth(err) => Some(err.as_ref()),
             Self::Unsupported
             | Self::UnknownSetting(_)
             | Self::ReadOnly(_)
@@ -84,11 +89,5 @@ impl std::error::Error for Error {
             | Self::Unavailable => None,
             Self::Backend(err) => Some(err.as_ref()),
         }
-    }
-}
-
-impl From<rfcomm::Error> for Error {
-    fn from(err: rfcomm::Error) -> Self {
-        Self::Bluetooth(err)
     }
 }

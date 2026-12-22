@@ -16,6 +16,7 @@ use crate::{ActionId, Error, FieldId, GroupId, MonitorId};
 /// Description of a command a device runs, e.g. skipping to the next track
 /// or testing the fit of the eartips.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ActionInfo {
     /// Stable ID, e.g. `next-track`. Actions of different vendors with the
     /// same ID have the same meaning.
@@ -55,6 +56,7 @@ pub struct ActionInfo {
 /// Description of a stream of records a device reports while being
 /// monitored, e.g. detected head gestures.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MonitorInfo {
     /// Stable ID, e.g. `head-gestures`.
     pub id: MonitorId,
@@ -84,6 +86,7 @@ pub struct MonitorInfo {
 /// Description of a parameter of an action or monitor, or of a field of
 /// their records.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FieldInfo {
     /// Stable ID, e.g. `left-fit`.
     pub id: FieldId,
@@ -107,6 +110,8 @@ pub struct FieldInfo {
 /// fields. Fields without value are not available, e.g. the result for a
 /// bud that is in the case.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
 pub struct Record {
     pub values: Vec<(FieldId, Value)>,
 }
@@ -144,7 +149,7 @@ impl Record {
 /// Check the given parameters and fill in defaults, in the order of their
 /// descriptions. Fails with [`Error::InvalidParam`] if a parameter is unknown,
 /// missing, or its value is not offered.
-pub(crate) fn check_params(params: &[FieldInfo], given: Record) -> Result<Record, Error> {
+pub fn check_params(params: &[FieldInfo], given: Record) -> Result<Record, Error> {
     if let Some((id, _)) = given.values.iter().find(|(id, _)| !params.iter().any(|p| p.id == *id)) {
         return Err(Error::InvalidParam(id.clone()));
     }

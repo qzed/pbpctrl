@@ -640,12 +640,21 @@ dependencies = [
  "beyerdynamic",
  "futures",
  "googlepixel",
+ "headphones-model",
  "rfcomm",
  "tokio",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "headphones-model"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

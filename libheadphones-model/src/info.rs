@@ -6,6 +6,8 @@ use std::time::Duration;
 
 /// Part of a device, e.g. a bud of earbuds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum Part {
     /// The device as a whole, e.g. headphones.
     Device,
@@ -51,6 +53,7 @@ impl fmt::Display for Part {
 
 /// Battery levels of all parts of a device with a battery.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Battery {
     pub levels: Vec<BatteryLevel>,
 }
@@ -64,6 +67,7 @@ impl Battery {
 
 /// Battery level of a part of a device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BatteryLevel {
     pub part: Part,
 
@@ -74,12 +78,15 @@ pub struct BatteryLevel {
     /// Whether the battery is being charged, if reported.
     pub charging: Option<ChargingState>,
 
-    /// Remaining time of use, if reported.
+    /// Remaining time of use, if reported. Serialized in seconds.
+    #[cfg_attr(feature = "serde", serde(default, with = "seconds"))]
     pub remaining: Option<Duration>,
 }
 
 /// Whether a battery is being charged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum ChargingState {
     NotCharging,
 
@@ -109,6 +116,7 @@ impl fmt::Display for ChargingState {
 
 /// Details about a device, e.g. for an "about" page.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Details {
     /// Name stored on the device, if it has one. The name known to the
     /// system may differ.
@@ -126,4 +134,21 @@ pub struct Details {
     /// Other information provided by the vendor crate, as pairs of a
     /// human-readable label and value.
     pub other: Vec<(String, String)>,
+}
+
+
+/// Serialization of an optional duration in whole seconds.
+#[cfg(feature = "serde")]
+mod seconds {
+    use std::time::Duration;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &Option<Duration>, serializer: S) -> Result<S::Ok, S::Error> {
+        value.map(|d| d.as_secs()).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Duration>, D::Error> {
+        Ok(Option::<u64>::deserialize(deserializer)?.map(Duration::from_secs))
+    }
 }

@@ -7,6 +7,8 @@ use crate::SettingId;
 
 /// Change reported by a device, see [`Device::events`](crate::Device::events).
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum Event {
     /// A setting has changed, e.g. via the controls of the device or another
     /// connected app. Also reported for changes made via this connection.

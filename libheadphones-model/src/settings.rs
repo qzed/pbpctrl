@@ -8,6 +8,7 @@ use crate::{ChoiceName, Error, GroupId, SettingId};
 
 /// Description of a setting or state of a device.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SettingInfo {
     /// Stable ID, in kebab case, e.g. `anc-mode`. Settings of different
     /// vendors with the same ID have the same meaning, but may offer
@@ -60,6 +61,8 @@ impl SettingInfo {
 
 /// Whether something can be changed or is reported by the device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum Category {
     /// Configuration that can be read and changed, e.g. the noise control
     /// mode.
@@ -73,6 +76,8 @@ pub enum Category {
 
 /// Unit of a number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum Unit {
     Percent,
     Decibel,
@@ -95,6 +100,8 @@ impl Unit {
 
 /// Type of values, and the values offered.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum ValueKind {
     /// On or off.
     Bool,
@@ -296,6 +303,7 @@ fn round(value: f64, step: Option<f64>) -> String {
 
 /// Option of a value with choices.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Choice {
     /// ID of this choice, unique for the setting. Usually the value sent to
     /// the device.
@@ -314,6 +322,8 @@ pub struct Choice {
 
 /// Value of a setting or state.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum Value {
     Bool(bool),
     Int(i64),

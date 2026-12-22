@@ -12,6 +12,7 @@ use crate::settings::SettingInfo;
 /// Description of a connected device, see
 /// [`Device::describe`](crate::Device::describe).
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Description {
     /// Vendor, e.g. `Google`.
     pub vendor: String,
@@ -72,6 +73,7 @@ impl Description {
 /// Group of related settings, states, actions, and monitors, e.g. `Voice
 /// prompts`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GroupInfo {
     /// Stable ID, e.g. `voice-prompts`.
     pub id: GroupId,
@@ -86,6 +88,8 @@ pub struct GroupInfo {
 
 /// Model of a device.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum Model {
     /// Name of the model, e.g. `Pixel Buds Pro 2`.
     Known(String),
@@ -107,6 +111,7 @@ impl fmt::Display for Model {
 
 /// Features available for a device in addition to the settings.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Features {
     /// Battery levels, see [`Device::battery`](crate::Device::battery).
     pub battery: bool,
@@ -124,6 +129,8 @@ pub struct Features {
 
 /// Type of device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum FormFactor {
     /// Earbuds with a charging case.
     Earbuds,

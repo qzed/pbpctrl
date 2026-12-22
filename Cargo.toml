@@ -9,6 +9,7 @@ members = [
     "libgfps",
     "libgooglepixel",
     "libheadphones",
+    "libheadphones-model",
     "libmaestro",
     "librfcomm",
 ]

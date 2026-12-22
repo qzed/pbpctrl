@@ -46,7 +46,7 @@ impl Backend for GooglePixel {
         _info: &'a rfcomm::DeviceInfo,
     ) -> BoxFuture<'a, Result<Connection, Error>> {
         async move {
-            let stream = device.connect(googlepixel::UUID).await?;
+            let stream = device.connect(googlepixel::UUID).await.map_err(Error::bluetooth)?;
             let (mut client, service) = googlepixel::connect(stream).await
                 .map_err(Error::backend)?;
 

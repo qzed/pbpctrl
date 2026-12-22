@@ -45,7 +45,7 @@ impl Backend for Beyerdynamic {
         async move {
             let transport = Transport::detect(info).ok_or(Error::Unsupported)?;
 
-            let stream = device.connect(transport.uuid()).await?;
+            let stream = device.connect(transport.uuid()).await.map_err(Error::bluetooth)?;
             let (mut client, service) = beyerdynamic::connect(stream, transport);
 
             let driver: Driver = Box::pin(async move {
