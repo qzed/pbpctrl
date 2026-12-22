@@ -9,6 +9,7 @@
 //!   voice-prompt <type> <on|off>        enable or disable a voice prompt type, e.g. anc-on
 //!   touch <side> <gesture> <action>     change a touch control (AMIRON 300), e.g. right long-press volume-up
 //!   media <play-pause|next|previous>    control media playback
+//!   eq <band> <gain>                    set the gain of a custom EQ band in dB (AVENTHO 300)
 
 mod common;
 
@@ -104,6 +105,16 @@ async fn command(service: &Service, command: &str, args: &[String]) -> Result<()
             };
 
             service.media_control(control).await?;
+        },
+        ("eq", [band, gain]) => {
+            let band: u8 = band.parse().context("invalid band")?;
+            let gain: f32 = gain.parse().context("invalid gain")?;
+
+            service.set_custom_eq_gain(band, gain).await?;
+
+            let bands = service.custom_eq().await?;
+            let band = bands.get(band as usize).context("no such band")?;
+            println!("{band}");
         },
         _ => bail!("invalid command or arguments"),
     }

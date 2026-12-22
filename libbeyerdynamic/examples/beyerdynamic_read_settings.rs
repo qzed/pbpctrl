@@ -103,6 +103,19 @@ async fn read(service: &Service) -> Result<()> {
         Err(e) => println!("  error: {e}"),
     }
 
+    if model == Model::Aventho300 {
+        println!();
+        println!("Custom EQ:");
+        match service.custom_eq().await {
+            Ok(bands) => {
+                for (i, band) in bands.iter().enumerate() {
+                    println!("  {i}: {band}");
+                }
+            },
+            Err(e) => println!("  error: {e}"),
+        }
+    }
+
     if model == Model::Amiron300 {
         println!();
         println!("Touch controls:");

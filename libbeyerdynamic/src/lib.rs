@@ -14,6 +14,7 @@
 //! - [`types`]: Types of the information provided by the device.
 //! - [`settings`]: Settings that can be read and changed.
 //! - [`controls`]: Touch controls, voice prompts, and media control.
+//! - [`eq`]: Custom EQ of the AVENTHO 300.
 //! - [`service`]: High-level access to information, settings, and events.
 
 use gaia::VendorId;
@@ -21,6 +22,7 @@ use uuid::{uuid, Uuid};
 
 pub mod codec;
 pub mod controls;
+pub mod eq;
 pub mod settings;
 pub mod service;
 pub mod types;

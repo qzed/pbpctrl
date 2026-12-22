@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use crate::controls::{MediaControl, PlayStatus, TouchControls, VoicePrompts};
 use crate::settings::{InvalidValue, SettingId, SettingValue};
 use crate::types::{Battery, Color, FirmwareVersion, InvalidPayload, Model, RemainingTime};
-use crate::{FEATURE, VENDOR};
+use crate::{eq, FEATURE, VENDOR};
 
 
 /// Commands for reading information, i.e. not settings.
@@ -61,6 +61,9 @@ pub enum Error {
 
     /// The value or command cannot be sent to the device.
     InvalidValue,
+
+    /// The operation is not supported by this model.
+    Unsupported,
 }
 
 impl fmt::Display for Error {
@@ -71,6 +74,7 @@ impl fmt::Display for Error {
                 write!(f, "invalid payload for command 0x{command:02x}: {payload:02x?}")
             },
             Self::InvalidValue => write!(f, "invalid value"),
+            Self::Unsupported => write!(f, "not supported by this model"),
         }
     }
 }
@@ -325,6 +329,47 @@ impl Service {
         let payload = VoicePrompts::encode_single(ty, enabled).ok_or(Error::InvalidValue)?;
 
         self.write_raw(cmd::SET_VOICE_PROMPTS, payload.to_vec()).await?;
+        Ok(())
+    }
+
+    /// Bands of the custom EQ. Only supported by the AVENTHO 300.
+    pub async fn custom_eq(&self) -> Result<Vec<eq::Band>, Error> {
+        self.require_model(Model::Aventho300).await?;
+
+        let count = self.eq_call(eq::cmd::BAND_COUNT, Bytes::new()).await?;
+        let count = match count[..] {
+            [count] if count > 0 => count,
+            _ => return Err(Error::InvalidPayload { command: eq::cmd::BAND_COUNT, payload: count }),
+        };
+
+        let payload = self.eq_call(eq::cmd::BANDS, Bytes::from(vec![0, count - 1])).await?;
+        eq::Band::decode_list(&payload)
+            .map_err(|_| Error::InvalidPayload { command: eq::cmd::BANDS, payload })
+    }
+
+    /// Change the gain of a band of the custom EQ, in dB, see
+    /// [`eq::GAIN_RANGE`]. Only supported by the AVENTHO 300.
+    ///
+    /// This only takes effect if the custom EQ is selected, see
+    /// [`EqPreset::Custom`](crate::types::EqPreset::Custom).
+    pub async fn set_custom_eq_gain(&self, band: u8, gain: f32) -> Result<(), Error> {
+        self.require_model(Model::Aventho300).await?;
+
+        let payload = eq::encode_gain(band, gain).ok_or(Error::InvalidValue)?;
+        self.eq_call(eq::cmd::SET_GAINS, Bytes::from(payload)).await?;
+        Ok(())
+    }
+
+    async fn eq_call(&self, command: u8, payload: Bytes) -> Result<Bytes, Error> {
+        let command = CommandId::new(eq::FEATURE, command);
+        Ok(self.handle.call(eq::VENDOR, command, payload).await?)
+    }
+
+    async fn require_model(&self, model: Model) -> Result<(), Error> {
+        if self.model().await? != model {
+            return Err(Error::Unsupported);
+        }
+
         Ok(())
     }
 
