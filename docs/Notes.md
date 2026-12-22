@@ -142,7 +142,7 @@ If this is indeed the level of the case, it is likely the last value known to th
 
 ## beyerdynamic AMIRON 300
 
-The AMIRON 300 is based on an Airoha chip (its Device ID vendor is `0x0094`, Airoha), but settings are changed via a protocol that uses the framing of Qualcomm's GAIA protocol.
+The AMIRON 300 is based on an Airoha chip (its Device ID vendor is `0x0094`, Airoha, and via the Fast Pair message stream it reports the SDK version `IoT_SDK_for_BT_Audio_V3.10.0.AB156x`, i.e. the AB156x series), but settings are changed via a protocol that uses the framing of Qualcomm's GAIA protocol.
 According to [PairFree][pairfree-beyerdynamic], which derived its information from the beyerdynamic Android app (`com.beyerdynamic.app`), the same commands are also used on other current beyerdynamic models, including the AVENTHO 300.
 The latter is Qualcomm-based and uses actual GAIA v3, partially also with Qualcomm's own commands.
 The information below has been verified on the AMIRON 300 (firmware 3.2.1), partially by capturing the traffic of the beyerdynamic app (version 3.1) via the Android HCI snoop log.
@@ -186,8 +186,8 @@ Commands used by the app and verified with the buds (read / write):
 | `06` | | Battery | Left, right, and case level in percent |
 | `14` | | Firmware versions | `03 02 01 03 02 01 00 00 00`: 3.2.1 for both buds, the last entry is unknown |
 | `15` | | Earbud color (according to PairFree) | `00 03` |
-| `30` | `31` | ANC level | 1 to 5 |
-| `32` | `33` | Transparency level | 0 to 5 |
+| `30` | `31` | ANC level, if not adaptive | 0 to 5 |
+| `32` | `33` | Transparency level | 0 to 5 (no adaptive variant) |
 | `34` | `35` | Wind noise reduction | 0 or 1 |
 | `36` | | Adaptive ANC level | Read-only, also sent as notification (seen: 1, 2) |
 | `37` | `38` | Adaptive ANC | 1: on, 0: off |
