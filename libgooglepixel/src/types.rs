@@ -102,9 +102,9 @@ pub struct Battery {
 impl Battery {
     pub fn from_info(info: &BatteryInfo) -> Self {
         Self {
-            left: info.left.as_ref().map(BatteryLevel::from_info),
-            right: info.right.as_ref().map(BatteryLevel::from_info),
-            case: info.case.as_ref().map(BatteryLevel::from_info),
+            left: info.left.as_ref().and_then(BatteryLevel::from_info),
+            right: info.right.as_ref().and_then(BatteryLevel::from_info),
+            case: info.case.as_ref().and_then(BatteryLevel::from_info),
         }
     }
 }
@@ -118,11 +118,19 @@ pub struct BatteryLevel {
 }
 
 impl BatteryLevel {
-    pub fn from_info(info: &DeviceBatteryInfo) -> Self {
-        Self {
+    /// The level, if known.
+    ///
+    /// A bud reports 0% for a moment when it is taken out of the case,
+    /// before its actual level. A bud that is really empty is off and does
+    /// not report anything, so a level of 0% is unknown unless charging.
+    pub fn from_info(info: &DeviceBatteryInfo) -> Option<Self> {
+        let level = Self {
             percent: info.level.clamp(0, 100) as u8,
             charging: ChargingState::from_raw(info.state),
-        }
+        };
+
+        let charging = matches!(level.charging, ChargingState::Charging | ChargingState::ChargingWireless);
+        (level.percent > 0 || charging).then_some(level)
     }
 }
 
@@ -195,5 +203,14 @@ mod test {
         assert_eq!(battery.case, None);
         assert_eq!(battery.left, Some(BatteryLevel { percent: 80, charging: ChargingState::Charging }));
         assert_eq!(battery.right, Some(BatteryLevel { percent: 75, charging: ChargingState::Unknown }));
+
+        // Reported for a moment when a bud is taken out of the case.
+        let empty = |state: BatteryState| DeviceBatteryInfo { level: 0, state: state.into() };
+        assert_eq!(BatteryLevel::from_info(&empty(BatteryState::BatteryNotCharging)), None);
+        assert_eq!(BatteryLevel::from_info(&empty(BatteryState::Unknown)), None);
+        assert_eq!(
+            BatteryLevel::from_info(&empty(BatteryState::BatteryCharging)),
+            Some(BatteryLevel { percent: 0, charging: ChargingState::Charging }),
+        );
     }
 }
