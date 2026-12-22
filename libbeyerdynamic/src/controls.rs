@@ -22,6 +22,18 @@ pub enum Side {
 }
 
 impl Side {
+    /// Both sides.
+    pub const ALL: [Side; 2] = [Side::Left, Side::Right];
+
+    /// Short human-readable name of this side.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Left => "Left",
+            Self::Right => "Right",
+            Self::Unknown(_) => "Unknown",
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Left => "left",
@@ -58,6 +70,31 @@ pub enum Gesture {
 }
 
 impl Gesture {
+    /// Known gestures.
+    pub const ALL: [Gesture; 7] = [
+        Gesture::SingleTap,
+        Gesture::DoubleTap,
+        Gesture::TripleTap,
+        Gesture::LongPress,
+        Gesture::SingleTapLongPress,
+        Gesture::DoubleTapLongPress,
+        Gesture::FourTaps,
+    ];
+
+    /// Short human-readable name of this gesture.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::SingleTap => "Single tap",
+            Self::DoubleTap => "Double tap",
+            Self::TripleTap => "Triple tap",
+            Self::LongPress => "Touch and hold",
+            Self::SingleTapLongPress => "Tap, then touch and hold",
+            Self::DoubleTapLongPress => "Double tap, then touch and hold",
+            Self::FourTaps => "Four taps",
+            Self::Unknown(_) => "Unknown",
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::SingleTap => "single-tap",
@@ -132,6 +169,23 @@ impl Action {
         Action::SwitchAudioSource,
     ];
 
+    /// Short human-readable name of this action.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::PlayPause => "Play or pause",
+            Self::NextTrack => "Next track",
+            Self::PreviousTrack => "Previous track",
+            Self::VoiceAssistant => "Voice assistant",
+            Self::VolumeUp => "Volume up",
+            Self::VolumeDown => "Volume down",
+            Self::SwitchAncMode => "Switch noise control",
+            Self::SwitchTransparency => "Switch transparency",
+            Self::SwitchAudioSource => "Switch audio source",
+            Self::Unknown(_) => "Unknown",
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::None => "none",
@@ -169,6 +223,15 @@ pub struct Slot {
 impl Slot {
     pub fn new(side: Side, gesture: Gesture) -> Self {
         Self { side, gesture }
+    }
+
+    /// Slots the app offers on the given model, i.e. those with offered
+    /// actions, see [`Gesture::offered_actions`].
+    pub fn offered(model: Model) -> Vec<Slot> {
+        Side::ALL.into_iter()
+            .flat_map(|side| Gesture::ALL.into_iter().map(move |gesture| Slot::new(side, gesture)))
+            .filter(|slot| !slot.gesture.offered_actions(model).is_empty())
+            .collect()
     }
 
     fn decode(value: u8) -> Self {
@@ -300,6 +363,40 @@ impl VoicePrompts {
         names.get(ty as usize).copied().filter(|n| !n.is_empty())
     }
 
+    /// Short human-readable name of a voice prompt type on the given model.
+    pub fn label(model: Model, ty: u8) -> Option<&'static str> {
+        let label = match Self::name(model, ty)? {
+            "power-off" => "Power off",
+            "power-on" => "Power on",
+            "power" => "Power on and off",
+            "battery-low" => "Low battery",
+            "battery" => "Battery",
+            "anc-on" => "Noise cancelling on",
+            "anc-off" => "Noise cancelling off",
+            "anc-mode" => "Noise control mode",
+            "transparency" => "Transparency",
+            "pairing" => "Pairing",
+            "connected" => "Connected",
+            "connection" => "Connection",
+            "bluetooth-connection" => "Bluetooth connection",
+            "volume-max" => "Maximum volume",
+            "volume-min" => "Minimum volume",
+            "ringtone" => "Ringtone",
+            "single-tap" => "Single tap",
+            "double-tap" => "Double tap",
+            "triple-tap" => "Triple tap",
+            "double-tap-hold" => "Double tap and hold",
+            "ear-connected" => "Bud inserted",
+            "ear-disconnected" => "Bud removed",
+            "audio-codec" => "Audio codec",
+            "sidetone" => "Sidetone",
+            "microphone" => "Microphone",
+            _ => return None,
+        };
+
+        Some(label)
+    }
+
     /// Types the app offers on the given model.
     pub fn offered(model: Model) -> &'static [u8] {
         match model {
@@ -327,6 +424,18 @@ pub enum PlayStatus {
 }
 
 impl PlayStatus {
+    /// Known states.
+    pub const ALL: [PlayStatus; 2] = [PlayStatus::Playing, PlayStatus::Paused];
+
+    /// Short human-readable name of this state.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Playing => "Playing",
+            Self::Paused => "Paused",
+            Self::Unknown(_) => "Unknown",
+        }
+    }
+
     pub fn decode(payload: &[u8]) -> Result<Self, InvalidPayload> {
         match *payload {
             [value] => Ok(Self::from_primitive(value)),
@@ -365,6 +474,51 @@ pub enum MediaControl {
     NextTrack = 2,
 }
 
+impl MediaControl {
+    pub const ALL: [MediaControl; 3] = [MediaControl::PlayPause, MediaControl::NextTrack, MediaControl::PreviousTrack];
+
+    /// Name of this command, in kebab case.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::PlayPause => "play-pause",
+            Self::PreviousTrack => "previous-track",
+            Self::NextTrack => "next-track",
+        }
+    }
+
+    /// Short human-readable name of this command.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::PlayPause => "Play or pause",
+            Self::PreviousTrack => "Previous track",
+            Self::NextTrack => "Next track",
+        }
+    }
+
+    /// Human-readable description of this command.
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::PlayPause => "Play or pause the audio of the connected source.",
+            Self::PreviousTrack => "Skip to the previous track of the connected source.",
+            Self::NextTrack => "Skip to the next track of the connected source.",
+        }
+    }
+}
+
+impl fmt::Display for MediaControl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.name())
+    }
+}
+
+impl std::str::FromStr for MediaControl {
+    type Err = InvalidPayload;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL.into_iter().find(|c| c.name() == s).ok_or(InvalidPayload)
+    }
+}
+
 
 #[cfg(test)]
 mod test {
@@ -392,6 +546,12 @@ mod test {
 
         assert!(!controls.set(Slot::new(Side::Left, Gesture::FourTaps), Action::None));
 
+        // The AMIRON 300 offers all slots it has.
+        let offered = Slot::offered(Model::Amiron300);
+        assert_eq!(offered.len(), 10);
+        assert!(offered.iter().all(|slot| controls.get(*slot).is_some()));
+        assert!(Slot::offered(Model::Aventho300).is_empty());
+
         assert_eq!(TouchControls::decode(&[0x00]), Err(InvalidPayload));
         assert_eq!(TouchControls::decode(&[]), Err(InvalidPayload));
     }
@@ -410,6 +570,13 @@ mod test {
         assert_eq!(VoicePrompts::name(Model::Amiron300, 3), Some("anc-on"));
         assert_eq!(VoicePrompts::name(Model::Aventho300, 4), Some("anc-mode"));
         assert_eq!(VoicePrompts::name(Model::Aventho300, 0), None);
+
+        // All offered types have names and labels.
+        for model in [Model::Amiron300, Model::Aventho300] {
+            for ty in VoicePrompts::offered(model) {
+                assert!(VoicePrompts::label(model, *ty).is_some(), "{ty}");
+            }
+        }
 
         assert_eq!(VoicePrompts::decode(&[]), Err(InvalidPayload));
         assert_eq!(VoicePrompts::decode(&[0x00, 0x02]), Err(InvalidPayload));

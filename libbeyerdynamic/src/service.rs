@@ -12,7 +12,7 @@ use gaia::{ClientHandle, CommandId, Packet, PacketKind};
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
-use crate::controls::{MediaControl, PlayStatus, TouchControls, VoicePrompts};
+use crate::controls::{Action, MediaControl, PlayStatus, Slot, TouchControls, VoicePrompts};
 use crate::settings::{InvalidValue, SettingId, SettingValue};
 use crate::types::{
     Battery, ColorInfo, EqPreset, Firmware, InvalidPayload, Model, RemainingTime, SerialNumbers,
@@ -198,6 +198,10 @@ struct State {
     feature_version: OnceCell<u8>,
     registered: OnceCell<()>,
     anc_mode_written: Mutex<Option<Instant>>,
+
+    /// Held while changing a single touch control slot, which reads and
+    /// writes all of them.
+    touch_controls: tokio::sync::Mutex<()>,
 }
 
 impl Service {
@@ -379,6 +383,20 @@ impl Service {
         self.require_model(Model::Amiron300).await?;
         self.write_raw(cmd::SET_TOUCH_CONTROLS, controls.encode()).await?;
         Ok(())
+    }
+
+    /// Change the action of a single touch control slot, keeping the others.
+    /// Fails with [`Error::Unsupported`] if the device does not have the
+    /// slot.
+    pub async fn set_touch_control(&self, slot: Slot, action: Action) -> Result<(), Error> {
+        let _lock = self.state.touch_controls.lock().await;
+
+        let mut controls = self.touch_controls().await?;
+        if !controls.set(slot, action) {
+            return Err(Error::Unsupported);
+        }
+
+        self.set_touch_controls(&controls).await
     }
 
     /// Voice prompt types and whether they are enabled.
