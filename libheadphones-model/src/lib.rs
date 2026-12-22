@@ -7,6 +7,7 @@
 //! feature adds serialization.
 //!
 //! - [`id`]: Identifiers of settings, actions, and other things.
+//! - [`known`]: Identifiers that mean the same for all vendors.
 //! - [`description`]: What a device is, and what it offers.
 //! - [`property`]: Settings and states.
 //! - [`value`]: Generic value model of properties and records.
@@ -21,6 +22,7 @@ pub mod description;
 pub mod eq;
 pub mod id;
 pub mod info;
+pub mod known;
 pub mod property;
 pub mod value;
 

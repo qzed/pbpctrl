@@ -7,7 +7,7 @@
 use headphones_model as generic;
 use headphones_model::{
     Access, Change, Choice, ChoiceName, Description, Details, EqBandInfo, EqualizerInfo, Features, FormFactor,
-    GroupId, GroupInfo, Part, PropertyId, PropertyInfo, Value, ValueKind,
+    GroupId, GroupInfo, Part, PropertyId, PropertyInfo, Value, ValueKind, known,
 };
 
 use num_enum::FromPrimitive;
@@ -113,8 +113,17 @@ fn optional<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
 
 
 impl Group {
+    /// ID of this group, one of the well-known groups.
     pub fn id(&self) -> GroupId {
-        GroupId::from_static(self.name())
+        match self {
+            Self::NoiseControl => known::group::NOISE_CONTROL,
+            Self::Sound => known::group::SOUND,
+            Self::Controls => known::group::CONTROLS,
+            Self::Calls => known::group::CALLS,
+            Self::VoicePrompts => known::group::VOICE_PROMPTS,
+            Self::Connection => known::group::CONNECTION,
+            Self::Device => known::group::DEVICE,
+        }
     }
 
     pub fn info(&self) -> GroupInfo {
@@ -124,8 +133,13 @@ impl Group {
 
 
 impl SettingId {
+    /// ID of this setting, a well-known one where it applies.
     pub fn id(&self) -> PropertyId {
-        PropertyId::from_static(self.name())
+        match self {
+            Self::AncMode => known::property::ANC_MODE,
+            Self::LowLatency => known::property::LOW_LATENCY,
+            id => PropertyId::from_static(id.name()),
+        }
     }
 
     /// Description of this setting on the given model.
@@ -322,11 +336,20 @@ mod test {
     const MODELS: [Model; 3] = [Model::Amiron300, Model::Aventho300, Model::Unknown(0)];
 
     #[test]
-    fn test_descriptions() {
-        // All names are valid IDs, which panics otherwise.
+    fn test_ids() {
+        // IDs are the names of this crate, and valid.
         for group in Group::ALL {
-            group.info();
+            assert_eq!(group.id(), group.name());
         }
+
+        for id in SettingId::ALL {
+            assert!(PropertyId::new(id.name()).is_ok(), "{id}");
+            assert_eq!(id.id(), id.name());
+        }
+    }
+
+    #[test]
+    fn test_descriptions() {
 
         for model in MODELS {
             for id in SettingId::ALL {

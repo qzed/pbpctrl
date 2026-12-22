@@ -20,16 +20,19 @@ use std::str::FromStr;
 pub struct Id(Cow<'static, str>);
 
 impl Id {
-    /// Identifier with a name fixed in code, e.g. by a vendor crate.
+    /// Identifier with a name fixed in code, e.g. by a vendor crate. Can be
+    /// used for constants, see [`known`](crate::known).
     ///
     /// # Panics
     ///
-    /// Panics if the name is not valid, see [`Id`].
-    pub fn from_static(name: &'static str) -> Self {
-        match Self::check(name) {
-            Ok(()) => Self(Cow::Borrowed(name)),
-            Err(err) => panic!("{err}"),
+    /// Panics if the name is not valid, see [`Id`], which fails the build
+    /// for constants.
+    pub const fn from_static(name: &'static str) -> Self {
+        if !is_valid(name) {
+            panic!("invalid identifier: expected lowercase words separated by dashes");
         }
+
+        Self(Cow::Borrowed(name))
     }
 
     /// Identifier with the given name. Fails if it is not valid, see [`Id`].
@@ -44,17 +47,41 @@ impl Id {
     }
 
     fn check(name: &str) -> Result<(), InvalidId> {
-        let valid = !name.is_empty()
-            && name.split('-').all(|word| {
-                !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-            });
-
-        if valid {
+        if is_valid(name) {
             Ok(())
         } else {
             Err(InvalidId(name.into()))
         }
     }
+}
+
+/// Whether the name consists of words of lowercase letters and digits,
+/// separated by single dashes.
+const fn is_valid(name: &str) -> bool {
+    let bytes = name.as_bytes();
+
+    // Whether the previous byte is a dash, or the start.
+    let mut dash = true;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+
+        if b == b'-' {
+            if dash {
+                return false;
+            }
+            dash = true;
+        } else if b.is_ascii_lowercase() || b.is_ascii_digit() {
+            dash = false;
+        } else {
+            return false;
+        }
+
+        i += 1;
+    }
+
+    !dash
 }
 
 impl Deref for Id {
@@ -159,7 +186,7 @@ macro_rules! id_type {
             /// # Panics
             ///
             /// Panics if the name is not valid, see [`Id`].
-            pub fn from_static(name: &'static str) -> Self {
+            pub const fn from_static(name: &'static str) -> Self {
                 Self(Id::from_static(name))
             }
 

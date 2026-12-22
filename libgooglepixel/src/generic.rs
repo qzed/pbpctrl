@@ -8,7 +8,7 @@ use headphones_model as generic;
 use headphones_model::{
     Access, ActionInfo, Change, Choice, ChoiceName, Description, Details, EqBandInfo, EqualizerInfo, Features,
     FieldId, FieldInfo, FormFactor, GroupId, GroupInfo, MonitorInfo, Part, PropertyId, PropertyInfo, Record,
-    Unit, Value, ValueKind,
+    Unit, Value, ValueKind, known,
 };
 
 use maestro::service::settings::{self as raw, AncState, RegularActionTarget};
@@ -118,8 +118,17 @@ impl Service {
 
 
 impl Group {
+    /// ID of this group, one of the well-known groups.
     pub fn id(&self) -> GroupId {
-        GroupId::from_static(self.name())
+        match self {
+            Self::NoiseControl => known::group::NOISE_CONTROL,
+            Self::Sound => known::group::SOUND,
+            Self::Controls => known::group::CONTROLS,
+            Self::Calls => known::group::CALLS,
+            Self::Hearing => known::group::HEARING,
+            Self::Connection => known::group::CONNECTION,
+            Self::Device => known::group::DEVICE,
+        }
     }
 
     pub fn info(&self) -> GroupInfo {
@@ -129,8 +138,12 @@ impl Group {
 
 
 impl SettingId {
+    /// ID of this setting, a well-known one where it applies.
     pub fn id(&self) -> PropertyId {
-        PropertyId::from_static(self.name())
+        match self {
+            Self::AncMode => known::property::ANC_MODE,
+            id => PropertyId::from_static(id.name()),
+        }
     }
 
     /// Description of this setting on the given model.
@@ -245,8 +258,12 @@ fn action(number: u32) -> RegularActionTarget {
 
 
 impl StateId {
+    /// ID of this state, a well-known one where it applies.
     pub fn id(&self) -> PropertyId {
-        PropertyId::from_static(self.name())
+        match self {
+            Self::LowLatency => known::property::LOW_LATENCY,
+            id => PropertyId::from_static(id.name()),
+        }
     }
 
     /// Description of this state.
@@ -521,11 +538,33 @@ mod test {
     const MODELS: [Model; 3] = [Model::PixelBudsPro, Model::PixelBudsPro2, Model::Unknown(0)];
 
     #[test]
-    fn test_descriptions() {
-        // All names are valid IDs, which panics otherwise.
+    fn test_ids() {
+        // IDs are the names of this crate, and valid.
         for group in Group::ALL {
-            group.info();
+            assert_eq!(group.id(), group.name());
         }
+
+        for id in SettingId::ALL {
+            assert!(PropertyId::new(id.name()).is_ok(), "{id}");
+            assert_eq!(id.id(), id.name());
+        }
+
+        for id in StateId::ALL {
+            assert!(PropertyId::new(id.name()).is_ok(), "{id}");
+            assert_eq!(id.id(), id.name());
+        }
+
+        for id in ActionId::ALL {
+            assert!(generic::ActionId::new(id.name()).is_ok(), "{id}");
+        }
+
+        for id in MonitorId::ALL {
+            assert!(generic::MonitorId::new(id.name()).is_ok(), "{id}");
+        }
+    }
+
+    #[test]
+    fn test_descriptions() {
 
         for model in MODELS {
             for id in SettingId::ALL {
