@@ -663,6 +663,41 @@ impl Service {
         self.read(id.read_command(), |p| id.decode(p)).await
     }
 
+    /// Read several settings, in the given order. Settings sharing a
+    /// command, e.g. the functions of the wearing detection, are read once.
+    pub async fn get_many(&self, ids: &[SettingId]) -> Vec<Result<SettingValue, Error>> {
+        let mut read: Vec<(u8, Bytes)> = Vec::new();
+        let mut results = Vec::with_capacity(ids.len());
+
+        for id in ids {
+            let command = id.read_command();
+            let shared = SettingId::for_read_command(command).count() > 1;
+
+            if !shared {
+                results.push(self.get(*id).await);
+                continue;
+            }
+
+            if let Err(err) = self.require_setting(*id).await {
+                results.push(Err(err));
+                continue;
+            }
+
+            let payload = match read.iter().find(|(c, _)| *c == command) {
+                Some((_, payload)) => Ok(payload.clone()),
+                None => self.read_raw(command).await.inspect(|p| read.push((command, p.clone()))),
+            };
+
+            let value = payload.and_then(|payload| {
+                id.decode(&payload).map_err(|_| Error::InvalidPayload { command, payload })
+            });
+
+            results.push(value);
+        }
+
+        results
+    }
+
     /// Change a setting.
     ///
     /// The device responds with the new value, which does not necessarily
@@ -870,6 +905,28 @@ mod test {
         assert!(matches!(result, Err(Error::Unsupported)));
         let result = service.feature_version().await;
         assert!(matches!(result, Err(Error::Unsupported)));
+    }
+
+    #[tokio::test]
+    async fn test_read_many() {
+        let (service, mut device) = setup();
+
+        let ids = [SettingId::WearingPlayPause, SettingId::EqPreset, SettingId::WearingCalls, SettingId::LedBrightness];
+
+        // The functions of the wearing detection are read once, the LED
+        // brightness is not supported by the AMIRON 300.
+        let device_side = async {
+            respond(&mut device, 0x00, &[0x02]).await;
+            respond(&mut device, 0x64, &[0x00, 0x05, 0x08]).await;
+            respond(&mut device, 0x44, &[0x09]).await;
+        };
+        let (values, _) = tokio::join!(service.get_many(&ids), device_side);
+
+        assert_eq!(values.len(), 4);
+        assert_eq!(*values[0].as_ref().unwrap(), SettingValue::WearingPlayPause(true));
+        assert_eq!(*values[1].as_ref().unwrap(), SettingValue::EqPreset(crate::types::EqPreset::Neutral));
+        assert_eq!(*values[2].as_ref().unwrap(), SettingValue::WearingCalls(false));
+        assert!(matches!(values[3], Err(Error::Unsupported)));
     }
 
     #[tokio::test]

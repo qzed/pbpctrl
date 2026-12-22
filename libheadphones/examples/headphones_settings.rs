@@ -51,8 +51,13 @@ async fn command(device: &Device, args: &[&str], force: bool) -> Result<()> {
             println!("described in {:.2?}", start.elapsed());
             println!();
 
-            for setting in &description.properties {
-                let value = match device.get(&setting.id).await {
+            let ids: Vec<_> = description.properties.iter().map(|p| p.id.clone()).collect();
+            let values = device.get_many(&ids).await?;
+            println!("read in {:.2?}", start.elapsed());
+            println!();
+
+            for (setting, value) in description.properties.iter().zip(values) {
+                let value = match value {
                     Ok(value) => setting.format(&value),
                     Err(err) => format!("error: {err}"),
                 };

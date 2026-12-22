@@ -92,6 +92,30 @@ impl DeviceOps for PixelBuds {
         }.boxed()
     }
 
+    fn get_many<'a>(&'a self, properties: &'a [&'a PropertyInfo]) -> BoxFuture<'a, Vec<Result<Value, Error>>> {
+        async move {
+            // Read the settings together, and states one by one.
+            let settings: Vec<_> = properties.iter().filter_map(|p| p.id.parse::<SettingId>().ok()).collect();
+            let mut settings = self.service.get_many(&settings).await.into_iter();
+
+            let mut values = Vec::with_capacity(properties.len());
+
+            for property in properties {
+                let value = if property.id.parse::<SettingId>().is_ok() {
+                    settings.next().unwrap_or(Err(googlepixel::Error::NoData))
+                        .map(|value| value.to_value())
+                        .map_err(Error::from)
+                } else {
+                    self.get(property).await
+                };
+
+                values.push(value);
+            }
+
+            values
+        }.boxed()
+    }
+
     fn set<'a>(&'a self, property: &'a PropertyInfo, value: Value) -> BoxFuture<'a, Result<(), Error>> {
         async move {
             let id = setting_id(property)?;

@@ -72,6 +72,21 @@ pub trait DeviceOps: Send + Sync {
     /// properties.
     fn get<'a>(&'a self, property: &'a PropertyInfo) -> BoxFuture<'a, Result<Value, Error>>;
 
+    /// Read several properties of the description, in the given order, e.g.
+    /// to read properties stored together only once. Only called for
+    /// readable properties. Reads them one after the other by default.
+    fn get_many<'a>(&'a self, properties: &'a [&'a PropertyInfo]) -> BoxFuture<'a, Vec<Result<Value, Error>>> {
+        Box::pin(async move {
+            let mut values = Vec::with_capacity(properties.len());
+
+            for property in properties {
+                values.push(self.get(property).await);
+            }
+
+            values
+        })
+    }
+
     /// Change a setting of the description. The value is not necessarily
     /// offered, see [`Device::set_unchecked`], but must be rejected if it
     /// does not have the right type or cannot be sent to the device.

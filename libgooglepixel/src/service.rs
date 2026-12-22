@@ -367,6 +367,29 @@ impl Service {
         }
     }
 
+    /// Read several settings, in the given order. Settings stored together,
+    /// e.g. both touch and hold gestures, are read once.
+    pub async fn get_many(&self, ids: &[SettingId]) -> Vec<Result<SettingValue, Error>> {
+        let mut read: Vec<(raw::SettingId, raw::SettingValue)> = Vec::new();
+        let mut results = Vec::with_capacity(ids.len());
+
+        for id in ids {
+            let Some(raw_id) = id.raw() else {
+                results.push(self.get(*id).await);
+                continue;
+            };
+
+            let value = match read.iter().find(|(r, _)| *r == raw_id) {
+                Some((_, value)) => Ok(value.clone()),
+                None => self.read_raw(raw_id).await.inspect(|value| read.push((raw_id, value.clone()))),
+            };
+
+            results.push(value.and_then(|value| id.decode(&value).ok_or(Error::NoData)));
+        }
+
+        results
+    }
+
     /// Change a setting. Settings that the buds store together, e.g. the
     /// hold gesture of both buds, are read and written as a whole.
     pub async fn set(&self, value: SettingValue) -> Result<(), Error> {

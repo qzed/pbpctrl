@@ -85,6 +85,24 @@ impl DeviceOps for Headphones {
         }.boxed()
     }
 
+    fn get_many<'a>(&'a self, properties: &'a [&'a PropertyInfo]) -> BoxFuture<'a, Vec<Result<Value, Error>>> {
+        async move {
+            let ids: Vec<_> = properties.iter().map(|p| setting_id(p)).collect();
+            let known: Vec<_> = ids.iter().filter_map(|id| id.as_ref().ok().copied()).collect();
+            let mut values = self.service.get_many(&known).await.into_iter();
+
+            ids.into_iter()
+                .map(|id| match id {
+                    Ok(_) => values.next()
+                        .unwrap_or(Err(beyerdynamic::Error::Unsupported))
+                        .map(|value| value.to_value())
+                        .map_err(Error::from),
+                    Err(err) => Err(err),
+                })
+                .collect()
+        }.boxed()
+    }
+
     fn set<'a>(&'a self, property: &'a PropertyInfo, value: Value) -> BoxFuture<'a, Result<(), Error>> {
         async move {
             let id = setting_id(property)?;

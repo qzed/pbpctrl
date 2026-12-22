@@ -84,6 +84,38 @@ impl Device {
         self.inner.ops.get(property).await
     }
 
+    /// Read several properties, e.g. all of them, and return their values in
+    /// the given order. Faster than reading them one by one if the device
+    /// stores some of them together. Each value fails on its own, e.g. with
+    /// [`Error::UnknownProperty`].
+    pub async fn get_many(&self, ids: &[PropertyId]) -> Result<Vec<Result<Value, Error>>, Error> {
+        let description = self.describe().await?;
+
+        let checked: Vec<_> = ids.iter()
+            .map(|id| {
+                let property = property(&description, id)?;
+
+                if property.access.read {
+                    Ok(property)
+                } else {
+                    Err(Error::NotReadable(property.id.clone()))
+                }
+            })
+            .collect();
+
+        let readable: Vec<_> = checked.iter().filter_map(|p| p.as_ref().ok().copied()).collect();
+        let mut values = self.inner.ops.get_many(&readable).await.into_iter();
+
+        let values = checked.into_iter()
+            .map(|property| match property {
+                Ok(_) => values.next().unwrap_or(Err(Error::Unavailable)),
+                Err(err) => Err(err),
+            })
+            .collect();
+
+        Ok(values)
+    }
+
     /// Change a setting. Only accepts the values offered by the vendor, see
     /// [`PropertyInfo::kind`]. Fails with [`Error::InvalidValue`] otherwise,
     /// and with [`Error::ReadOnly`] for states.
@@ -238,11 +270,88 @@ impl std::fmt::Debug for Device {
 
 #[cfg(test)]
 mod test {
+    use futures::future::BoxFuture;
+
+    use crate::property::Access;
+    use crate::value::ValueKind;
+    use crate::{Description, Model};
+
     use super::*;
 
     #[test]
     fn test_send() {
         fn check<T: Send + Sync>() {}
         check::<Device>();
+    }
+
+    /// Device with switches that are on, failing for `broken`.
+    struct Fake;
+
+    impl DeviceOps for Fake {
+        fn vendor(&self) -> &dyn Any {
+            &()
+        }
+
+        fn describe(&self) -> BoxFuture<'_, Result<Description, Error>> {
+            let property = |id, access| PropertyInfo {
+                id: PropertyId::from_static(id),
+                label: id.into(),
+                description: None,
+                group: None,
+                kind: ValueKind::Bool,
+                access,
+                disconnects: false,
+                advanced: false,
+            };
+
+            let description = Description {
+                vendor: "test".into(),
+                model: Model::Known("test".into()),
+                form_factor: None,
+                features: Default::default(),
+                properties: vec![
+                    property("on", Access::SETTING),
+                    property("broken", Access::SETTING),
+                    property("reported", Access { read: false, write: false, notify: true }),
+                ],
+                actions: Vec::new(),
+                monitors: Vec::new(),
+                groups: Vec::new(),
+            };
+
+            Box::pin(async { Ok(description) })
+        }
+
+        fn get<'a>(&'a self, property: &'a PropertyInfo) -> BoxFuture<'a, Result<Value, Error>> {
+            Box::pin(async move {
+                match property.id.as_str() {
+                    "broken" => Err(Error::NoResponse),
+                    _ => Ok(Value::Bool(true)),
+                }
+            })
+        }
+
+        fn set<'a>(&'a self, _property: &'a PropertyInfo, _value: Value) -> BoxFuture<'a, Result<(), Error>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_many() {
+        let device = Device::new("test", Fake);
+
+        let ids = ["reported", "on", "unknown", "broken", "on"].map(PropertyId::from_static);
+        let values = device.get_many(&ids).await.unwrap();
+
+        // Values are in the given order, and fail on their own.
+        assert!(matches!(values[0], Err(Error::NotReadable(_))));
+        assert!(matches!(values[1], Ok(Value::Bool(true))));
+        assert!(matches!(values[2], Err(Error::UnknownProperty(_))));
+        assert!(matches!(values[3], Err(Error::NoResponse)));
+        assert!(matches!(values[4], Ok(Value::Bool(true))));
+        assert_eq!(values.len(), 5);
+
+        assert!(matches!(device.get(&ids[0]).await, Err(Error::NotReadable(_))));
+        assert!(matches!(device.set(&ids[0], Value::Bool(true)).await, Err(Error::ReadOnly(_))));
     }
 }
