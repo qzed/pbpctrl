@@ -19,6 +19,9 @@ pub struct Description {
     /// Earbuds or headphones, if known.
     pub form_factor: Option<FormFactor>,
 
+    /// Features available in addition to the settings.
+    pub features: Features,
+
     /// Settings supported by the device.
     pub settings: Vec<SettingInfo>,
 }
@@ -49,6 +52,17 @@ impl fmt::Display for Model {
             Self::Unknown(id) => write!(f, "unknown ({id})"),
         }
     }
+}
+
+
+/// Features available for a device in addition to the settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Features {
+    /// Battery levels, see [`Device::battery`](crate::Device::battery).
+    pub battery: bool,
+
+    /// Device details, see [`Device::details`](crate::Device::details).
+    pub details: bool,
 }
 
 

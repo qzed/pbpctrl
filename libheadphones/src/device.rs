@@ -7,6 +7,7 @@ use tokio::sync::OnceCell;
 
 use crate::backend::DeviceOps;
 use crate::description::Description;
+use crate::info::{Battery, Details};
 use crate::settings::{SettingInfo, Value};
 use crate::Error;
 
@@ -83,6 +84,23 @@ impl Device {
         }
 
         self.inner.ops.set(&setting, value).await
+    }
+
+    /// Current battery levels. Fails with [`Error::Unsupported`] if the
+    /// device does not report them, see [`Features::battery`].
+    ///
+    /// [`Features::battery`]: crate::Features::battery
+    pub async fn battery(&self) -> Result<Battery, Error> {
+        self.inner.ops.battery().await
+    }
+
+    /// Details about the device, e.g. firmware versions and serial numbers.
+    /// Fails with [`Error::Unsupported`] if not available, see
+    /// [`Features::details`].
+    ///
+    /// [`Features::details`]: crate::Features::details
+    pub async fn details(&self) -> Result<Details, Error> {
+        self.inner.ops.details().await
     }
 
     /// Change a setting to a value that is not necessarily offered by the

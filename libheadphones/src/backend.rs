@@ -6,6 +6,7 @@ use std::pin::Pin;
 use futures::future::BoxFuture;
 
 use crate::description::Description;
+use crate::info::{Battery, Details};
 use crate::settings::{SettingInfo, Value};
 use crate::{Device, Error};
 
@@ -60,4 +61,16 @@ pub trait DeviceOps: Send + Sync {
     /// offered, see [`Device::set_unchecked`], but must be rejected if it
     /// does not have the right type or cannot be sent to the device.
     fn set<'a>(&'a self, setting: &'a SettingInfo, value: Value) -> BoxFuture<'a, Result<(), Error>>;
+
+    /// Battery levels, see [`Device::battery`]. Must be implemented if the
+    /// description lists this feature.
+    fn battery(&self) -> BoxFuture<'_, Result<Battery, Error>> {
+        Box::pin(async { Err(Error::Unsupported) })
+    }
+
+    /// Device details, see [`Device::details`]. Must be implemented if the
+    /// description lists this feature.
+    fn details(&self) -> BoxFuture<'_, Result<Details, Error>> {
+        Box::pin(async { Err(Error::Unsupported) })
+    }
 }

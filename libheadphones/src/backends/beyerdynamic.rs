@@ -9,7 +9,8 @@ use beyerdynamic::settings::{SettingId, Values};
 use beyerdynamic::Transport;
 
 use crate::backend::{Connection, DeviceOps};
-use crate::description::{Description, FormFactor, Model};
+use crate::description::{Description, Features, FormFactor, Model};
+use crate::info::{Battery, BatteryLevel, Details, Part};
 use crate::settings::{Choice, SettingInfo, Value, ValueKind};
 use crate::{Backend, Device, Driver, Error};
 
@@ -87,6 +88,7 @@ impl DeviceOps for Headphones {
                     model => Model::Known(model.to_string()),
                 },
                 form_factor,
+                features: Features { battery: true, details: true },
                 settings,
             })
         }.boxed()
@@ -109,6 +111,83 @@ impl DeviceOps for Headphones {
 
             self.service.set(value).await.map_err(error)
         }.boxed()
+    }
+
+    fn battery(&self) -> BoxFuture<'_, Result<Battery, Error>> {
+        use beyerdynamic::types::{Battery as B, RemainingTime as R};
+
+        async move {
+            let battery = self.service.battery().await.map_err(error)?;
+            let remaining = optional(self.service.remaining_time().await)?;
+
+            let level = |part, percent, remaining| BatteryLevel { part, percent, charging: None, remaining };
+
+            let levels = match battery {
+                B::Headset { level: percent } => {
+                    let remaining = match remaining {
+                        Some(R::Headset { time }) => Some(time),
+                        _ => None,
+                    };
+
+                    vec![level(Part::Device, Some(percent), remaining)]
+                },
+                B::Earbuds { left, right, case } => {
+                    let (left_time, right_time) = match remaining {
+                        Some(R::Earbuds { left, right }) => (left, right),
+                        _ => (None, None),
+                    };
+
+                    vec![
+                        level(Part::Left, left, left_time),
+                        level(Part::Right, right, right_time),
+                        level(Part::Case, case, None),
+                    ]
+                },
+            };
+
+            Ok(Battery { levels })
+        }.boxed()
+    }
+
+    fn details(&self) -> BoxFuture<'_, Result<Details, Error>> {
+        use beyerdynamic::types::{Firmware as F, SerialNumbers as S};
+
+        async move {
+            let mut details = Details {
+                name: optional(self.service.name().await)?,
+                ..Default::default()
+            };
+
+            if let Some(firmware) = optional(self.service.firmware().await)? {
+                details.firmware = match firmware {
+                    F::Headset { version } => vec![(Part::Device, version.to_string())],
+                    F::Earbuds { left, right, case } => [(Part::Left, left), (Part::Right, right), (Part::Case, case)]
+                        .into_iter()
+                        .filter_map(|(part, version)| Some((part, version?.to_string())))
+                        .collect(),
+                };
+            }
+
+            if let Some(serials) = optional(self.service.serial_numbers().await)? {
+                details.serial_numbers = match serials {
+                    S::Headset { serial } => vec![(Part::Device, serial)],
+                    S::Earbuds { left, right } => vec![(Part::Left, left), (Part::Right, right)],
+                };
+            }
+
+            details.color = optional(self.service.color().await)?.map(|c| c.color.to_string());
+
+            Ok(details)
+        }.boxed()
+    }
+}
+
+/// Treat information the device does not provide as missing.
+fn optional<T>(result: Result<T, beyerdynamic::Error>) -> Result<Option<T>, Error> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(beyerdynamic::Error::Unsupported) => Ok(None),
+        Err(err) => Err(error(err)),
     }
 }
 

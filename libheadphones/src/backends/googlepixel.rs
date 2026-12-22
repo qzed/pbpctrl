@@ -8,7 +8,8 @@ use futures::FutureExt;
 use googlepixel::settings::{SettingId, Values};
 
 use crate::backend::{Connection, DeviceOps};
-use crate::description::{Description, FormFactor, Model};
+use crate::description::{Description, Features, FormFactor, Model};
+use crate::info::{Battery, BatteryLevel, ChargingState, Details, Part};
 use crate::settings::{Choice, SettingInfo, Value, ValueKind};
 use crate::{Backend, Device, Driver, Error};
 
@@ -81,6 +82,7 @@ impl DeviceOps for PixelBuds {
                     model => Model::Known(model.to_string()),
                 },
                 form_factor: Some(FormFactor::Earbuds),
+                features: Features { battery: true, details: true },
                 settings,
             })
         }.boxed()
@@ -102,6 +104,73 @@ impl DeviceOps for PixelBuds {
             let value = id.from_number(value).map_err(|_| Error::InvalidValue)?;
 
             self.service.set(value).await.map_err(error)
+        }.boxed()
+    }
+
+    fn battery(&self) -> BoxFuture<'_, Result<Battery, Error>> {
+        async move {
+            let battery = self.service.battery().await.map_err(error)?;
+
+            let level = |part, level: Option<googlepixel::types::BatteryLevel>| {
+                use googlepixel::types::ChargingState as C;
+
+                BatteryLevel {
+                    part,
+                    percent: level.map(|l| l.percent),
+                    charging: level.and_then(|l| match l.charging {
+                        C::NotCharging => Some(ChargingState::NotCharging),
+                        C::Charging => Some(ChargingState::Charging),
+                        C::ChargingWireless => Some(ChargingState::ChargingWirelessly),
+                        C::Unknown => None,
+                    }),
+                    remaining: None,
+                }
+            };
+
+            let levels = vec![
+                level(Part::Left, battery.left),
+                level(Part::Right, battery.right),
+                level(Part::Case, battery.case),
+            ];
+
+            Ok(Battery { levels })
+        }.boxed()
+    }
+
+    fn details(&self) -> BoxFuture<'_, Result<Details, Error>> {
+        async move {
+            let software = self.service.software_info().await.map_err(error)?;
+            let hardware = self.service.hardware_info().await.map_err(error)?;
+
+            let mut details = Details::default();
+
+            if let Some(firmware) = software.firmware {
+                let parts = [(Part::Left, firmware.left), (Part::Right, firmware.right), (Part::Case, firmware.case)];
+                details.firmware = parts.into_iter()
+                    .filter_map(|(part, version)| Some((part, version?.version_string)))
+                    .filter(|(_, version)| !version.is_empty())
+                    .collect();
+            }
+
+            if let Some(serials) = hardware.serial_number {
+                let parts = [(Part::Left, serials.left), (Part::Right, serials.right), (Part::Case, serials.case)];
+                details.serial_numbers = parts.into_iter()
+                    .filter(|(_, serial)| !serial.is_empty())
+                    .collect();
+            }
+
+            if let Some(sku) = hardware.sku {
+                details.other.push(("SKU".into(), sku.to_string()));
+            }
+
+            let versions = [("Hardware version (buds)", hardware.bud_version), ("Hardware version (case)", hardware.case_version)];
+            for (label, version) in versions {
+                if let Some(name) = version.and_then(googlepixel::types::hardware_version_name) {
+                    details.other.push((label.into(), name));
+                }
+            }
+
+            Ok(details)
         }.boxed()
     }
 }
