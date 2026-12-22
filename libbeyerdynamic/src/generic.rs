@@ -202,12 +202,14 @@ impl Service {
 
         if let Some(serials) = optional(self.serial_numbers().await)? {
             let serials = match serials {
-                S::Headset { serial } => vec![(Part::Device, serial)],
+                S::Headset { serial } => vec![(Part::Device, Some(serial))],
                 S::Earbuds { left, right } => vec![(Part::Left, left), (Part::Right, right)],
             };
 
             for (part, serial) in serials {
-                details.push(serial_number(part), Value::Text(serial));
+                if let Some(serial) = serial {
+                    details.push(serial_number(part), Value::Text(serial));
+                }
             }
         }
 

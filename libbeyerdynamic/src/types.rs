@@ -240,7 +240,8 @@ pub enum Firmware {
 
     /// Earbuds (AMIRON 300), which report the versions of the left bud, the
     /// right bud, and the case. `None` if not known, reported as 0.0.0, e.g.
-    /// for the case before the buds have been in it.
+    /// for the case before the buds have been in it, or as 208.208.208 for a
+    /// bud that cannot be reached, e.g. while in the closed case.
     Earbuds {
         left: Option<FirmwareVersion>,
         right: Option<FirmwareVersion>,
@@ -251,7 +252,9 @@ pub enum Firmware {
 impl Firmware {
     pub fn decode(model: Model, payload: &[u8]) -> Result<Self, InvalidPayload> {
         let versions = FirmwareVersion::decode_list(payload)?;
-        let known = |v: &FirmwareVersion| Some(*v).filter(|v| *v != FirmwareVersion::UNKNOWN);
+        let known = |v: &FirmwareVersion| {
+            Some(*v).filter(|v| *v != FirmwareVersion::UNKNOWN && *v != FirmwareVersion::UNREACHABLE)
+        };
 
         match (model, &versions[..]) {
             (Model::Amiron300, [left, right, case, ..]) => Ok(Self::Earbuds {
@@ -281,6 +284,10 @@ impl fmt::Display for Firmware {
 impl FirmwareVersion {
     /// Version reported for unknown or unused entries.
     pub const UNKNOWN: Self = Self { major: 0, minor: 0, patch: 0 };
+
+    /// Version reported for a bud that cannot be reached, e.g. while in the
+    /// closed case.
+    pub const UNREACHABLE: Self = Self { major: 0xd0, minor: 0xd0, patch: 0xd0 };
 }
 
 impl fmt::Display for FirmwareVersion {
@@ -296,29 +303,56 @@ pub enum SerialNumbers {
     /// Headphones with a single serial number.
     Headset { serial: String },
 
-    /// Earbuds with one serial number per bud.
-    Earbuds { left: String, right: String },
+    /// Earbuds with one serial number per bud. `None` for a bud that cannot
+    /// be reached, e.g. while in the closed case.
+    Earbuds { left: Option<String>, right: Option<String> },
 }
 
 impl SerialNumbers {
     /// Decode the serial numbers.
     ///
     /// Earbuds (AMIRON 300) send one serial number per bud, left first, each
-    /// prefixed by its length including a NUL terminator. Headphones (AVENTHO
-    /// 300) send a single serial number as plain string. Distinguish both by
-    /// the first byte, which is a printable character only for the plain
-    /// string.
+    /// prefixed by its length including a NUL terminator. For a bud that
+    /// cannot be reached, its part is all zeros, as long as that of the
+    /// other bud. Headphones (AVENTHO 300) send a single serial number as
+    /// plain string. Distinguish both by the first byte, which is a printable
+    /// character only for the plain string.
     pub fn decode(payload: &[u8]) -> Result<Self, InvalidPayload> {
         match payload.first() {
             Some(c) if c.is_ascii_graphic() => {
                 let data = payload.strip_suffix(&[0]).unwrap_or(payload);
                 Ok(Self::Headset { serial: String::from_utf8_lossy(data).into_owned() })
             },
-            _ => match <[String; 2]>::try_from(decode_string_list(payload)?) {
-                Ok([left, right]) => Ok(Self::Earbuds { left, right }),
-                Err(_) => Err(InvalidPayload),
-            },
+            Some(_) => Self::decode_earbuds(payload),
+            None => Err(InvalidPayload),
         }
+    }
+
+    fn decode_earbuds(payload: &[u8]) -> Result<Self, InvalidPayload> {
+        let known = |s: String| (!s.is_empty()).then_some(s);
+
+        if let Ok(Ok([left, right])) = decode_string_list(payload).map(<[String; 2]>::try_from) {
+            return Ok(Self::Earbuds { left: known(left), right: known(right) });
+        }
+
+        // A bud that cannot be reached has a part of zeros instead.
+        if !payload.len().is_multiple_of(2) {
+            return Err(InvalidPayload);
+        }
+
+        let part = |data: &[u8]| {
+            if data.iter().all(|b| *b == 0) {
+                return Ok(None);
+            }
+
+            match <[String; 1]>::try_from(decode_string_list(data)?) {
+                Ok([serial]) => Ok(known(serial)),
+                Err(_) => Err(InvalidPayload),
+            }
+        };
+
+        let (left, right) = payload.split_at(payload.len() / 2);
+        Ok(Self::Earbuds { left: part(left)?, right: part(right)? })
     }
 }
 
@@ -493,6 +527,10 @@ mod test {
         let firmware = Firmware::decode(Model::Amiron300, &[3, 2, 1, 3, 2, 1, 0, 0, 0]).unwrap();
         assert!(matches!(firmware, Firmware::Earbuds { case: None, .. }));
 
+        // With the left bud in the case.
+        let firmware = Firmware::decode(Model::Amiron300, &[0xd0, 0xd0, 0xd0, 3, 2, 1, 0, 0, 0]).unwrap();
+        assert_eq!(firmware, Firmware::Earbuds { left: None, right: Some(v(3, 2, 1)), case: None });
+
         // AVENTHO 300.
         let firmware = Firmware::decode(Model::Aventho300, &[1, 0, 24, 0, 0, 0, 0, 0, 0]).unwrap();
         assert_eq!(firmware, Firmware::Headset { version: v(1, 0, 24) });
@@ -511,8 +549,23 @@ mod test {
     #[test]
     fn test_serial_numbers() {
         let payload = b"\x0f10009340012966\0\x0f10009340012967\0";
-        let serials = SerialNumbers::Earbuds { left: "10009340012966".into(), right: "10009340012967".into() };
+        let serials = SerialNumbers::Earbuds {
+            left: Some("10009340012966".into()),
+            right: Some("10009340012967".into()),
+        };
         assert_eq!(SerialNumbers::decode(payload), Ok(serials));
+
+        // Sent with the left bud in the case.
+        let payload = b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x0f10009340012966\0";
+        let serials = SerialNumbers::Earbuds { left: None, right: Some("10009340012966".into()) };
+        assert_eq!(SerialNumbers::decode(payload), Ok(serials));
+
+        let payload = b"\x0f10009340012966\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+        let serials = SerialNumbers::Earbuds { left: Some("10009340012966".into()), right: None };
+        assert_eq!(SerialNumbers::decode(payload), Ok(serials));
+
+        assert_eq!(SerialNumbers::decode(&[0; 32]), Ok(SerialNumbers::Earbuds { left: None, right: None }));
+        assert_eq!(SerialNumbers::decode(b"\0\0\0\x0f10009340012966\0"), Err(InvalidPayload));
 
         let payload = b"10009810013450";
         let serials = SerialNumbers::Headset { serial: "10009810013450".into() };
