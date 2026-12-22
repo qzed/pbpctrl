@@ -16,6 +16,7 @@ sound = ["dep:cpal"]
 [dependencies]
 cpal = { version = "0.18.2", optional = true }
 futures = "0.3.31"
+headphones-model = { path = "../libheadphones-model" }
 maestro = { path = "../libmaestro" }
 num_enum = "0.7.3"
 prost = "0.14.1"

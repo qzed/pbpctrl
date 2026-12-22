@@ -5,6 +5,7 @@
 //! Verified with the Pixel Buds Pro 2.
 
 pub mod extras;
+pub mod generic;
 pub mod service;
 pub mod settings;
 pub mod states;

@@ -606,6 +606,7 @@ dependencies = [
  "anyhow",
  "cpal",
  "futures",
+ "headphones-model",
  "maestro",
  "num_enum",
  "prost",

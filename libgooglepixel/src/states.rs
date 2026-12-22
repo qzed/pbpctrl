@@ -135,18 +135,6 @@ impl StateId {
             | Self::RightWeeklyExposure => Group::Hearing,
         }
     }
-
-    /// Values this state can have.
-    pub fn values(&self) -> StateValues {
-        match self {
-            Self::LeftInCase | Self::RightInCase | Self::LowLatency | Self::OtherDevicePlaying => StateValues::Bool,
-            Self::Volume => StateValues::Decibel,
-            Self::LeftDailyExposure
-            | Self::LeftWeeklyExposure
-            | Self::RightDailyExposure
-            | Self::RightWeeklyExposure => StateValues::Percent,
-        }
-    }
 }
 
 impl fmt::Display for StateId {
@@ -163,20 +151,6 @@ impl FromStr for StateId {
             .find(|id| id.name() == s)
             .ok_or(InvalidValue)
     }
-}
-
-
-/// Values of a state, see [`StateId::values`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StateValues {
-    /// Yes or no.
-    Bool,
-
-    /// A level in dB, zero or more.
-    Decibel,
-
-    /// A share in percent, zero or more. Can exceed 100.
-    Percent,
 }
 
 
@@ -209,20 +183,6 @@ impl StateValue {
         }
     }
 
-    /// The value as number: 0 or 1 for yes or no, and the level or share
-    /// otherwise.
-    pub fn to_number(&self) -> f64 {
-        match *self {
-            Self::LeftInCase(on) | Self::RightInCase(on) | Self::LowLatency(on) | Self::OtherDevicePlaying(on) => {
-                if on { 1.0 } else { 0.0 }
-            },
-            Self::Volume(x)
-            | Self::LeftDailyExposure(x)
-            | Self::LeftWeeklyExposure(x)
-            | Self::RightDailyExposure(x)
-            | Self::RightWeeklyExposure(x) => x.into(),
-        }
-    }
 }
 
 impl fmt::Display for StateValue {
@@ -261,8 +221,6 @@ mod test {
 
     #[test]
     fn test_numbers() {
-        assert_eq!(StateValue::LeftInCase(true).to_number(), 1.0);
-        assert_eq!(StateValue::Volume(62.5).to_number(), 62.5);
         assert_eq!(StateValue::Volume(62.5).id(), StateId::Volume);
     }
 }

@@ -20,7 +20,6 @@ async fn run() -> Result<()> {
     let id: SettingId = args.next().context("missing setting")?.parse()
         .map_err(|_| anyhow::anyhow!("unknown setting"))?;
     let value = args.next().context("missing value")?;
-    let value = id.parse_value(&value).map_err(|_| anyhow::anyhow!("invalid value for {id}"))?;
 
     let session = rfcomm::Session::new().await?;
 
@@ -42,16 +41,21 @@ async fn run() -> Result<()> {
             res?;
             anyhow::bail!("client terminated unexpectedly");
         },
-        res = set(&service, value) => res?,
+        res = set(&service, id, &value) => res?,
     }
 
     client.terminate().await?;
     Ok(())
 }
 
-async fn set(service: &Service, value: googlepixel::settings::SettingValue) -> Result<()> {
-    let id = value.id();
+async fn set(service: &Service, id: SettingId, value: &str) -> Result<()> {
     let model = service.model().await?;
+
+    // Parse the value by the names of the generic model.
+    let value = id.kind(model).parse(value)
+        .ok()
+        .and_then(|value| id.from_value(&value).ok())
+        .with_context(|| format!("invalid value for {id}"))?;
 
     if !id.values(model).contains(&value) {
         anyhow::bail!("{value} is not offered for {id}");
