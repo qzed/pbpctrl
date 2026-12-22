@@ -16,6 +16,7 @@ futures = "0.3.31"
 googlepixel = { path = "../libgooglepixel", optional = true }
 rfcomm = { path = "../librfcomm" }
 tokio = { version = "1.44.2", features = ["sync"] }
+tokio-util = "0.7.14"
 tracing = "0.1.41"
 uuid = "1.16.0"
 

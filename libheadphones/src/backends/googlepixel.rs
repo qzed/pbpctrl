@@ -103,6 +103,8 @@ impl DeviceOps for PixelBuds {
                     events: true,
                 },
                 settings,
+                actions: Vec::new(),
+                monitors: Vec::new(),
                 groups: Vec::new(),
             })
         }.boxed()
@@ -315,6 +317,8 @@ mod test {
             form_factor: Some(FormFactor::Earbuds),
             features: Features::default(),
             settings: vec![setting(SettingId::AncMode), setting(SettingId::Mono)],
+            actions: Vec::new(),
+            monitors: Vec::new(),
             groups: Vec::new(),
         };
 

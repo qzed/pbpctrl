@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use crate::action::{ActionInfo, MonitorInfo};
 use crate::eq::EqualizerInfo;
 use crate::settings::SettingInfo;
 
@@ -27,7 +28,15 @@ pub struct Description {
     /// Settings and states of the device, see [`SettingInfo::category`].
     pub settings: Vec<SettingInfo>,
 
-    /// Groups of related settings and states, in the order to show them.
+    /// Commands the device runs, see [`Device::run`](crate::Device::run).
+    pub actions: Vec<ActionInfo>,
+
+    /// Streams of records the device reports while being monitored, see
+    /// [`Device::monitor`](crate::Device::monitor).
+    pub monitors: Vec<MonitorInfo>,
+
+    /// Groups of related settings, states, actions, and monitors, in the
+    /// order to show them.
     pub groups: Vec<GroupInfo>,
 }
 
@@ -35,6 +44,16 @@ impl Description {
     /// The setting or state with the given ID.
     pub fn setting(&self, id: &str) -> Option<&SettingInfo> {
         self.settings.iter().find(|s| s.id == id)
+    }
+
+    /// The action with the given ID.
+    pub fn action(&self, id: &str) -> Option<&ActionInfo> {
+        self.actions.iter().find(|a| a.id == id)
+    }
+
+    /// The monitor with the given ID.
+    pub fn monitor(&self, id: &str) -> Option<&MonitorInfo> {
+        self.monitors.iter().find(|m| m.id == id)
     }
 
     /// The group with the given ID.
@@ -49,7 +68,8 @@ impl Description {
 }
 
 
-/// Group of related settings and states, e.g. `Voice prompts`.
+/// Group of related settings, states, actions, and monitors, e.g. `Voice
+/// prompts`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupInfo {
     /// Stable ID, in kebab case, e.g. `voice-prompts`.

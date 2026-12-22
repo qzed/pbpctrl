@@ -107,6 +107,8 @@ impl DeviceOps for Headphones {
                     events: true,
                 },
                 settings,
+                actions: Vec::new(),
+                monitors: Vec::new(),
                 groups: Vec::new(),
             })
         }.boxed()

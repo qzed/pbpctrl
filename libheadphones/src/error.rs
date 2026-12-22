@@ -17,6 +17,19 @@ pub enum Error {
     /// The setting with the given ID is a state, which can only be read.
     ReadOnly(String),
 
+    /// The device does not have an action with the given ID.
+    UnknownAction(String),
+
+    /// The device does not have a monitor with the given ID.
+    UnknownMonitor(String),
+
+    /// The parameter with the given ID is unknown, missing, or its value is
+    /// not offered.
+    InvalidParam(String),
+
+    /// The action has been stopped before it completed.
+    Cancelled,
+
     /// The value does not have the right type, is not offered, or cannot be
     /// sent to the device.
     InvalidValue,
@@ -39,6 +52,10 @@ impl fmt::Display for Error {
             Self::Unsupported => write!(f, "not supported by the device"),
             Self::UnknownSetting(id) => write!(f, "the device has no setting '{id}'"),
             Self::ReadOnly(id) => write!(f, "'{id}' is reported by the device and cannot be changed"),
+            Self::UnknownAction(id) => write!(f, "the device has no action '{id}'"),
+            Self::UnknownMonitor(id) => write!(f, "the device has nothing to monitor named '{id}'"),
+            Self::InvalidParam(id) => write!(f, "parameter '{id}' is unknown, missing, or has an invalid value"),
+            Self::Cancelled => write!(f, "cancelled"),
             Self::InvalidValue => write!(f, "invalid value"),
             Self::Backend(err) => write!(f, "{err}"),
         }
@@ -49,7 +66,14 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Bluetooth(err) => Some(err),
-            Self::Unsupported | Self::UnknownSetting(_) | Self::ReadOnly(_) | Self::InvalidValue => None,
+            Self::Unsupported
+            | Self::UnknownSetting(_)
+            | Self::ReadOnly(_)
+            | Self::UnknownAction(_)
+            | Self::UnknownMonitor(_)
+            | Self::InvalidParam(_)
+            | Self::Cancelled
+            | Self::InvalidValue => None,
             Self::Backend(err) => Some(err.as_ref()),
         }
     }

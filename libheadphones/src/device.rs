@@ -6,7 +6,10 @@ use std::sync::Arc;
 use futures::stream::BoxStream;
 use tokio::sync::OnceCell;
 
-use crate::backend::DeviceOps;
+use tokio_util::sync::CancellationToken;
+
+use crate::action::{check_params, Record};
+use crate::backend::{DeviceOps, RecordStream};
 use crate::description::Description;
 use crate::eq::EqBand;
 use crate::event::Event;
@@ -166,6 +169,38 @@ impl Device {
     pub async fn set_unchecked(&self, id: &str, value: Value) -> Result<(), Error> {
         let setting = self.writable(id).await?;
         self.inner.ops.set(&setting, value).await
+    }
+
+    /// Run an action, e.g. skip to the next track or test the fit of the
+    /// eartips, and return its result, which is empty if the action has none.
+    ///
+    /// Parameters not given take their default. Fails with
+    /// [`Error::InvalidParam`] if a parameter is unknown, missing, or its
+    /// value is not offered.
+    ///
+    /// Cancelling `stop` stops the action: it then restores the normal
+    /// operation of the device and fails with [`Error::Cancelled`].
+    pub async fn run(&self, id: &str, params: Record, stop: CancellationToken) -> Result<Record, Error> {
+        let description = self.describe().await?;
+        let action = description.action(id).ok_or_else(|| Error::UnknownAction(id.into()))?;
+        let params = check_params(&action.params, params)?;
+
+        self.inner.ops.run(action, params, stop).await
+    }
+
+    /// Start monitoring, e.g. head gestures, and return the reported records.
+    ///
+    /// Parameters work as for [`Device::run`]. Cancelling `stop` stops
+    /// monitoring: the stream then ends once the normal operation of the
+    /// device has been restored, or with an error if that failed. It also
+    /// ends with an error if the device stops reporting, e.g. because the
+    /// connection has been lost.
+    pub async fn monitor(&self, id: &str, params: Record, stop: CancellationToken) -> Result<RecordStream, Error> {
+        let description = self.describe().await?;
+        let monitor = description.monitor(id).ok_or_else(|| Error::UnknownMonitor(id.into()))?;
+        let params = check_params(&monitor.params, params)?;
+
+        self.inner.ops.monitor(monitor, params, stop).await
     }
 
     /// Description of the setting with the given ID, if it can be changed.

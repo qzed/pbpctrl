@@ -7,6 +7,9 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 
+use tokio_util::sync::CancellationToken;
+
+use crate::action::{ActionInfo, MonitorInfo, Record};
 use crate::description::Description;
 use crate::eq::EqBand;
 use crate::event::Event;
@@ -22,6 +25,9 @@ pub type Driver = Pin<Box<dyn Future<Output = Result<(), Error>> + Send>>;
 
 /// A connected device and the driver keeping the connection running.
 pub type Connection = (Device, Driver);
+
+/// Records reported by a monitor, see [`Device::monitor`].
+pub type RecordStream = BoxStream<'static, Result<Record, Error>>;
 
 /// Support for the devices of a vendor.
 ///
@@ -100,6 +106,28 @@ pub trait DeviceOps: Send + Sync {
     /// changes are reported for the settings of the description, with values
     /// of their kind.
     fn events(&self, _description: Arc<Description>) -> BoxFuture<'_, Result<BoxStream<'static, Event>, Error>> {
+        Box::pin(async { Err(Error::Unsupported) })
+    }
+
+    /// Run an action of the description, see [`Device::run`]. The parameters
+    /// have been checked, and defaults are filled in.
+    fn run<'a>(
+        &'a self,
+        _action: &'a ActionInfo,
+        _params: Record,
+        _stop: CancellationToken,
+    ) -> BoxFuture<'a, Result<Record, Error>> {
+        Box::pin(async { Err(Error::Unsupported) })
+    }
+
+    /// Start a monitor of the description, see [`Device::monitor`]. The
+    /// parameters have been checked, and defaults are filled in.
+    fn monitor<'a>(
+        &'a self,
+        _monitor: &'a MonitorInfo,
+        _params: Record,
+        _stop: CancellationToken,
+    ) -> BoxFuture<'a, Result<RecordStream, Error>> {
         Box::pin(async { Err(Error::Unsupported) })
     }
 }
