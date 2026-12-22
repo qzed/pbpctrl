@@ -133,7 +133,7 @@ async fn execute(ctx: &Ctx, device: &Device, recovery: &mut Option<ActionId>, co
         Command::Set { id, value, force } => cmd_set(device, &id, &value, force).await,
         Command::Cycle { id, reverse } => cmd_cycle(ctx, device, &id, reverse).await,
         Command::Eq { gains, preview } => cmd_eq(ctx, device, &gains, preview).await,
-        Command::Actions => cmd_actions(ctx, device).await,
+        Command::Actions { all } => cmd_actions(ctx, device, all).await,
         Command::Run { id, params } => cmd_run(ctx, device, recovery, &id, &params).await,
         Command::Source { command: SourceCommand::Show } => cmd_source_show(ctx, device).await,
         Command::Source { command: SourceCommand::Take } => {
@@ -711,23 +711,26 @@ async fn cmd_eq(ctx: &Ctx, device: &Device, gains: &[f32], preview: bool) -> Res
     Ok(())
 }
 
-async fn cmd_actions(ctx: &Ctx, device: &Device) -> Result<()> {
+async fn cmd_actions(ctx: &Ctx, device: &Device, all: bool) -> Result<()> {
     let description = device.describe().await?;
+
+    let actions: Vec<_> = description.actions.iter().filter(|a| all || !a.advanced).collect();
+    let monitors: Vec<_> = description.monitors.iter().filter(|m| all || !m.advanced).collect();
 
     if ctx.json {
         return print_line(json!({
-            "actions": description.actions,
-            "monitors": description.monitors,
+            "actions": actions,
+            "monitors": monitors,
         }));
     }
 
-    if description.actions.is_empty() && description.monitors.is_empty() {
+    if actions.is_empty() && monitors.is_empty() {
         eprintln!("The device has no actions or monitors.");
         return Ok(());
     }
 
-    let actions: Vec<_> = description.actions.iter().map(|a| (a.id.as_str(), a.label.as_str())).collect();
-    let monitors: Vec<_> = description.monitors.iter().map(|m| (m.id.as_str(), m.label.as_str())).collect();
+    let actions: Vec<_> = actions.iter().map(|a| (a.id.as_str(), a.label.as_str())).collect();
+    let monitors: Vec<_> = monitors.iter().map(|m| (m.id.as_str(), m.label.as_str())).collect();
 
     let sections = [("Actions", actions), ("Monitors", monitors)];
     let sections: Vec<_> = sections.iter().filter(|(_, entries)| !entries.is_empty()).collect();

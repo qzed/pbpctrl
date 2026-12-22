@@ -119,7 +119,12 @@ pub enum Command {
     },
 
     /// List actions and monitors
-    Actions,
+    Actions {
+        /// Include advanced actions and monitors, e.g. to restore the device
+        /// after a test that has not completed
+        #[arg(short, long)]
+        all: bool,
+    },
 
     /// Run an action, e.g. next-track
     ///
