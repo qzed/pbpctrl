@@ -14,7 +14,7 @@ use tokio::time::Instant;
 
 use crate::controls::{MediaControl, PlayStatus, TouchControls, VoicePrompts};
 use crate::settings::{InvalidValue, SettingId, SettingValue};
-use crate::types::{Battery, ColorInfo, EqPreset, FirmwareVersion, InvalidPayload, Model, RemainingTime};
+use crate::types::{Battery, ColorInfo, EqPreset, Firmware, InvalidPayload, Model, RemainingTime};
 use crate::{eq, FEATURE, VENDOR};
 
 
@@ -290,9 +290,10 @@ impl Service {
         self.read(cmd::REMAINING_TIME, RemainingTime::decode).await
     }
 
-    /// Firmware versions, see [`FirmwareVersion::decode_list`].
-    pub async fn firmware_versions(&self) -> Result<Vec<FirmwareVersion>, Error> {
-        self.read(cmd::FIRMWARE_VERSIONS, FirmwareVersion::decode_list).await
+    /// Firmware versions of the device and, on earbuds, of the case.
+    pub async fn firmware(&self) -> Result<Firmware, Error> {
+        let model = self.model().await?;
+        self.read(cmd::FIRMWARE_VERSIONS, |p| Firmware::decode(model, p)).await
     }
 
     /// Name of the device.

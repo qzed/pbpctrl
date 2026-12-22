@@ -185,10 +185,7 @@ pub struct FirmwareVersion {
 }
 
 impl FirmwareVersion {
-    /// Decode the list of firmware versions. On the AMIRON 300, the first two
-    /// are those of the left and right bud, and the third one is 0.0.0. On the
-    /// AVENTHO 300, the first one is that of the headphones, followed by
-    /// 0.0.0 twice. The meaning of the 0.0.0 entries is unknown.
+    /// Decode the raw list of firmware versions, see [`Firmware`].
     pub fn decode_list(payload: &[u8]) -> Result<Vec<Self>, InvalidPayload> {
         let (versions, rest) = payload.as_chunks::<3>();
         if !rest.is_empty() {
@@ -201,6 +198,58 @@ impl FirmwareVersion {
 
         Ok(versions)
     }
+}
+
+/// Firmware versions of the device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Firmware {
+    /// Headphones (AVENTHO 300), which report their version followed by two
+    /// unused entries (0.0.0).
+    Headset { version: FirmwareVersion },
+
+    /// Earbuds (AMIRON 300), which report the versions of the left bud, the
+    /// right bud, and the case. `None` if not known, reported as 0.0.0, e.g.
+    /// for the case before the buds have been in it.
+    Earbuds {
+        left: Option<FirmwareVersion>,
+        right: Option<FirmwareVersion>,
+        case: Option<FirmwareVersion>,
+    },
+}
+
+impl Firmware {
+    pub fn decode(model: Model, payload: &[u8]) -> Result<Self, InvalidPayload> {
+        let versions = FirmwareVersion::decode_list(payload)?;
+        let known = |v: &FirmwareVersion| Some(*v).filter(|v| *v != FirmwareVersion::UNKNOWN);
+
+        match (model, &versions[..]) {
+            (Model::Amiron300, [left, right, case, ..]) => Ok(Self::Earbuds {
+                left: known(left),
+                right: known(right),
+                case: known(case),
+            }),
+            (_, [version, ..]) => Ok(Self::Headset { version: *version }),
+            (_, []) => Err(InvalidPayload),
+        }
+    }
+}
+
+impl fmt::Display for Firmware {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let version = |v: &Option<FirmwareVersion>| v.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
+
+        match self {
+            Self::Headset { version } => write!(f, "{version}"),
+            Self::Earbuds { left, right, case } => {
+                write!(f, "{} (left), {} (right), {} (case)", version(left), version(right), version(case))
+            },
+        }
+    }
+}
+
+impl FirmwareVersion {
+    /// Version reported for unknown or unused entries.
+    pub const UNKNOWN: Self = Self { major: 0, minor: 0, patch: 0 };
 }
 
 impl fmt::Display for FirmwareVersion {
@@ -377,6 +426,23 @@ mod test {
 
         assert_eq!(versions, ["3.2.1", "3.2.1", "0.0.0"]);
         assert_eq!(FirmwareVersion::decode_list(&[3, 2]), Err(InvalidPayload));
+
+        let v = |major, minor, patch| FirmwareVersion { major, minor, patch };
+
+        // AMIRON 300, with and without the case being known.
+        let firmware = Firmware::decode(Model::Amiron300, &[3, 2, 1, 3, 2, 1, 2, 5, 0]).unwrap();
+        assert_eq!(firmware, Firmware::Earbuds {
+            left: Some(v(3, 2, 1)), right: Some(v(3, 2, 1)), case: Some(v(2, 5, 0)),
+        });
+        assert_eq!(firmware.to_string(), "3.2.1 (left), 3.2.1 (right), 2.5.0 (case)");
+
+        let firmware = Firmware::decode(Model::Amiron300, &[3, 2, 1, 3, 2, 1, 0, 0, 0]).unwrap();
+        assert!(matches!(firmware, Firmware::Earbuds { case: None, .. }));
+
+        // AVENTHO 300.
+        let firmware = Firmware::decode(Model::Aventho300, &[1, 0, 24, 0, 0, 0, 0, 0, 0]).unwrap();
+        assert_eq!(firmware, Firmware::Headset { version: v(1, 0, 24) });
+        assert_eq!(Firmware::decode(Model::Aventho300, &[]), Err(InvalidPayload));
     }
 
     #[test]

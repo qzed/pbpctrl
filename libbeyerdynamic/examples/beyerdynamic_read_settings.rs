@@ -43,9 +43,7 @@ async fn read(service: &Service) -> Result<()> {
     print("model", service.model().await);
     print("name", service.name().await);
     print("serial numbers", service.serial_numbers().await.map(|s| s.join(", ")));
-    print("firmware", service.firmware_versions().await.map(|v| {
-        v.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")
-    }));
+    print("firmware", service.firmware().await);
 
     let model = service.model().await?;
 
