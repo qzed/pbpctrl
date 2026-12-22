@@ -13,6 +13,7 @@
 //!   auto-off                never, or minutes
 //!   voice-assistant         on, off
 //!   voice-prompts           on, off
+//!   voice-prompt-language   english, german (restarts the AVENTHO 300)
 //!   wearing-play-pause      on, off
 //!   wearing-calls           on, off
 //!   wearing-touch-controls  on, off
@@ -29,7 +30,8 @@ mod common;
 use anyhow::{Context, Result, bail};
 
 use beyerdynamic::Service;
-use beyerdynamic::settings::{AutoOff, LedBrightness, SettingId, SettingValue};
+use beyerdynamic::settings::{AutoOff, Language, LedBrightness, SettingId, SettingValue};
+use beyerdynamic::types::Model;
 use beyerdynamic::types::{AncMode, EqPreset};
 
 
@@ -69,7 +71,10 @@ async fn write(service: &Service, value: SettingValue) -> Result<()> {
     println!("Changing {id} to {value}");
     service.set(value).await?;
 
-    if id == SettingId::Ldac {
+    let restarts = id == SettingId::Ldac
+        || (id == SettingId::VoicePromptLanguage && service.model().await? == Model::Aventho300);
+
+    if restarts {
         println!("The device restarts now");
         return Ok(());
     }
@@ -106,6 +111,10 @@ fn parse_value(id: SettingId, s: &str) -> Result<SettingValue> {
         },
         SettingId::VoiceAssistant => SettingValue::VoiceAssistant(parse_bool(s)?),
         SettingId::VoicePrompts => SettingValue::VoicePrompts(parse_bool(s)?),
+        SettingId::VoicePromptLanguage => {
+            let values = [Language::English, Language::German];
+            SettingValue::VoicePromptLanguage(parse_enum(s, &values, Language::as_str)?)
+        },
         SettingId::WearingPlayPause => SettingValue::WearingPlayPause(parse_bool(s)?),
         SettingId::WearingCalls => SettingValue::WearingCalls(parse_bool(s)?),
         SettingId::WearingTouchControls => SettingValue::WearingTouchControls(parse_bool(s)?),

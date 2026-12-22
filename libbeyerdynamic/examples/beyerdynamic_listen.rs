@@ -54,13 +54,15 @@ fn print_event(event: &Event) {
     match event {
         Event::Battery(Battery::Headset { level }) => println!("battery: {level}%"),
         Event::Battery(Battery::Earbuds { left, right, case }) => {
-            println!("battery: {left}% (left), {right}% (right), {case}% (case)");
+            let percent = |l: &Option<u8>| l.map(|l| format!("{l}%")).unwrap_or_else(|| "-".into());
+            println!("battery: {} (left), {} (right), {} (case)", percent(left), percent(right), percent(case));
         },
         Event::RemainingTime(RemainingTime::Headset { time }) => {
             println!("remaining time: {}", hours(*time));
         },
         Event::RemainingTime(RemainingTime::Earbuds { left, right }) => {
-            println!("remaining time: {} (left), {} (right)", hours(*left), hours(*right));
+            let time = |t: &Option<std::time::Duration>| t.map(hours).unwrap_or_else(|| "-".into());
+            println!("remaining time: {} (left), {} (right)", time(left), time(right));
         },
         Event::AdaptiveAncLevel(level) => println!("adaptive-anc-level: {level}"),
         Event::Setting(value) => println!("{}: {value}", value.id()),

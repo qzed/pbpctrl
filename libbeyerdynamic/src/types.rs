@@ -25,7 +25,6 @@ impl std::error::Error for InvalidPayload {}
 pub enum Model {
     Amiron300 = 2,
 
-    /// According to PairFree, untested.
     Aventho300 = 3,
 
     #[num_enum(catch_all)]
@@ -52,21 +51,27 @@ impl fmt::Display for Model {
 }
 
 
+/// Value sent for buds that are not available, e.g. while restarting.
+const UNAVAILABLE: u8 = 0xff;
+
 /// Battery levels in percent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Battery {
-    /// Headphones with a single battery. Untested.
+    /// Headphones with a single battery.
     Headset { level: u8 },
 
-    /// Earbuds with charging case.
-    Earbuds { left: u8, right: u8, case: u8 },
+    /// Earbuds with charging case. `None` if not available, e.g. while the
+    /// bud is restarting.
+    Earbuds { left: Option<u8>, right: Option<u8>, case: Option<u8> },
 }
 
 impl Battery {
     pub fn decode(payload: &[u8]) -> Result<Self, InvalidPayload> {
+        let level = |l: u8| Some(l).filter(|l| *l != UNAVAILABLE);
+
         match *payload {
             [level] => Ok(Self::Headset { level }),
-            [left, right, case] => Ok(Self::Earbuds { left, right, case }),
+            [l, r, c] => Ok(Self::Earbuds { left: level(l), right: level(r), case: level(c) }),
             _ => Err(InvalidPayload),
         }
     }
@@ -76,26 +81,63 @@ impl Battery {
 /// Remaining battery time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemainingTime {
-    /// Headphones with a single battery. Untested.
+    /// Headphones with a single battery.
     Headset { time: Duration },
 
-    /// Earbuds.
-    Earbuds { left: Duration, right: Duration },
+    /// Earbuds. `None` if not available, e.g. while the bud is restarting.
+    Earbuds { left: Option<Duration>, right: Option<Duration> },
 }
 
 impl RemainingTime {
     pub fn decode(payload: &[u8]) -> Result<Self, InvalidPayload> {
         // Each value is encoded as hours and minutes.
-        fn time(hours: u8, minutes: u8) -> Duration {
-            Duration::from_secs(hours as u64 * 3600 + minutes as u64 * 60)
+        fn time(hours: u8, minutes: u8) -> Option<Duration> {
+            if hours == UNAVAILABLE && minutes == UNAVAILABLE {
+                return None;
+            }
+
+            Some(Duration::from_secs(hours as u64 * 3600 + minutes as u64 * 60))
         }
 
         match *payload {
-            [h, m] => Ok(Self::Headset { time: time(h, m) }),
+            [h, m] => Ok(Self::Headset { time: time(h, m).ok_or(InvalidPayload)? }),
             [lh, lm, rh, rm] => Ok(Self::Earbuds { left: time(lh, lm), right: time(rh, rm) }),
             _ => Err(InvalidPayload),
         }
     }
+}
+
+
+/// Color of the device, and which buds are connected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Color {
+    /// Index of the color. Meaning unknown, 0 on both the AMIRON 300 and
+    /// AVENTHO 300.
+    pub index: u8,
+
+    /// Connected buds. Always both on headphones.
+    pub connected: ConnectedBuds,
+}
+
+impl Color {
+    pub fn decode(payload: &[u8]) -> Result<Self, InvalidPayload> {
+        match *payload {
+            [index, connected, ..] => Ok(Self { index, connected: ConnectedBuds::from_primitive(connected) }),
+            _ => Err(InvalidPayload),
+        }
+    }
+}
+
+/// Buds that are connected.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoPrimitive, FromPrimitive)]
+pub enum ConnectedBuds {
+    Left = 1,
+    Right = 2,
+    Both = 3,
+
+    #[num_enum(catch_all)]
+    Unknown(u8),
 }
 
 
@@ -252,8 +294,16 @@ mod test {
 
     #[test]
     fn test_battery() {
-        assert_eq!(Battery::decode(&[0x5f, 0x5a, 0x19]), Ok(Battery::Earbuds { left: 95, right: 90, case: 25 }));
+        let battery = Battery::Earbuds { left: Some(95), right: Some(90), case: Some(25) };
+        assert_eq!(Battery::decode(&[0x5f, 0x5a, 0x19]), Ok(battery));
         assert_eq!(Battery::decode(&[]), Err(InvalidPayload));
+
+        // Sent while the right bud is restarting.
+        let battery = Battery::Earbuds { left: Some(95), right: None, case: Some(100) };
+        assert_eq!(Battery::decode(&[0x5f, 0xff, 0x64]), Ok(battery));
+
+        // AVENTHO 300
+        assert_eq!(Battery::decode(&[0x50]), Ok(Battery::Headset { level: 80 }));
     }
 
     #[test]
@@ -261,9 +311,26 @@ mod test {
         let time = RemainingTime::decode(&[0x09, 0x1e, 0x09, 0x00]).unwrap();
 
         assert_eq!(time, RemainingTime::Earbuds {
-            left: Duration::from_secs(9 * 3600 + 30 * 60),
-            right: Duration::from_secs(9 * 3600),
+            left: Some(Duration::from_secs(9 * 3600 + 30 * 60)),
+            right: Some(Duration::from_secs(9 * 3600)),
         });
+
+        let time = RemainingTime::decode(&[0x09, 0x1e, 0xff, 0xff]).unwrap();
+        assert_eq!(time, RemainingTime::Earbuds {
+            left: Some(Duration::from_secs(9 * 3600 + 30 * 60)),
+            right: None,
+        });
+
+        // AVENTHO 300
+        let time = RemainingTime::decode(&[0x26, 0x00]).unwrap();
+        assert_eq!(time, RemainingTime::Headset { time: Duration::from_secs(38 * 3600) });
+    }
+
+    #[test]
+    fn test_color() {
+        let color = Color { index: 0, connected: ConnectedBuds::Both };
+        assert_eq!(Color::decode(&[0x00, 0x03]), Ok(color));
+        assert_eq!(Color::decode(&[0x00]), Err(InvalidPayload));
     }
 
     #[test]

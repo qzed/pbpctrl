@@ -12,8 +12,9 @@ use gaia::{ClientHandle, CommandId, Packet, PacketKind};
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
+use crate::controls::{MediaControl, TouchControls, VoicePrompts};
 use crate::settings::{InvalidValue, SettingId, SettingValue};
-use crate::types::{Battery, FirmwareVersion, InvalidPayload, Model, RemainingTime};
+use crate::types::{Battery, Color, FirmwareVersion, InvalidPayload, Model, RemainingTime};
 use crate::{FEATURE, VENDOR};
 
 
@@ -22,11 +23,19 @@ mod cmd {
     pub const DEVICE_TYPE: u8 = 0x00;
     pub const REGISTER_NOTIFICATIONS: u8 = 0x01;
     pub const SERIAL_NUMBERS: u8 = 0x02;
+    pub const FEATURE_VERSION: u8 = 0x03;
     pub const BATTERY: u8 = 0x06;
     pub const FIRMWARE_VERSIONS: u8 = 0x14;
+    pub const COLOR: u8 = 0x15;
     pub const ADAPTIVE_ANC_LEVEL: u8 = 0x36;
     pub const REMAINING_TIME: u8 = 0x41;
+    pub const MEDIA_CONTROL: u8 = 0x48;
     pub const NAME: u8 = 0x4a;
+    pub const SET_NAME: u8 = 0x4b;
+    pub const TOUCH_CONTROLS: u8 = 0x59;
+    pub const SET_TOUCH_CONTROLS: u8 = 0x5a;
+    pub const VOICE_PROMPTS: u8 = 0x66;
+    pub const SET_VOICE_PROMPTS: u8 = 0x67;
 }
 
 /// Time after writing the ANC mode during which it must not be read, on
@@ -244,6 +253,67 @@ impl Service {
         self.read(cmd::NAME, |p| Ok(String::from_utf8_lossy(p).into_owned())).await
     }
 
+    /// Change the name of the device: UTF-8, 1 to 31 bytes (the app allows up
+    /// to 30).
+    ///
+    /// The AMIRON 300 restarts right after changing the name and closes the
+    /// connection, usually without responding, so this may fail even though
+    /// the name has been changed.
+    pub async fn set_name(&self, name: &str) -> Result<(), Error> {
+        if name.is_empty() || name.len() > 31 {
+            return Err(Error::InvalidValue);
+        }
+
+        self.write_raw(cmd::SET_NAME, Bytes::copy_from_slice(name.as_bytes())).await?;
+        Ok(())
+    }
+
+    /// Feature version, which determines the features available on the
+    /// AVENTHO 300 (e.g. Dolby from version 2 on). Not supported by the
+    /// AMIRON 300.
+    pub async fn feature_version(&self) -> Result<u8, Error> {
+        self.read(cmd::FEATURE_VERSION, single_byte).await
+    }
+
+    /// Color and connected buds.
+    pub async fn color(&self) -> Result<Color, Error> {
+        self.read(cmd::COLOR, Color::decode).await
+    }
+
+    /// Control media playback on the connected source.
+    pub async fn media_control(&self, control: MediaControl) -> Result<(), Error> {
+        self.write_raw(cmd::MEDIA_CONTROL, vec![control.into()]).await?;
+        Ok(())
+    }
+
+    /// Touch control configuration. Only supported by the AMIRON 300.
+    pub async fn touch_controls(&self) -> Result<TouchControls, Error> {
+        self.read(cmd::TOUCH_CONTROLS, TouchControls::decode).await
+    }
+
+    /// Change the touch control configuration. Should contain all slots, as
+    /// returned by [`Service::touch_controls`].
+    pub async fn set_touch_controls(&self, controls: &TouchControls) -> Result<(), Error> {
+        self.write_raw(cmd::SET_TOUCH_CONTROLS, controls.encode()).await?;
+        Ok(())
+    }
+
+    /// Voice prompt types and whether they are enabled.
+    pub async fn voice_prompts(&self) -> Result<VoicePrompts, Error> {
+        let command = cmd::VOICE_PROMPTS;
+        let payload = self.call(command, Bytes::from_static(&[0x00])).await?;
+
+        VoicePrompts::decode(&payload).map_err(|_| Error::InvalidPayload { command, payload })
+    }
+
+    /// Enable or disable a voice prompt type, see [`VoicePrompts::name`].
+    pub async fn set_voice_prompt(&self, ty: u8, enabled: bool) -> Result<(), Error> {
+        let payload = VoicePrompts::encode_single(ty, enabled).ok_or(Error::InvalidValue)?;
+
+        self.write_raw(cmd::SET_VOICE_PROMPTS, payload.to_vec()).await?;
+        Ok(())
+    }
+
     /// Current level of adaptive ANC, see [`Event::AdaptiveAncLevel`].
     pub async fn adaptive_anc_level(&self) -> Result<u8, Error> {
         self.read(cmd::ADAPTIVE_ANC_LEVEL, single_byte).await
@@ -409,7 +479,7 @@ mod test {
         let (service, mut device) = setup();
 
         let (battery, _) = tokio::join!(service.battery(), respond(&mut device, 0x06, &[0x5f, 0x5a, 0x19]));
-        assert_eq!(battery.unwrap(), Battery::Earbuds { left: 95, right: 90, case: 25 });
+        assert_eq!(battery.unwrap(), Battery::Earbuds { left: Some(95), right: Some(90), case: Some(25) });
 
         let (setting, _) = tokio::join!(service.get(SettingId::EqPreset), respond(&mut device, 0x44, &[0x09]));
         assert_eq!(setting.unwrap(), SettingValue::EqPreset(crate::types::EqPreset::Neutral));
@@ -537,8 +607,8 @@ mod test {
         assert_eq!(events.next().await, Some(Event::Setting(SettingValue::AncMode(AncMode::Transparency))));
         assert_eq!(events.next().await, Some(Event::AdaptiveAncLevel(2)));
         assert_eq!(events.next().await, Some(Event::RemainingTime(RemainingTime::Earbuds {
-            left: Duration::from_secs(9 * 3600 + 30 * 60),
-            right: Duration::from_secs(9 * 3600),
+            left: Some(Duration::from_secs(9 * 3600 + 30 * 60)),
+            right: Some(Duration::from_secs(9 * 3600)),
         })));
         assert_eq!(events.next().await, Some(Event::Setting(SettingValue::DolbyAtmos(true))));
         assert_eq!(events.next().await, Some(Event::Setting(SettingValue::HeadTracking(false))));

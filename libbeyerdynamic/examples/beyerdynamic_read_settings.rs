@@ -10,7 +10,8 @@ use std::fmt::Display;
 use anyhow::{Result, bail};
 
 use beyerdynamic::settings::SettingId;
-use beyerdynamic::types::{Battery, RemainingTime};
+use beyerdynamic::controls::VoicePrompts;
+use beyerdynamic::types::{Battery, Model, RemainingTime};
 use beyerdynamic::{Error, Service};
 
 
@@ -46,15 +47,23 @@ async fn read(service: &Service) -> Result<()> {
     print("firmware", service.firmware_versions().await.map(|v| {
         v.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")
     }));
+
+    let model = service.model().await?;
+
+    if model == Model::Aventho300 {
+        print("feature version", service.feature_version().await);
+    }
+
+    print("color", service.color().await.map(|c| format!("{} ({:?} connected)", c.index, c.connected)));
     println!();
 
     println!("Battery:");
     match service.battery().await {
         Ok(Battery::Headset { level }) => println!("  level:  {level}%"),
         Ok(Battery::Earbuds { left, right, case }) => {
-            println!("  left:   {left}%");
-            println!("  right:  {right}%");
-            println!("  case:   {case}%");
+            println!("  left:   {}", percent(left));
+            println!("  right:  {}", percent(right));
+            println!("  case:   {}", percent(case));
         },
         Err(e) => println!("  error: {e}"),
     }
@@ -62,7 +71,9 @@ async fn read(service: &Service) -> Result<()> {
     match service.remaining_time().await {
         Ok(RemainingTime::Headset { time }) => println!("  remaining time: {}", hours(time)),
         Ok(RemainingTime::Earbuds { left, right }) => {
-            println!("  remaining time: {} (left), {} (right)", hours(left), hours(right));
+            let (left, right) = (left.map(hours), right.map(hours));
+            let (left, right) = (left.as_deref().unwrap_or("-"), right.as_deref().unwrap_or("-"));
+            println!("  remaining time: {left} (left), {right} (right)");
         },
         Err(e) => println!("  error: {e}"),
     }
@@ -70,8 +81,6 @@ async fn read(service: &Service) -> Result<()> {
 
     // Only read supported settings, the AMIRON 300 does not respond to
     // others at all.
-    let model = service.model().await?;
-
     println!("Settings:");
     for &id in SettingId::supported(model) {
         print(id.name(), service.get(id).await);
@@ -80,8 +89,37 @@ async fn read(service: &Service) -> Result<()> {
     if SettingId::supported(model).contains(&SettingId::AdaptiveAnc) {
         print("adaptive-anc-level (current)", service.adaptive_anc_level().await);
     }
+    println!();
+
+    println!("Voice prompts:");
+    match service.voice_prompts().await {
+        Ok(prompts) => {
+            for (ty, enabled) in prompts.prompts {
+                let name = VoicePrompts::name(model, ty).unwrap_or("unknown");
+                println!("  {name} ({ty}): {}", if enabled { "on" } else { "off" });
+            }
+        },
+        Err(e) => println!("  error: {e}"),
+    }
+
+    if model == Model::Amiron300 {
+        println!();
+        println!("Touch controls:");
+        match service.touch_controls().await {
+            Ok(controls) => {
+                for (slot, action) in controls.slots {
+                    println!("  {slot}: {action}");
+                }
+            },
+            Err(e) => println!("  error: {e}"),
+        }
+    }
 
     Ok(())
+}
+
+fn percent(level: Option<u8>) -> String {
+    level.map(|l| format!("{l}%")).unwrap_or_else(|| "-".into())
 }
 
 fn print<T: Display>(name: &str, value: Result<T, Error>) {

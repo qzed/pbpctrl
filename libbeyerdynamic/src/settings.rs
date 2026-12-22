@@ -62,6 +62,10 @@ pub enum SettingId {
     /// Voice prompts, e.g. when changing the ANC mode.
     VoicePrompts,
 
+    /// Language of the voice prompts. The AVENTHO 300 restarts after changing
+    /// this, and is not available for about 25 seconds.
+    VoicePromptLanguage,
+
     /// Wearing detection: Pause and resume playback.
     WearingPlayPause,
 
@@ -100,7 +104,7 @@ const WEARING: u8 = 0x64;
 const DOLBY: u8 = 0x7c;
 
 impl SettingId {
-    pub const ALL: [SettingId; 19] = [
+    pub const ALL: [SettingId; 20] = [
         SettingId::AncMode,
         SettingId::AncLevel,
         SettingId::TransparencyLevel,
@@ -110,6 +114,7 @@ impl SettingId {
         SettingId::AutoOff,
         SettingId::VoiceAssistant,
         SettingId::VoicePrompts,
+        SettingId::VoicePromptLanguage,
         SettingId::WearingPlayPause,
         SettingId::WearingCalls,
         SettingId::WearingTouchControls,
@@ -136,6 +141,7 @@ impl SettingId {
             SettingId::AutoOff,
             SettingId::VoiceAssistant,
             SettingId::VoicePrompts,
+            SettingId::VoicePromptLanguage,
             SettingId::WearingPlayPause,
             SettingId::WearingCalls,
             SettingId::WearingTouchControls,
@@ -152,6 +158,7 @@ impl SettingId {
             SettingId::AutoOff,
             SettingId::VoiceAssistant,
             SettingId::VoicePrompts,
+            SettingId::VoicePromptLanguage,
             SettingId::WearingPlayPause,
             SettingId::WearingCalls,
             SettingId::WearingTouchControls,
@@ -179,6 +186,7 @@ impl SettingId {
             Self::EqPreset => 0x44,
             Self::AutoOff => 0x4c,
             Self::VoiceAssistant => 0x4e,
+            Self::VoicePromptLanguage => 0x5b,
             Self::VoicePrompts => 0x5e,
             Self::AncMode => 0x60,
             Self::LowLatency => 0x62,
@@ -221,6 +229,7 @@ impl SettingId {
             Self::AutoOff => "auto-off",
             Self::VoiceAssistant => "voice-assistant",
             Self::VoicePrompts => "voice-prompts",
+            Self::VoicePromptLanguage => "voice-prompt-language",
             Self::WearingPlayPause => "wearing-play-pause",
             Self::WearingCalls => "wearing-calls",
             Self::WearingTouchControls => "wearing-touch-controls",
@@ -259,6 +268,12 @@ impl SettingId {
             },
             Self::VoiceAssistant => SettingValue::VoiceAssistant(!bool(payload)?),
             Self::VoicePrompts => SettingValue::VoicePrompts(!bool(payload)?),
+            Self::VoicePromptLanguage => {
+                // The AVENTHO 300 sets the top bit while the language is
+                // being changed.
+                let language = byte(payload)? & 0x7f;
+                SettingValue::VoicePromptLanguage(Language::from_primitive(language))
+            },
             Self::WearingPlayPause => SettingValue::WearingPlayPause(self.wearing(payload)?),
             Self::WearingCalls => SettingValue::WearingCalls(self.wearing(payload)?),
             Self::WearingTouchControls => SettingValue::WearingTouchControls(self.wearing(payload)?),
@@ -353,6 +368,7 @@ pub enum SettingValue {
     AutoOff(AutoOff),
     VoiceAssistant(bool),
     VoicePrompts(bool),
+    VoicePromptLanguage(Language),
     WearingPlayPause(bool),
     WearingCalls(bool),
     WearingTouchControls(bool),
@@ -380,6 +396,7 @@ impl SettingValue {
             Self::AutoOff(_) => SettingId::AutoOff,
             Self::VoiceAssistant(_) => SettingId::VoiceAssistant,
             Self::VoicePrompts(_) => SettingId::VoicePrompts,
+            Self::VoicePromptLanguage(_) => SettingId::VoicePromptLanguage,
             Self::WearingPlayPause(_) => SettingId::WearingPlayPause,
             Self::WearingCalls(_) => SettingId::WearingCalls,
             Self::WearingTouchControls(_) => SettingId::WearingTouchControls,
@@ -418,6 +435,8 @@ impl SettingValue {
                     m => m.to_be_bytes().to_vec(),
                 }
             },
+            Self::VoicePromptLanguage(Language::Unknown(_)) => return Err(InvalidValue),
+            Self::VoicePromptLanguage(language) => vec![language.into()],
             Self::LedBrightness(LedBrightness::Unknown(_)) => return Err(InvalidValue),
             Self::LedBrightness(brightness) => vec![brightness.into()],
             Self::SidetoneLevel(level @ 1..=5) => vec![level],
@@ -449,6 +468,7 @@ impl fmt::Display for SettingValue {
             Self::EqPreset(preset) => write!(f, "{preset}"),
             Self::AutoOff(auto_off) => write!(f, "{auto_off}"),
             Self::LedBrightness(brightness) => write!(f, "{brightness}"),
+            Self::VoicePromptLanguage(language) => write!(f, "{language}"),
             Self::WindNoiseReduction(on)
             | Self::AdaptiveAnc(on)
             | Self::VoiceAssistant(on)
@@ -497,6 +517,39 @@ impl fmt::Display for AutoOff {
         match self {
             Self::Never => write!(f, "never"),
             Self::After { minutes } => write!(f, "{minutes} min"),
+        }
+    }
+}
+
+
+/// Language of the voice prompts. The app offers English and German.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoPrimitive, FromPrimitive)]
+pub enum Language {
+    Chinese = 1,
+    English = 2,
+    German = 3,
+
+    #[num_enum(catch_all)]
+    Unknown(u8),
+}
+
+impl Language {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Chinese => "chinese",
+            Self::English => "english",
+            Self::German => "german",
+            Self::Unknown(_) => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for Language {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown(value) => write!(f, "unknown ({value})"),
+            _ => write!(f, "{}", self.as_str()),
         }
     }
 }
@@ -596,6 +649,11 @@ mod test {
 
         assert_eq!(SettingId::LedBrightness.decode(&[0x01]), Ok(SettingValue::LedBrightness(LedBrightness::Moderate)));
         assert_eq!(SettingId::SidetoneLevel.decode(&[0x03]), Ok(SettingValue::SidetoneLevel(3)));
+
+        // Read from the AVENTHO 300 right after changing the language.
+        let german = SettingValue::VoicePromptLanguage(Language::German);
+        assert_eq!(SettingId::VoicePromptLanguage.decode(&[0x83]), Ok(german));
+        assert_eq!(SettingId::VoicePromptLanguage.decode(&[0x03]), Ok(german));
     }
 
     #[test]
@@ -622,5 +680,7 @@ mod test {
         assert_eq!(SettingValue::EqPreset(EqPreset::Unknown(1)).encode(), Err(InvalidValue));
         assert_eq!(SettingValue::SidetoneLevel(0).encode(), Err(InvalidValue));
         assert_eq!(SettingValue::LedBrightness(LedBrightness::Unknown(3)).encode(), Err(InvalidValue));
+        assert_eq!(SettingValue::VoicePromptLanguage(Language::English).encode(), Ok(vec![0x02]));
+        assert_eq!(SettingValue::VoicePromptLanguage(Language::Unknown(0)).encode(), Err(InvalidValue));
     }
 }
