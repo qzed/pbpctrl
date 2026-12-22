@@ -588,11 +588,25 @@ async fn cmd_get(ctx: &Ctx, device: &Device, ids: &[String]) -> Result<()> {
     let mut lines = Vec::new();
 
     for (id, value) in ids.iter().zip(values) {
-        let value = value.with_context(|| format!("failed to read {id}"))?;
+        // With several values, show the ones not available right now as such
+        // instead of failing, e.g. the volume while nothing is played.
+        let value = match value {
+            Err(Error::Unavailable) if ids.len() > 1 => None,
+            value => Some(value.with_context(|| format!("failed to read {id}"))?),
+        };
+
         let property = description.property(id).expect("value was read");
 
-        out.insert(id.to_string(), output::value(&property.kind, &value));
-        lines.push((id.to_string(), output::show(&property.kind, &value)));
+        match value {
+            Some(value) => {
+                out.insert(id.to_string(), output::value(&property.kind, &value));
+                lines.push((id.to_string(), output::show(&property.kind, &value)));
+            },
+            None => {
+                out.insert(id.to_string(), Json::Null);
+                lines.push((id.to_string(), "unavailable".into()));
+            },
+        }
     }
 
     if ctx.json {
