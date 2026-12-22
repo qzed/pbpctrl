@@ -64,6 +64,12 @@ async fn write(service: &Service, value: SettingValue) -> Result<()> {
         return Ok(());
     }
 
+    // Changes take a moment to apply, and reading the value right away
+    // returns the previous one. The service already waits for the ANC mode.
+    if id != SettingId::AncMode {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
+
     let value = service.get(id).await?;
     println!("Read back: {value}");
 
