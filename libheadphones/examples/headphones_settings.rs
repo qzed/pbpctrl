@@ -46,7 +46,7 @@ async fn command(device: &Device, args: &[&str], force: bool) -> Result<()> {
     match args {
         [] => {
             println!("vendor:      {}", description.vendor);
-            println!("model:       {}{}", description.model, if description.model_known { "" } else { " (unknown)" });
+            println!("model:       {}", description.model);
             println!("form factor: {:?}", description.form_factor);
             println!("described in {:.2?}", start.elapsed());
             println!();

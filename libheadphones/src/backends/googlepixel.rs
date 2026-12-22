@@ -6,10 +6,9 @@ use futures::future::BoxFuture;
 use futures::FutureExt;
 
 use googlepixel::settings::{SettingId, Values};
-use googlepixel::Model;
 
 use crate::backend::{Connection, DeviceOps};
-use crate::description::{Description, FormFactor};
+use crate::description::{Description, FormFactor, Model};
 use crate::settings::{Choice, SettingInfo, Value, ValueKind};
 use crate::{Backend, Device, Driver, Error};
 
@@ -77,8 +76,10 @@ impl DeviceOps for PixelBuds {
 
             Ok(Description {
                 vendor: "Google".into(),
-                model: model.to_string(),
-                model_known: !matches!(model, Model::Unknown(_)),
+                model: match model {
+                    googlepixel::Model::Unknown(device_type) => Model::Unknown(device_type.to_string()),
+                    model => Model::Known(model.to_string()),
+                },
                 form_factor: Some(FormFactor::Earbuds),
                 settings,
             })

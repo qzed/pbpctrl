@@ -6,11 +6,10 @@ use futures::future::BoxFuture;
 use futures::FutureExt;
 
 use beyerdynamic::settings::{SettingId, Values};
-use beyerdynamic::types::Model;
 use beyerdynamic::Transport;
 
 use crate::backend::{Connection, DeviceOps};
-use crate::description::{Description, FormFactor};
+use crate::description::{Description, FormFactor, Model};
 use crate::settings::{Choice, SettingInfo, Value, ValueKind};
 use crate::{Backend, Device, Driver, Error};
 
@@ -83,8 +82,10 @@ impl DeviceOps for Headphones {
 
             Ok(Description {
                 vendor: "beyerdynamic".into(),
-                model: model.to_string(),
-                model_known: !matches!(model, Model::Unknown(_)),
+                model: match model {
+                    beyerdynamic::types::Model::Unknown(id) => Model::Unknown(id.to_string()),
+                    model => Model::Known(model.to_string()),
+                },
                 form_factor,
                 settings,
             })

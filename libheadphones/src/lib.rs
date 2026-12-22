@@ -21,7 +21,7 @@ pub mod settings;
 mod error;
 
 pub use backend::{Backend, Connection, DeviceOps, Driver};
-pub use description::{Description, FormFactor};
+pub use description::{Description, FormFactor, Model};
 pub use device::Device;
 pub use error::Error;
 pub use registry::{Found, Registry};
