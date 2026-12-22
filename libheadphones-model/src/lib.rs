@@ -35,5 +35,5 @@ pub use error::Error;
 pub use change::Change;
 pub use id::{ActionId, ChoiceName, FieldId, GroupId, Id, InvalidId, MonitorId, PropertyId};
 pub use info::{Battery, BatteryLevel, ChargingState, Part};
-pub use property::{Access, PropertyInfo};
+pub use property::{Access, Condition, PropertyInfo};
 pub use value::{Choice, Unit, Value, ValueKind};

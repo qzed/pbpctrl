@@ -231,6 +231,7 @@ pub fn error_kind(err: &Error) -> &'static str {
         Error::UnknownProperty(_) => "unknown-property",
         Error::ReadOnly(_) => "read-only",
         Error::NotReadable(_) => "not-readable",
+        Error::Blocked { .. } => "blocked",
         Error::UnknownAction(_) => "unknown-action",
         Error::UnknownMonitor(_) => "unknown-monitor",
         Error::InvalidParam(_) => "invalid-param",
@@ -271,6 +272,7 @@ mod test {
                 name: ChoiceName::new(*name).unwrap(),
                 label: name.to_uppercase(),
                 description: None,
+                read_only: false,
             })
             .collect()
     }

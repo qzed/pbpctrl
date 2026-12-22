@@ -116,13 +116,19 @@ impl Device {
     }
 
     /// Change a setting. Only accepts the values offered by the vendor, see
-    /// [`PropertyInfo::kind`]. Fails with [`Error::InvalidValue`] otherwise,
-    /// and with [`Error::ReadOnly`] for states.
+    /// [`PropertyInfo::kind`], except read-only choices. Fails with
+    /// [`Error::InvalidValue`] otherwise, and with [`Error::ReadOnly`] for
+    /// states.
+    ///
+    /// Does not check [`PropertyInfo::writable_when`], which would take
+    /// reading the current values. The device rejects the change instead, or
+    /// does not apply it. [`Store::set`](crate::Store::set) checks it against
+    /// the values it holds.
     pub async fn set(&self, id: &PropertyId, value: Value) -> Result<(), Error> {
         let description = self.describe().await?;
         let property = writable(&description, id)?;
 
-        if !property.kind.contains(&value) {
+        if !property.kind.accepts(&value) {
             return Err(Error::InvalidValue);
         }
 
@@ -308,6 +314,7 @@ mod test {
                 access,
                 disconnects: false,
                 advanced: false,
+                writable_when: None,
             };
 
             let description = Description {

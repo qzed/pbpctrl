@@ -215,6 +215,7 @@ impl SettingId {
             access: Access::SETTING.notify(self.notifies()),
             disconnects: false,
             advanced: self.is_internal(),
+            writable_when: None,
         }
     }
 
@@ -303,6 +304,7 @@ fn choice(value: &SettingValue) -> Option<Choice> {
         name: ChoiceName::new(value.to_string()).ok()?,
         label: value.label(),
         description: value.description().map(Into::into),
+        read_only: false,
     })
 }
 
@@ -335,6 +337,7 @@ impl StateId {
             access: Access::STATE.notify(self.notifies()),
             disconnects: false,
             advanced: self.is_advanced(),
+            writable_when: None,
         }
     }
 
@@ -478,6 +481,7 @@ impl MonitorId {
                         name: ChoiceName::from_static(kind.name()),
                         label: kind.label().into(),
                         description: None,
+                        read_only: false,
                     })
                     .collect();
 
@@ -553,6 +557,7 @@ impl SealFields {
                 name: ChoiceName::from_static(verdict.name()),
                 label: verdict.label().into(),
                 description: Some(verdict.description().into()),
+                read_only: false,
             })
             .collect();
 

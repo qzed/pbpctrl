@@ -196,7 +196,7 @@ pub fn check_params(params: &[FieldInfo], given: Record) -> Result<Record, Error
             (None, None) => return Err(Error::InvalidParam(param.id.clone())),
         };
 
-        if !param.kind.contains(&value) {
+        if !param.kind.accepts(&value) {
             return Err(Error::InvalidParam(param.id.clone()));
         }
 

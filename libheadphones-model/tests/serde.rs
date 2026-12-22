@@ -37,11 +37,18 @@ fn test_values() {
         name: ChoiceName::from_static("off"),
         label: "Off".into(),
         description: None,
+        read_only: false,
     }]);
     assert_eq!(
         roundtrip(&kind),
-        serde_json::json!({ "choice": [{ "number": 1, "name": "off", "label": "Off", "description": null }] }),
+        serde_json::json!({
+            "choice": [{ "number": 1, "name": "off", "label": "Off", "description": null, "read_only": false }],
+        }),
     );
+
+    // Choices are writable unless marked otherwise.
+    let json = serde_json::json!({ "choice": [{ "number": 1, "name": "off", "label": "Off", "description": null }] });
+    assert_eq!(serde_json::from_value::<ValueKind>(json).unwrap(), kind);
 }
 
 #[test]

@@ -179,7 +179,9 @@ impl ValueKind {
         }
     }
 
-    /// Whether the value has this type and is offered.
+    /// Whether the value has this type and is offered, including read-only
+    /// choices, which the device may report. See [`Self::accepts`] for
+    /// values that can be set.
     pub fn contains(&self, value: &Value) -> bool {
         let offered = |choices: &[Choice], number: &u32| choices.iter().any(|c| c.number == *number);
 
@@ -209,6 +211,18 @@ impl ValueKind {
                 })
             },
             _ => false,
+        }
+    }
+
+    /// Whether the value can be set: it has this type, is offered, and none
+    /// of its choices is read-only, see [`Choice::read_only`].
+    pub fn accepts(&self, value: &Value) -> bool {
+        let writable = |n: &u32| self.choice(*n).is_none_or(|c| !c.read_only);
+
+        self.contains(value) && match value {
+            Value::Choice(number) => writable(number),
+            Value::Flags(numbers) => numbers.iter().all(writable),
+            _ => true,
         }
     }
 
@@ -281,6 +295,11 @@ pub struct Choice {
 
     /// Human-readable description, e.g. for tooltips.
     pub description: Option<String>,
+
+    /// Whether this is only reported by the device and cannot be set, e.g.
+    /// a state the device is in while it is not worn.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub read_only: bool,
 }
 
 
@@ -332,7 +351,19 @@ mod test {
     use super::*;
 
     fn choice(number: u32, name: &'static str) -> Choice {
-        Choice { number, name: ChoiceName::from_static(name), label: name.to_uppercase(), description: None }
+        Choice { number, name: ChoiceName::from_static(name), label: name.to_uppercase(), description: None, read_only: false }
+    }
+
+    #[test]
+    fn test_read_only() {
+        let inactive = Choice { read_only: true, ..choice(0, "inactive") };
+        let mode = ValueKind::Choice(vec![inactive, choice(1, "anc")]);
+
+        // Reported by the device, but cannot be set.
+        assert!(mode.contains(&Value::Choice(0)));
+        assert!(!mode.accepts(&Value::Choice(0)));
+        assert!(mode.accepts(&Value::Choice(1)));
+        assert!(!mode.accepts(&Value::Choice(2)));
     }
 
     #[test]

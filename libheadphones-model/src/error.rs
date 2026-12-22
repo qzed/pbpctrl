@@ -34,6 +34,10 @@ pub enum Error {
     /// reported.
     NotReadable(PropertyId),
 
+    /// The setting with the given ID cannot be changed right now, for the
+    /// given reason, see [`PropertyInfo::writable_when`](crate::PropertyInfo::writable_when).
+    Blocked { id: PropertyId, reason: String },
+
     /// The device does not have an action with the given ID.
     UnknownAction(ActionId),
 
@@ -106,6 +110,7 @@ impl fmt::Display for Error {
             Self::UnknownProperty(id) => write!(f, "the device has no setting or state '{id}'"),
             Self::ReadOnly(id) => write!(f, "'{id}' is reported by the device and cannot be changed"),
             Self::NotReadable(id) => write!(f, "'{id}' cannot be read, its changes are only reported"),
+            Self::Blocked { id, reason } => write!(f, "'{id}' cannot be changed right now: {reason}"),
             Self::UnknownAction(id) => write!(f, "the device has no action '{id}'"),
             Self::UnknownMonitor(id) => write!(f, "the device has nothing to monitor named '{id}'"),
             Self::InvalidParam(id) => write!(f, "parameter '{id}' is unknown, missing, or has an invalid value"),

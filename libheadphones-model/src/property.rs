@@ -41,6 +41,12 @@ pub struct PropertyInfo {
     /// Whether this is only relevant for diagnostics or setup, and should not
     /// be shown by default.
     pub advanced: bool,
+
+    /// Condition under which a setting can be changed, e.g. a level that
+    /// only applies in one mode. Frontends may check it against the current
+    /// values, see [`Condition::holds`]. It can always be changed if `None`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub writable_when: Option<Condition>,
 }
 
 impl PropertyInfo {
@@ -63,6 +69,47 @@ impl PropertyInfo {
     /// Human-readable form of a value, see [`ValueKind::label`].
     pub fn label(&self, value: &Value) -> String {
         self.kind.label(value)
+    }
+
+    /// Why this setting cannot be changed right now, given the current
+    /// value of the property its condition depends on, see
+    /// [`Self::writable_when`]. `None` if it can be changed, or if that value
+    /// is not known.
+    pub fn blocked_by(&self, current: impl FnOnce(&PropertyId) -> Option<Value>) -> Option<&str> {
+        let condition = self.writable_when.as_ref()?;
+
+        if condition.holds(current(&condition.property).as_ref()) {
+            None
+        } else {
+            Some(&condition.reason)
+        }
+    }
+}
+
+
+/// Condition under which a setting can be changed: another property, or the
+/// setting itself, has one of the given values. For example, a level that
+/// only applies in one mode, or a mode that cannot be changed while the
+/// device reports that it is not worn.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Condition {
+    /// The property it depends on.
+    pub property: PropertyId,
+
+    /// Values of that property under which the setting can be changed.
+    pub values: Vec<Value>,
+
+    /// Human-readable reason why it cannot be changed otherwise, e.g. `Only
+    /// applied in noise cancelling mode.`
+    pub reason: String,
+}
+
+impl Condition {
+    /// Whether the setting can be changed with the given value of the
+    /// property it depends on. Holds if that value is not known.
+    pub fn holds(&self, value: Option<&Value>) -> bool {
+        value.is_none_or(|v| self.values.contains(v))
     }
 }
 
@@ -93,5 +140,38 @@ impl Access {
     /// The same access, with or without reported changes.
     pub const fn notify(self, notify: bool) -> Self {
         Self { notify, ..self }
+    }
+}
+
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_blocked_by() {
+        let mode = PropertyId::from_static("anc-mode");
+        let level = PropertyInfo {
+            id: PropertyId::from_static("anc-level"),
+            label: "ANC level".into(),
+            description: None,
+            group: None,
+            kind: ValueKind::Int { min: Some(0), max: Some(5), unit: None },
+            access: Access::SETTING,
+            disconnects: false,
+            advanced: false,
+            writable_when: Some(Condition {
+                property: mode.clone(),
+                values: vec![Value::Choice(2)],
+                reason: "Only applied in noise cancelling mode.".into(),
+            }),
+        };
+
+        assert_eq!(level.blocked_by(|_| Some(Value::Choice(2))), None);
+        assert_eq!(level.blocked_by(|_| Some(Value::Choice(1))), Some("Only applied in noise cancelling mode."));
+        assert_eq!(level.blocked_by(|_| None), None);
+
+        let other = PropertyInfo { writable_when: None, ..level };
+        assert_eq!(other.blocked_by(|_| Some(Value::Choice(1))), None);
     }
 }

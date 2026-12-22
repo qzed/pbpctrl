@@ -326,6 +326,7 @@ mod test {
                 access,
                 disconnects: false,
                 advanced: false,
+                writable_when: None,
             };
 
             let description = Description {

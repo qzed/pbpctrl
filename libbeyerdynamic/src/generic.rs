@@ -346,6 +346,7 @@ impl Property {
             access,
             disconnects: false,
             advanced: false,
+            writable_when: None,
         };
 
         match self {
@@ -367,6 +368,7 @@ impl Property {
                         name: ChoiceName::from_static(action.as_str()),
                         label: action.label().into(),
                         description: None,
+                        read_only: false,
                     })
                     .collect();
 
@@ -392,6 +394,7 @@ impl Property {
                         name: ChoiceName::from_static(status.as_str()),
                         label: status.label().into(),
                         description: None,
+                        read_only: false,
                     })
                     .collect();
 
@@ -558,6 +561,7 @@ impl SettingId {
             access: Access::SETTING.notify(self.notifies(model)),
             disconnects: self.disconnects(model),
             advanced: false,
+            writable_when: None,
         }
     }
 
@@ -656,6 +660,7 @@ fn choice(value: &SettingValue) -> Option<Choice> {
         name: ChoiceName::new(value.to_string()).ok()?,
         label: value.label(),
         description: value.description().map(Into::into),
+        read_only: false,
     })
 }
 
