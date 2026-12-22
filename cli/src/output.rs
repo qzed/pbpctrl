@@ -68,14 +68,22 @@ pub fn record_pairs(fields: &[FieldInfo], record: &Record) -> String {
 }
 
 fn push_pairs(pairs: &mut Vec<String>, prefix: &str, fields: &[FieldInfo], record: &Record) {
-    for (id, v) in &record.values {
-        let field = fields.iter().find(|f| f.id == *id);
+    // Declared fields in their order, `none` if missing, e.g. the volume
+    // while nothing is played.
+    for field in fields {
+        match (&field.kind, record.get(&field.id)) {
+            (ValueKind::Record(inner), Some(Value::Record(r))) => {
+                push_pairs(pairs, &format!("{prefix}{}.", field.id), inner, r);
+            },
+            (kind, Some(v)) => pairs.push(format!("{prefix}{}={}", field.id, show(kind, v))),
+            (_, None) => pairs.push(format!("{prefix}{}=none", field.id)),
+        }
+    }
 
-        match (field.map(|f| &f.kind), v) {
-            (Some(ValueKind::Record(inner)), Value::Record(r)) => push_pairs(pairs, &format!("{prefix}{id}."), inner, r),
-            (None, Value::Record(r)) => push_pairs(pairs, &format!("{prefix}{id}."), &[], r),
-            (Some(kind), v) => pairs.push(format!("{prefix}{id}={}", show(kind, v))),
-            (None, v) => pairs.push(format!("{prefix}{id}={v}")),
+    for (id, v) in record.values.iter().filter(|(id, _)| !fields.iter().any(|f| f.id == *id)) {
+        match v {
+            Value::Record(r) => push_pairs(pairs, &format!("{prefix}{id}."), &[], r),
+            v => pairs.push(format!("{prefix}{id}={v}")),
         }
     }
 }
@@ -331,6 +339,13 @@ mod test {
 
         assert_eq!(record(&fields, &results), json!({ "left": { "seal": "anc", "fit": 0.5 } }));
         assert_eq!(record_pairs(&fields, &results), "left.seal=anc left.fit=0.5");
+
+        // Missing fields are shown as such, undeclared ones last.
+        let partial = Record::new()
+            .with(FieldId::from_static("extra"), Value::Bool(true))
+            .with(FieldId::from_static("left"), Value::Record(Record::new().with(FieldId::from_static("fit"), Value::Float(0.5))));
+        assert_eq!(record_pairs(&fields, &partial), "left.seal=none left.fit=0.5 extra=on");
+        assert_eq!(record_pairs(&fields, &Record::new()), "left=none");
 
         let lines = record_lines(&fields, &results);
         let [Line::Record(label, lines)] = lines.as_slice() else {
