@@ -244,6 +244,11 @@ Other commands, e.g. reading the battery level, do not interfere with the switch
 After writing the mode, assume that it has been applied and do not read it back immediately.
 The app also never reads the mode after writing it.
 
+The response to the write is the mode the buds are in afterwards, i.e. the written one if they switch, and the previous one otherwise.
+They do not switch while a bud is not worn (out of the ear, but not in the case), even though the write is acknowledged, while switching via touch controls still works then.
+The app shows the mode of the response, so that it stays in the previous one.
+Taking a bud out does not change the mode, and command `15` still reports both buds as connected.
+
 ### ANC and Transparency Levels
 
 Higher levels are stronger: At ANC level 5, the buds cancel more noise than at 0, with more audible hiss, and at transparency level 5 more ambient sound passes through than at 0.

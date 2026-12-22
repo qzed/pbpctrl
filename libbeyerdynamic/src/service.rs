@@ -72,6 +72,10 @@ pub enum Error {
 
     /// The operation is not supported by this model or connection.
     Unsupported,
+
+    /// The device did not apply the value and kept the given one, e.g. the
+    /// AMIRON 300 does not switch the ANC mode while a bud is not worn.
+    NotApplied { current: SettingValue },
 }
 
 impl fmt::Display for Error {
@@ -85,6 +89,7 @@ impl fmt::Display for Error {
             Self::Race(e) => write!(f, "{e}"),
             Self::Peq(e) => write!(f, "{e}"),
             Self::Unsupported => write!(f, "not supported by this model or connection"),
+            Self::NotApplied { current } => write!(f, "the device did not apply the value, it is still {current}"),
         }
     }
 }
@@ -745,7 +750,7 @@ impl Service {
         self.require_setting(id).await?;
 
         if id == SettingId::AncMode {
-            self.set_anc_mode(payload).await?;
+            self.set_anc_mode(value, payload).await?;
         } else {
             self.write_raw(id.write_command(), payload).await?;
         }
@@ -773,7 +778,7 @@ impl Service {
     /// While being worn, the AVENTHO 300 usually does not respond to this, but
     /// still applies the mode and reports it via notification (twice). So
     /// accept either.
-    async fn set_anc_mode(&self, payload: Bytes) -> Result<(), Error> {
+    async fn set_anc_mode(&self, value: SettingValue, payload: Bytes) -> Result<(), Error> {
         let id = SettingId::AncMode;
 
         // Subscribe before sending the command so that we cannot miss the
@@ -798,18 +803,31 @@ impl Service {
             std::future::pending().await
         };
 
-        let result = tokio::select! {
+        let response = tokio::select! {
             // Poll the call first to make sure the command is queued.
             biased;
-            result = self.write_raw(id.write_command(), payload.clone()) => result.map(|_| ()),
-            () = notified => Ok(()),
+            result = self.write_raw(id.write_command(), payload.clone()) => Some(result?),
+            () = notified => None,
         };
 
-        if result.is_ok() {
-            *self.state.anc_mode_written.lock().unwrap() = Some(Instant::now());
+        // The AMIRON 300 responds with the mode it is in afterwards, which is
+        // the previous one if it does not switch, e.g. while a bud is not
+        // worn. It still switches by touch then.
+        if let Some(response) = response
+            && self.model().await? == Model::Amiron300
+        {
+            let current = id.decode(&response).map_err(|_| Error::InvalidPayload {
+                command: id.write_command(),
+                payload: response.clone(),
+            })?;
+
+            if current != value {
+                return Err(Error::NotApplied { current });
+            }
         }
 
-        result
+        *self.state.anc_mode_written.lock().unwrap() = Some(Instant::now());
+        Ok(())
     }
 
     /// Subscribe to events sent by the device.
@@ -1003,6 +1021,29 @@ mod test {
         let (result, _) = tokio::join!(service.get(SettingId::AncMode), respond(&mut device, 0x60, &[0x02]));
         assert_eq!(result.unwrap(), SettingValue::AncMode(AncMode::Anc));
         assert!(written.elapsed() >= ANC_MODE_SETTLE_TIME);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_anc_mode_not_applied() {
+        let (service, mut device) = setup();
+
+        // The AMIRON 300 with a bud not worn responds with the current mode.
+        let value = SettingValue::AncMode(AncMode::Anc);
+        let device_side = async {
+            respond(&mut device, 0x00, &[0x02]).await;
+            receive(&mut device, 0x01).await;
+            respond(&mut device, 0x61, &[0x01]).await;
+        };
+        let (result, _) = tokio::join!(service.set(value), device_side);
+
+        let current = SettingValue::AncMode(AncMode::Transparency);
+        assert!(matches!(result, Err(Error::NotApplied { current: c }) if c == current));
+
+        // Nothing has been switched, so reading the mode is not delayed.
+        let start = Instant::now();
+        let (result, _) = tokio::join!(service.get(SettingId::AncMode), respond(&mut device, 0x60, &[0x01]));
+        assert_eq!(result.unwrap(), current);
+        assert!(start.elapsed() < Duration::from_millis(100));
     }
 
     #[tokio::test(start_paused = true)]

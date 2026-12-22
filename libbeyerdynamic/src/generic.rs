@@ -484,7 +484,7 @@ impl From<Error> for generic::Error {
             Error::Peq(airoha::peq::Error::NoPartner) => return Self::Unavailable,
             Error::Gaia(gaia::Error::Disconnected | gaia::Error::Aborted | gaia::Error::Io(_)) => Class::Lost,
             Error::Gaia(gaia::Error::Timeout) => Class::NoResponse,
-            Error::Gaia(gaia::Error::Rejected(_)) => Class::Rejected,
+            Error::Gaia(gaia::Error::Rejected(_)) | Error::NotApplied { .. } => Class::Rejected,
             Error::Race(race) | Error::Peq(airoha::peq::Error::Race(race)) => match race {
                 R::Disconnected => Class::Lost,
                 R::Timeout => Class::NoResponse,
