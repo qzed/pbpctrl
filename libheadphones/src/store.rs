@@ -11,6 +11,11 @@
 //! interface, via [`Store::watch`]. A watch starts with the current value,
 //! so that nothing is missed between reading and watching.
 //! [`Store::changes`] reports all changes in one stream.
+//!
+//! Some settings can only be changed under some condition, see
+//! [`PropertyInfo::writable_when`]. [`Store::blocked`] tells whether that
+//! holds for the current values, e.g. to disable a control, and
+//! [`Store::watch_blocked`] watches it.
 
 use std::sync::Arc;
 
@@ -49,6 +54,9 @@ struct Inner {
 struct Slot {
     info: PropertyInfo,
     value: watch::Sender<Option<Value>>,
+
+    /// Why the property cannot be changed right now, if it is a setting.
+    blocked: watch::Sender<Option<String>>,
 }
 
 impl Store {
@@ -57,7 +65,7 @@ impl Store {
     pub fn new(description: Arc<Description>) -> Self {
         let values = description.properties.iter()
             .filter(|p| p.access.read || p.access.notify)
-            .map(|p| Slot { info: p.clone(), value: watch::Sender::new(None) })
+            .map(|p| Slot { info: p.clone(), value: watch::Sender::new(None), blocked: watch::Sender::new(None) })
             .collect();
 
         let inner = Inner {
@@ -108,6 +116,21 @@ impl Store {
     /// syncing starts and when they are set via [`Self::set`].
     pub fn watch(&self, id: &PropertyId) -> Option<watch::Receiver<Option<Value>>> {
         Some(self.slot(id)?.value.subscribe())
+    }
+
+    /// Why a setting cannot be changed right now, given the last known
+    /// values, see [`PropertyInfo::writable_when`]. `None` if it can be
+    /// changed, or if the value it depends on is not known.
+    pub fn blocked(&self, id: &PropertyId) -> Option<String> {
+        let property = self.inner.description.property(id)?;
+        property.blocked_by(|id| self.get(id)).map(Into::into)
+    }
+
+    /// Watch why a setting cannot be changed right now, starting with the
+    /// current reason, see [`Self::blocked`]. `None` if the store does not
+    /// hold the property.
+    pub fn watch_blocked(&self, id: &PropertyId) -> Option<watch::Receiver<Option<String>>> {
+        Some(self.slot(id)?.blocked.subscribe())
     }
 
     /// Last known battery levels, if the device has a battery.
@@ -224,8 +247,13 @@ impl Store {
     }
 
     /// Change a setting, see [`Device::set`], and update its value in the
-    /// store.
+    /// store. Fails with [`Error::Blocked`] without changing it if it cannot
+    /// be changed right now, see [`Self::blocked`].
     pub async fn set(&self, device: &Device, id: &PropertyId, value: Value) -> Result<(), Error> {
+        if let Some(reason) = self.blocked(id) {
+            return Err(Error::Blocked { id: id.clone(), reason });
+        }
+
         device.set(id, value.clone()).await?;
         self.update(id, Some(value));
         Ok(())
@@ -249,9 +277,26 @@ impl Store {
             changed
         });
 
-        if changed {
-            let _ = self.inner.changes.send(Change::Property { id: id.clone(), value });
+        if !changed {
+            return;
         }
+
+        // Settings that depend on this value.
+        let dependent = self.inner.values.iter()
+            .filter(|s| s.info.writable_when.as_ref().is_some_and(|c| c.property == *id));
+
+        for slot in dependent {
+            let blocked = slot.info.blocked_by(|_| value.clone()).map(String::from);
+            slot.blocked.send_if_modified(|old| {
+                let changed = *old != blocked;
+                if changed {
+                    old.clone_from(&blocked);
+                }
+                changed
+            });
+        }
+
+        let _ = self.inner.changes.send(Change::Property { id: id.clone(), value });
     }
 
     /// Update the battery levels, and report them if they have changed.
@@ -292,7 +337,7 @@ mod test {
 
     use crate::backend::{ChangeStream, DeviceOps};
     use crate::description::Features;
-    use crate::property::Access;
+    use crate::property::{Access, Condition};
     use crate::value::ValueKind;
     use crate::Model;
 
@@ -339,6 +384,14 @@ mod test {
                     property("broken", Access::SETTING),
                     property("reported", Access { read: false, write: false, notify: true }),
                     property("write-only", Access { read: false, write: true, notify: false }),
+                    PropertyInfo {
+                        writable_when: Some(Condition {
+                            property: PropertyId::from_static("on"),
+                            values: vec![Value::Bool(true)],
+                            reason: "Only while on.".into(),
+                        }),
+                        ..property("level", Access { read: false, write: true, notify: true })
+                    },
                 ],
                 actions: Vec::new(),
                 monitors: Vec::new(),
@@ -391,7 +444,7 @@ mod test {
 
         let store = Store::for_device(&device).await.unwrap();
         let ids: Vec<_> = store.properties().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, ["on", "broken", "reported"]);
+        assert_eq!(ids, ["on", "broken", "reported", "level"]);
         assert_eq!(store.get(&id("on")), None);
         assert!(!store.is_connected());
 
@@ -445,5 +498,40 @@ mod test {
         sender.unbounded_send(Err(Error::NoResponse)).unwrap();
         assert!(matches!(sync.await.unwrap(), Error::NoResponse));
         assert!(!store.is_connected());
+    }
+
+    #[tokio::test]
+    async fn test_blocked() {
+        let fake = Arc::new(Fake::default());
+        let device = Device::new("test", fake.clone());
+        let store = Store::for_device(&device).await.unwrap();
+
+        // Not blocked while the value it depends on is not known.
+        assert_eq!(store.blocked(&id("level")), None);
+        assert_eq!(store.blocked(&id("on")), None);
+        let mut blocked = store.watch_blocked(&id("level")).unwrap();
+        assert_eq!(*blocked.borrow_and_update(), None);
+
+        let mut connected = store.watch_connected();
+        let _sender = connect(&fake);
+        tokio::spawn({
+            let (store, device) = (store.clone(), device.clone());
+            async move { store.sync(&device).await }
+        });
+
+        // Blocked while off, without being sent to the device.
+        connected.wait_for(|c| *c).await.unwrap();
+        assert_eq!(store.blocked(&id("level")).as_deref(), Some("Only while on."));
+        assert_eq!(blocked.borrow_and_update().as_deref(), Some("Only while on."));
+
+        let err = store.set(&device, &id("level"), Value::Bool(true)).await.unwrap_err();
+        assert!(matches!(err, Error::Blocked { id, .. } if id.as_str() == "level"));
+        assert!(!*fake.on.lock().unwrap());
+
+        // Changing what it depends on unblocks it.
+        store.set(&device, &id("on"), Value::Bool(true)).await.unwrap();
+        assert!(blocked.has_changed().unwrap());
+        assert_eq!(*blocked.borrow_and_update(), None);
+        store.set(&device, &id("level"), Value::Bool(true)).await.unwrap();
     }
 }
