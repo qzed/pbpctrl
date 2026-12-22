@@ -7,7 +7,7 @@ pub async fn find_maestro_device(session: &Session) -> Result<Device> {
     for dev in session.paired_devices().await? {
         let info = dev.info().await?;
 
-        if !googlepixel::is_compatible(info.class, &info.services) {
+        if !googlepixel::is_compatible(&info) {
             continue;
         }
 

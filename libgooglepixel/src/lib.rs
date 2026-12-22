@@ -26,10 +26,10 @@ pub const UUID: Uuid = maestro::UUID;
 /// Bluetooth classes of the Pixel Buds Pro and Pixel Buds Pro 2.
 const CLASSES: [u32; 2] = [0x240404, 0x244404];
 
-/// Whether a device with the given Bluetooth class and advertised services is
-/// supported.
-pub fn is_compatible(class: Option<u32>, services: &[Uuid]) -> bool {
-    class.is_some_and(|class| CLASSES.contains(&class)) && services.contains(&UUID)
+/// Whether a device is supported, based on the information the system has
+/// about it, without connecting: its Bluetooth class and advertised services.
+pub fn is_compatible(info: &rfcomm::DeviceInfo) -> bool {
+    info.class.is_some_and(|class| CLASSES.contains(&class)) && info.services.contains(&UUID)
 }
 
 
@@ -62,14 +62,21 @@ where
 mod test {
     use super::*;
 
+    fn info(class: Option<u32>, services: &[Uuid]) -> rfcomm::DeviceInfo {
+        let mut info = rfcomm::DeviceInfo::default();
+        info.class = class;
+        info.services = services.to_vec();
+        info
+    }
+
     #[test]
     fn test_compatible() {
         let other = uuid::uuid!("0000110b-0000-1000-8000-00805f9b34fb");
 
-        assert!(is_compatible(Some(0x244404), &[other, UUID]));
-        assert!(is_compatible(Some(0x240404), &[UUID]));
-        assert!(!is_compatible(Some(0x240404), &[other]));
-        assert!(!is_compatible(Some(0x200404), &[UUID]));
-        assert!(!is_compatible(None, &[UUID]));
+        assert!(is_compatible(&info(Some(0x244404), &[other, UUID])));
+        assert!(is_compatible(&info(Some(0x240404), &[UUID])));
+        assert!(!is_compatible(&info(Some(0x240404), &[other])));
+        assert!(!is_compatible(&info(Some(0x200404), &[UUID])));
+        assert!(!is_compatible(&info(None, &[UUID])));
     }
 }

@@ -27,7 +27,7 @@ async fn run() -> Result<()> {
     let mut found = None;
     for dev in session.paired_devices().await? {
         let info = dev.info().await?;
-        if googlepixel::is_compatible(info.class, &info.services) {
+        if googlepixel::is_compatible(&info) {
             found = Some(dev);
             break;
         }
