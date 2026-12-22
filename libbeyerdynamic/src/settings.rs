@@ -437,6 +437,100 @@ fn bool(payload: &[u8]) -> Result<bool, InvalidPayload> {
 }
 
 
+impl SettingId {
+    /// Short human-readable name of this setting.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::AncMode => "Noise control",
+            Self::AncLevel => "Noise cancelling level",
+            Self::TransparencyLevel => "Transparency level",
+            Self::WindNoiseReduction => "Wind noise reduction",
+            Self::AdaptiveAnc => "Adaptive noise cancelling",
+            Self::EqPreset => "EQ preset",
+            Self::AutoOff => "Auto-off",
+            Self::VoiceAssistant => "Voice assistant",
+            Self::VoicePrompts => "Voice prompts",
+            Self::VoicePromptLanguage => "Voice prompt language",
+            Self::WearingPlayPause => "Wearing detection: playback",
+            Self::WearingCalls => "Wearing detection: calls",
+            Self::WearingTouchControls => "Wearing detection: touch controls",
+            Self::LowLatency => "Low latency mode",
+            Self::LedBrightness => "LED brightness",
+            Self::Sidetone => "Sidetone",
+            Self::SidetoneLevel => "Sidetone level",
+            Self::DolbyAtmos => "Dolby Atmos",
+            Self::HeadTracking => "Head tracking",
+            Self::Ldac => "LDAC",
+        }
+    }
+
+    /// Human-readable description of this setting.
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::AncMode => "Active noise cancelling, transparency, or neither.",
+            Self::AncLevel => "Strength of the active noise cancelling.",
+            Self::TransparencyLevel => "How much of the surroundings can be heard in transparency mode.",
+            Self::WindNoiseReduction => "Reduce noise caused by wind.",
+            Self::AdaptiveAnc => "Adjust the noise cancelling to the surroundings.",
+            Self::EqPreset => "Sound profile.",
+            Self::AutoOff => "Time after which the device turns off when not in use.",
+            Self::VoiceAssistant => "Access the voice assistant of the connected phone via the touch controls.",
+            Self::VoicePrompts => "Announcements, e.g. when changing the noise control mode.",
+            Self::VoicePromptLanguage => "Language of the voice prompts.",
+            Self::WearingPlayPause => "Pause playback when taking the device off and resume it when putting it on.",
+            Self::WearingCalls => "Accept calls when putting the device on and end them when taking it off.",
+            Self::WearingTouchControls => "Turn off the touch controls while the device is not worn.",
+            Self::LowLatency => "Reduce the audio delay, e.g. for games.",
+            Self::LedBrightness => "Brightness of the status LED.",
+            Self::Sidetone => "Hear your own voice during calls.",
+            Self::SidetoneLevel => "Volume of your own voice during calls.",
+            Self::DolbyAtmos => "Spatial audio via Dolby Atmos.",
+            Self::HeadTracking => "Keep the spatial audio in place when turning your head.",
+            Self::Ldac => "Use the LDAC codec for higher audio quality, if the phone supports it.",
+        }
+    }
+
+    /// Value of this setting from its number form, see
+    /// [`SettingValue::to_number`].
+    pub fn from_number(&self, value: i64) -> Result<SettingValue, InvalidValue> {
+        let byte = || u8::try_from(value).map_err(|_| InvalidValue);
+        let on = || match value {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(InvalidValue),
+        };
+
+        let value = match self {
+            Self::AncMode => SettingValue::AncMode(AncMode::from_primitive(byte()?)),
+            Self::AncLevel => SettingValue::AncLevel(byte()?),
+            Self::TransparencyLevel => SettingValue::TransparencyLevel(byte()?),
+            Self::WindNoiseReduction => SettingValue::WindNoiseReduction(on()?),
+            Self::AdaptiveAnc => SettingValue::AdaptiveAnc(on()?),
+            Self::EqPreset => SettingValue::EqPreset(EqPreset::from_primitive(byte()?)),
+            Self::AutoOff => {
+                let minutes = u16::try_from(value).map_err(|_| InvalidValue)?;
+                SettingValue::AutoOff(AutoOff::from_minutes(minutes))
+            },
+            Self::VoiceAssistant => SettingValue::VoiceAssistant(on()?),
+            Self::VoicePrompts => SettingValue::VoicePrompts(on()?),
+            Self::VoicePromptLanguage => SettingValue::VoicePromptLanguage(Language::from_primitive(byte()?)),
+            Self::WearingPlayPause => SettingValue::WearingPlayPause(on()?),
+            Self::WearingCalls => SettingValue::WearingCalls(on()?),
+            Self::WearingTouchControls => SettingValue::WearingTouchControls(on()?),
+            Self::LowLatency => SettingValue::LowLatency(on()?),
+            Self::LedBrightness => SettingValue::LedBrightness(LedBrightness::from_primitive(byte()?)),
+            Self::Sidetone => SettingValue::Sidetone(on()?),
+            Self::SidetoneLevel => SettingValue::SidetoneLevel(byte()?),
+            Self::DolbyAtmos => SettingValue::DolbyAtmos(on()?),
+            Self::HeadTracking => SettingValue::HeadTracking(on()?),
+            Self::Ldac => SettingValue::Ldac(on()?),
+        };
+
+        Ok(value)
+    }
+}
+
+
 /// Values offered for a setting, see [`SettingId::values`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Values {
@@ -575,6 +669,73 @@ impl SettingValue {
     }
 }
 
+impl SettingValue {
+    /// The value as number: 0 or 1 for switches, the level for levels, and
+    /// the value sent to the device otherwise, e.g. minutes for the auto-off
+    /// timer. Inverse of [`SettingId::from_number`].
+    pub fn to_number(&self) -> i64 {
+        match *self {
+            Self::AncMode(mode) => u8::from(mode).into(),
+            Self::AncLevel(level)
+            | Self::TransparencyLevel(level)
+            | Self::SidetoneLevel(level) => level.into(),
+            Self::EqPreset(preset) => u8::from(preset).into(),
+            Self::AutoOff(auto_off) => auto_off.minutes().into(),
+            Self::VoicePromptLanguage(language) => u8::from(language).into(),
+            Self::LedBrightness(brightness) => u8::from(brightness).into(),
+            Self::WindNoiseReduction(on)
+            | Self::AdaptiveAnc(on)
+            | Self::VoiceAssistant(on)
+            | Self::VoicePrompts(on)
+            | Self::WearingPlayPause(on)
+            | Self::WearingCalls(on)
+            | Self::WearingTouchControls(on)
+            | Self::LowLatency(on)
+            | Self::Sidetone(on)
+            | Self::DolbyAtmos(on)
+            | Self::HeadTracking(on)
+            | Self::Ldac(on) => on.into(),
+        }
+    }
+
+    /// Short human-readable name of this value.
+    pub fn label(&self) -> String {
+        let label = match self {
+            Self::AncMode(AncMode::Off) => "Off",
+            Self::AncMode(AncMode::Anc) => "Noise cancelling",
+            Self::AncMode(AncMode::Transparency) => "Transparency",
+            Self::EqPreset(EqPreset::Off) => "Off",
+            Self::EqPreset(EqPreset::Custom) => "Custom",
+            Self::EqPreset(EqPreset::Bass) => "Bass",
+            Self::EqPreset(EqPreset::Smooth) => "Smooth",
+            Self::EqPreset(EqPreset::Loudness) => "Loudness",
+            Self::EqPreset(EqPreset::Neutral) => "Neutral",
+            Self::EqPreset(EqPreset::Speech) => "Speech",
+            Self::AutoOff(AutoOff::Never) => "Never",
+            Self::AutoOff(AutoOff::After { minutes }) => return format!("{minutes} minutes"),
+            Self::VoicePromptLanguage(Language::Chinese) => "Chinese",
+            Self::VoicePromptLanguage(Language::English) => "English",
+            Self::VoicePromptLanguage(Language::German) => "German",
+            Self::LedBrightness(LedBrightness::Dark) => "Dark",
+            Self::LedBrightness(LedBrightness::Moderate) => "Moderate",
+            Self::LedBrightness(LedBrightness::Bright) => "Bright",
+            _ => return self.to_string(),
+        };
+
+        label.into()
+    }
+
+    /// Human-readable description of this value, if it needs one.
+    pub fn description(&self) -> Option<&'static str> {
+        match self {
+            Self::AncMode(AncMode::Anc) => Some("Reduce noise from the surroundings."),
+            Self::AncMode(AncMode::Transparency) => Some("Hear the surroundings."),
+            Self::EqPreset(EqPreset::Custom) => Some("The custom EQ curve."),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for SettingValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -633,7 +794,7 @@ impl fmt::Display for AutoOff {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Never => write!(f, "never"),
-            Self::After { minutes } => write!(f, "{minutes} min"),
+            Self::After { minutes } => write!(f, "{minutes}min"),
         }
     }
 }
@@ -738,6 +899,31 @@ mod test {
         assert!(!SettingId::VoicePromptLanguage.disconnects(Model::Amiron300));
         assert!(SettingId::VoicePromptLanguage.disconnects(Model::Aventho300));
         assert!(!SettingId::AncMode.disconnects(Model::Aventho300));
+    }
+
+    #[test]
+    fn test_numbers() {
+        for model in [Model::Amiron300, Model::Aventho300] {
+            for id in SettingId::supported(model) {
+                let values = match id.values(model) {
+                    Values::Bool => vec![id.from_number(0).unwrap(), id.from_number(1).unwrap()],
+                    Values::Range(range) => vec![id.from_number((*range.start()).into()).unwrap()],
+                    Values::List(values) => values.to_vec(),
+                };
+
+                for value in values {
+                    assert_eq!(value.id(), *id);
+                    assert_eq!(id.from_number(value.to_number()), Ok(value));
+                }
+            }
+        }
+
+        assert_eq!(SettingId::AutoOff.from_number(360), Ok(SettingValue::AutoOff(AutoOff::After { minutes: 360 })));
+        assert_eq!(SettingId::AutoOff.from_number(0), Ok(SettingValue::AutoOff(AutoOff::Never)));
+        assert_eq!(SettingId::Ldac.from_number(2), Err(InvalidValue));
+        assert_eq!(SettingId::AncLevel.from_number(-1), Err(InvalidValue));
+        assert_eq!(SettingValue::AutoOff(AutoOff::After { minutes: 15 }).to_string(), "15min");
+        assert_eq!(SettingValue::AutoOff(AutoOff::After { minutes: 15 }).label(), "15 minutes");
     }
 
     #[test]

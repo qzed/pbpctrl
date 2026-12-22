@@ -107,7 +107,7 @@ fn parse_value(id: SettingId, s: &str) -> Result<SettingValue> {
         },
         SettingId::AutoOff => match s {
             "never" => SettingValue::AutoOff(AutoOff::Never),
-            s => SettingValue::AutoOff(AutoOff::from_minutes(s.parse()?)),
+            s => SettingValue::AutoOff(AutoOff::from_minutes(s.trim_end_matches("min").parse()?)),
         },
         SettingId::VoiceAssistant => SettingValue::VoiceAssistant(parse_bool(s)?),
         SettingId::VoicePrompts => SettingValue::VoicePrompts(parse_bool(s)?),

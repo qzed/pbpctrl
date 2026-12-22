@@ -38,6 +38,16 @@ impl Model {
             [] => Err(InvalidPayload),
         }
     }
+
+    /// Whether this model are earbuds with a charging case, or headphones.
+    /// `None` for unknown models.
+    pub fn is_earbuds(&self) -> Option<bool> {
+        match self {
+            Self::Amiron300 => Some(true),
+            Self::Aventho300 => Some(false),
+            Self::Unknown(_) => None,
+        }
+    }
 }
 
 impl fmt::Display for Model {
