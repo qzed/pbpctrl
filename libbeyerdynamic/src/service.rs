@@ -432,10 +432,7 @@ impl Service {
     /// to both buds. If this fails midway, the buds may hold different or
     /// incomplete curves until the next successful call.
     ///
-    /// Selecting an EQ preset again (including the custom one) makes the buds
-    /// play a flat curve instead of the stored one, until this is called
-    /// again. The beyerdynamic app does the same whenever a custom preset is
-    /// chosen.
+    /// The beyerdynamic app does the same whenever a custom preset is chosen.
     pub async fn save_custom_eq(&self, gains: &[f32]) -> Result<(), Error> {
         use airoha::peq::{self, Stored};
 
@@ -448,8 +445,9 @@ impl Service {
 
         let curve = self.airoha_curve(gains).await?;
 
-        // Selecting the preset selects the flat group, so do it first.
-        self.set(SettingValue::EqPreset(EqPreset::Custom)).await?;
+        // Selecting the preset selects the flat group, so do it first. Saving
+        // selects the group of the stored curve.
+        self.set_setting(SettingValue::EqPreset(EqPreset::Custom)).await?;
         self.apply_airoha_curve(&curve).await?;
 
         let stored = Stored {
@@ -588,7 +586,24 @@ impl Service {
     ///
     /// The device responds with the new value, which does not necessarily
     /// mean that it has been applied yet.
+    ///
+    /// Selecting the custom EQ on the AMIRON 300 also selects the stored
+    /// curve if a RACE channel is available (see [`Service::with_race`]), like
+    /// the beyerdynamic app does. Without it, the buds play a flat curve.
     pub async fn set(&self, value: SettingValue) -> Result<(), Error> {
+        self.set_setting(value).await?;
+
+        if value == SettingValue::EqPreset(EqPreset::Custom)
+            && self.race.is_some()
+            && self.model().await? == Model::Amiron300
+        {
+            self.select_stored_custom_eq().await?;
+        }
+
+        Ok(())
+    }
+
+    async fn set_setting(&self, value: SettingValue) -> Result<(), Error> {
         let id = value.id();
         let payload = Bytes::from(value.encode()?);
 
@@ -598,6 +613,21 @@ impl Service {
             self.write_raw(id.write_command(), payload).await?;
         }
 
+        Ok(())
+    }
+
+    /// Select the PEQ group of the stored custom EQ on the AMIRON 300. The
+    /// EQ preset selects a flat group for the custom EQ.
+    async fn select_stored_custom_eq(&self) -> Result<(), Error> {
+        use airoha::{nvkey, peq};
+
+        let race = self.race()?;
+
+        let groups = nvkey::read(race, peq::NVKEY_GROUPS).await?;
+        let group = peq::group_index(&groups, peq::NVKEY_COEFFICIENTS)?
+            .ok_or(peq::Error::MissingGroup)?;
+
+        peq::set_group(race, group).await?;
         Ok(())
     }
 
@@ -843,6 +873,56 @@ mod test {
         result.unwrap();
         assert_eq!(value.unwrap(), SettingValue::AncMode(AncMode::Off));
         assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn test_set_custom_eq_preset() {
+        use airoha::race::{self, FrameKind};
+        use crate::types::EqPreset;
+
+        let (host, device) = tokio::io::duplex(1024);
+        let mut client = Client::new(gaia::Codec::new(4).wrap(host));
+        let (race, mut port) = race::channel();
+        let service = Service::new(client.handle()).with_race(race);
+        tokio::spawn(async move { client.run().await });
+        let mut device = gaia::Codec::new(4).wrap(device);
+
+        // Group table of the AMIRON 300: the custom curve is in group 7.
+        let groups = [
+            "07000200000010e401002ae402000000",
+            "11e401002be40100000012e401000000",
+            "13e40100000014e40100000015e40100",
+            "00002ce4",
+        ].concat();
+        let groups: Vec<u8> = (0..groups.len()).step_by(2)
+            .map(|i| u8::from_str_radix(&groups[i..i + 2], 16).unwrap())
+            .collect();
+
+        // Other presets do not use RACE.
+        let (result, _) = tokio::join!(
+            service.set(SettingValue::EqPreset(EqPreset::Off)),
+            respond(&mut device, 0x45, &[0x00]),
+        );
+        result.unwrap();
+        assert!(port.outgoing.try_recv().is_err());
+
+        let fake = async {
+            respond(&mut device, 0x45, &[0x05]).await;
+            respond(&mut device, 0x00, &[0x02]).await;
+
+            let read = port.outgoing.recv().await.unwrap();
+            assert_eq!((read.command, &read.payload[..]), (0x0a00, &[0x02, 0xe4, 0xe8, 0x03][..]));
+            let mut payload = (groups.len() as u16).to_le_bytes().to_vec();
+            payload.extend_from_slice(&groups);
+            port.incoming.send(race::Frame::new(FrameKind::Response, 0x0a00, payload)).unwrap();
+
+            let select = port.outgoing.recv().await.unwrap();
+            assert_eq!((select.command, &select.payload[..]), (0x0900, &[0x00, 0x00, 0x07][..]));
+            port.incoming.send(race::Frame::new(FrameKind::Response, 0x0900, &[0x00, 0x00, 0x00][..])).unwrap();
+        };
+
+        let (result, _) = tokio::join!(service.set(SettingValue::EqPreset(EqPreset::Custom)), fake);
+        result.unwrap();
     }
 
     #[tokio::test]
