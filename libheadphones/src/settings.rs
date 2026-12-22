@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use crate::Error;
+use crate::{ChoiceName, Error, GroupId, SettingId};
 
 
 /// Description of a setting or state of a device.
@@ -12,7 +12,7 @@ pub struct SettingInfo {
     /// Stable ID, in kebab case, e.g. `anc-mode`. Settings of different
     /// vendors with the same ID have the same meaning, but may offer
     /// different values.
-    pub id: String,
+    pub id: SettingId,
 
     /// Short human-readable name, e.g. `Noise control`.
     pub label: String,
@@ -25,7 +25,7 @@ pub struct SettingInfo {
 
     /// ID of the group this belongs to, see
     /// [`Description::groups`](crate::Description::groups).
-    pub group: Option<String>,
+    pub group: Option<GroupId>,
 
     /// Type of the values and the values offered.
     pub kind: ValueKind,
@@ -154,7 +154,7 @@ impl ValueKind {
     /// Show a value in the form accepted by [`ValueKind::parse`].
     pub fn format(&self, value: &Value) -> String {
         let choice = |choices: &[Choice], id: u32| match choices.iter().find(|c| c.id == id) {
-            Some(choice) => choice.name.clone(),
+            Some(choice) => choice.name.to_string(),
             None => format!("unknown ({id})"),
         };
 
@@ -301,8 +301,8 @@ pub struct Choice {
     /// the device.
     pub id: u32,
 
-    /// Stable name, in kebab case, e.g. `transparency`.
-    pub name: String,
+    /// Stable name, e.g. `transparency`.
+    pub name: ChoiceName,
 
     /// Short human-readable name, e.g. `Transparency`.
     pub label: String,
@@ -350,8 +350,8 @@ impl fmt::Display for Value {
 mod test {
     use super::*;
 
-    fn choice(id: u32, name: &str) -> Choice {
-        Choice { id, name: name.into(), label: name.to_uppercase(), description: None }
+    fn choice(id: u32, name: &'static str) -> Choice {
+        Choice { id, name: ChoiceName::from_static(name), label: name.to_uppercase(), description: None }
     }
 
     #[test]

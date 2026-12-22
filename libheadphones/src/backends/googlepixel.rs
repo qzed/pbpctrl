@@ -76,11 +76,11 @@ impl DeviceOps for PixelBuds {
 
             let mut settings: Vec<_> = supported.into_iter()
                 .map(|id| SettingInfo {
-                    id: id.name().into(),
+                    id: crate::SettingId::from_static(id.name()),
                     label: id.label().into(),
                     description: Some(id.description().into()),
                     category: Category::Setting,
-                    group: Some(id.group().name().into()),
+                    group: Some(crate::GroupId::from_static(id.group().name())),
                     kind: kind(id.values(model)),
                     disconnects: false,
                     advanced: id.is_internal(),
@@ -88,11 +88,11 @@ impl DeviceOps for PixelBuds {
                 .collect();
 
             settings.extend(states.iter().map(|id| SettingInfo {
-                id: id.name().into(),
+                id: crate::SettingId::from_static(id.name()),
                 label: id.label().into(),
                 description: Some(id.description().into()),
                 category: Category::State,
-                group: Some(id.group().name().into()),
+                group: Some(crate::GroupId::from_static(id.group().name())),
                 kind: state_kind(id.values()),
                 disconnects: false,
                 advanced: false,
@@ -235,8 +235,8 @@ impl DeviceOps for PixelBuds {
                     let sound = params.get("sound") == Some(&Value::Bool(true));
                     let seal = self.service.test_eartip_seal(sound, stop).await.map_err(error)?;
 
-                    seal_record(&mut result, "left", &seal.left);
-                    seal_record(&mut result, "right", &seal.right);
+                    seal_record(&mut result, &SEAL_LEFT, &seal.left);
+                    seal_record(&mut result, &SEAL_RIGHT, &seal.right);
                 },
             }
 
@@ -257,10 +257,10 @@ impl DeviceOps for PixelBuds {
                 MonitorId::HeadGestures => self.service.head_gestures(stop).await.map_err(error)?
                     .map(|gesture| gesture.map_err(error).map(|gesture| {
                         let mut record = Record::new()
-                            .with("gesture", Value::Choice(gesture.kind.to_number() as u32));
+                            .with(crate::FieldId::from_static("gesture"), Value::Choice(gesture.kind.to_number() as u32));
 
                         if let Some(count) = gesture.count {
-                            record.push("count", Value::Int(count.into()));
+                            record.push(crate::FieldId::from_static("count"), Value::Int(count.into()));
                         }
 
                         record
@@ -270,7 +270,7 @@ impl DeviceOps for PixelBuds {
                     let muted = params.get("muted") == Some(&Value::Bool(true));
 
                     self.service.mic_mute(muted, stop).await.map_err(error)?
-                        .map(|muted| muted.map_err(error).map(|muted| Record::new().with("muted", Value::Bool(muted))))
+                        .map(|muted| muted.map_err(error).map(|muted| Record::new().with(crate::FieldId::from_static("muted"), Value::Bool(muted))))
                         .boxed()
                 },
             };
@@ -301,13 +301,13 @@ fn convert_event(description: &Description, event: googlepixel::Event) -> Option
 
     let event = match event {
         E::Setting(value) => {
-            let setting = description.setting(value.id().name())?;
+            let setting = description.setting(&crate::SettingId::from_static(value.id().name()))?;
             let value = setting.kind.from_number(value.to_number()).ok()?;
             Event::Setting { id: setting.id.clone(), value }
         },
         E::Battery(battery) => Event::Battery(convert_battery(&battery)),
         E::State(value) => {
-            let state = description.setting(value.id().name())?;
+            let state = description.setting(&crate::SettingId::from_static(value.id().name()))?;
             Event::Setting { id: state.id.clone(), value: state_value(&state.kind, value) }
         },
     };
@@ -355,7 +355,7 @@ fn groups(settings: &[SettingInfo], actions: &[ActionInfo], monitors: &[MonitorI
 
     Group::ALL.iter()
         .filter(|group| used.iter().any(|g| *g == group.name()))
-        .map(|group| GroupInfo { id: group.name().into(), label: group.label().into(), description: None })
+        .map(|group| GroupInfo { id: crate::GroupId::from_static(group.name()), label: group.label().into(), description: None })
         .collect()
 }
 
@@ -390,7 +390,7 @@ fn choices(values: &[SettingValue]) -> Vec<Choice> {
         .filter_map(|value| {
             Some(Choice {
                 id: u32::try_from(value.to_number()).ok()?,
-                name: value.to_string(),
+                name: crate::ChoiceName::new(value.to_string()).ok()?,
                 label: value.label(),
                 description: value.description().map(Into::into),
             })
@@ -402,16 +402,14 @@ fn action_info(id: &ActionId) -> ActionInfo {
     let (params, result) = match id {
         ActionId::EartipSealTest => {
             let params = vec![FieldInfo {
-                id: "sound".into(),
+                id: crate::FieldId::from_static("sound"),
                 label: "Play test sound".into(),
                 description: Some("Play a bass-heavy sound on the default audio output for the duration of the test. Otherwise, other audio needs to be played.".into()),
                 kind: ValueKind::Bool,
                 default: Some(Value::Bool(true)),
             }];
 
-            let result = [("left", "Left bud"), ("right", "Right bud")].into_iter()
-                .flat_map(|(side, label)| seal_fields(side, label))
-                .collect();
+            let result = [SEAL_LEFT, SEAL_RIGHT].iter().flat_map(seal_fields).collect();
 
             (params, result)
         },
@@ -419,24 +417,35 @@ fn action_info(id: &ActionId) -> ActionInfo {
     };
 
     ActionInfo {
-        id: id.name().into(),
+        id: crate::ActionId::from_static(id.name()),
         label: id.label().into(),
         description: Some(id.description().into()),
-        group: Some(id.group().name().into()),
+        group: Some(crate::GroupId::from_static(id.group().name())),
         params,
         result,
         long_running: *id == ActionId::EartipSealTest,
-        recovery: id.recovery().map(|id| id.name().into()),
+        recovery: id.recovery().map(|id| crate::ActionId::from_static(id.name())),
         advanced: id.is_internal(),
     }
 }
 
-fn seal_fields(side: &str, label: &str) -> [FieldInfo; 3] {
+/// IDs and label of the results of the eartip seal test for a bud.
+struct SealFields {
+    seal: &'static str,
+    fit: &'static str,
+    noise: &'static str,
+    label: &'static str,
+}
+
+const SEAL_LEFT: SealFields = SealFields { seal: "left-seal", fit: "left-fit", noise: "left-noise", label: "Left bud" };
+const SEAL_RIGHT: SealFields = SealFields { seal: "right-seal", fit: "right-fit", noise: "right-noise", label: "Right bud" };
+
+fn seal_fields(ids: &SealFields) -> [FieldInfo; 3] {
     let verdicts = SealVerdict::ALL.iter()
         .enumerate()
         .map(|(i, verdict)| Choice {
             id: i as u32,
-            name: verdict.name().into(),
+            name: crate::ChoiceName::from_static(verdict.name()),
             label: verdict.label().into(),
             description: Some(verdict.description().into()),
         })
@@ -445,25 +454,25 @@ fn seal_fields(side: &str, label: &str) -> [FieldInfo; 3] {
     let score = ValueKind::Float { min: 0.0, max: f64::INFINITY, step: None, unit: None };
 
     [
-        field(format!("{side}-seal"), format!("{label}: seal"), ValueKind::Choice(verdicts)),
-        field(format!("{side}-fit"), format!("{label}: fit score"), score.clone()),
-        field(format!("{side}-noise"), format!("{label}: noise score"), score),
+        field(ids.seal, format!("{}: seal", ids.label), ValueKind::Choice(verdicts)),
+        field(ids.fit, format!("{}: fit score", ids.label), score.clone()),
+        field(ids.noise, format!("{}: noise score", ids.label), score),
     ]
 }
 
-fn field(id: String, label: String, kind: ValueKind) -> FieldInfo {
-    FieldInfo { id, label, description: None, kind, default: None }
+fn field(id: &'static str, label: impl Into<String>, kind: ValueKind) -> FieldInfo {
+    FieldInfo { id: crate::FieldId::from_static(id), label: label.into(), description: None, kind, default: None }
 }
 
-fn seal_record(record: &mut Record, side: &str, seal: &BudSeal) {
+fn seal_record(record: &mut Record, ids: &SealFields, seal: &BudSeal) {
     let verdict = SealVerdict::ALL.iter().position(|v| *v == seal.verdict).unwrap_or_default();
-    record.push(format!("{side}-seal"), Value::Choice(verdict as u32));
+    record.push(crate::FieldId::from_static(ids.seal), Value::Choice(verdict as u32));
 
     if let Some(fit) = seal.fit {
-        record.push(format!("{side}-fit"), Value::Float(fit.into()));
+        record.push(crate::FieldId::from_static(ids.fit), Value::Float(fit.into()));
     }
     if let Some(noise) = seal.noise {
-        record.push(format!("{side}-noise"), Value::Float(noise.into()));
+        record.push(crate::FieldId::from_static(ids.noise), Value::Float(noise.into()));
     }
 }
 
@@ -473,17 +482,17 @@ fn monitor_info(id: &MonitorId) -> MonitorInfo {
             let gestures = HeadGestureKind::ALL.iter()
                 .map(|kind| Choice {
                     id: kind.to_number() as u32,
-                    name: kind.name().into(),
+                    name: crate::ChoiceName::from_static(kind.name()),
                     label: kind.label().into(),
                     description: None,
                 })
                 .collect();
 
             let fields = vec![
-                field("gesture".into(), "Gesture".into(), ValueKind::Choice(gestures)),
+                field("gesture", "Gesture", ValueKind::Choice(gestures)),
                 FieldInfo {
                     description: Some("Number of consecutive movements, where a full nod or shake counts as two.".into()),
-                    ..field("count".into(), "Count".into(), ValueKind::Int { min: 0, max: u32::MAX.into(), unit: None })
+                    ..field("count", "Count", ValueKind::Int { min: 0, max: u32::MAX.into(), unit: None })
                 },
             ];
 
@@ -491,22 +500,22 @@ fn monitor_info(id: &MonitorId) -> MonitorInfo {
         },
         MonitorId::MicMute => {
             let params = vec![FieldInfo {
-                id: "muted".into(),
+                id: crate::FieldId::from_static("muted"),
                 label: "Muted".into(),
                 description: Some("State to start with if the buds do not know it, e.g. the last reported one when starting again after the connection has been lost.".into()),
                 kind: ValueKind::Bool,
                 default: Some(Value::Bool(false)),
             }];
 
-            (params, vec![field("muted".into(), "Muted".into(), ValueKind::Bool)])
+            (params, vec![field("muted", "Muted", ValueKind::Bool)])
         },
     };
 
     MonitorInfo {
-        id: id.name().into(),
+        id: crate::MonitorId::from_static(id.name()),
         label: id.label().into(),
         description: Some(id.description().into()),
-        group: Some(id.group().name().into()),
+        group: Some(crate::GroupId::from_static(id.group().name())),
         params,
         fields,
         advanced: false,
@@ -533,9 +542,40 @@ mod test {
     use super::*;
 
     #[test]
+    fn test_ids() {
+        for group in Group::ALL {
+            crate::GroupId::from_static(group.name());
+        }
+
+        for model in [googlepixel::Model::PixelBudsPro, googlepixel::Model::PixelBudsPro2, googlepixel::Model::Unknown(0)] {
+            for id in SettingId::ALL {
+                crate::SettingId::from_static(id.name());
+
+                // All values offered have valid names.
+                let count = match (id.values(model), kind(id.values(model))) {
+                    (Values::List(values), ValueKind::Choice(choices)) => Some((values.len(), choices.len())),
+                    (Values::Flags { values, .. }, ValueKind::Flags { choices, .. }) => Some((values.len(), choices.len())),
+                    _ => None,
+                };
+
+                if let Some((values, choices)) = count {
+                    assert_eq!(values, choices, "{id}");
+                }
+            }
+
+            for id in StateId::supported(model) {
+                crate::SettingId::from_static(id.name());
+            }
+
+            let _: Vec<_> = ActionId::supported(model).iter().map(action_info).collect();
+            let _: Vec<_> = MonitorId::supported(model).iter().map(monitor_info).collect();
+        }
+    }
+
+    #[test]
     fn test_convert_event() {
         let setting = |id: SettingId| SettingInfo {
-            id: id.name().into(),
+            id: crate::SettingId::from_static(id.name()),
             label: id.label().into(),
             description: None,
             category: Category::Setting,
@@ -546,7 +586,7 @@ mod test {
         };
 
         let state = |id: StateId| SettingInfo {
-            id: id.name().into(),
+            id: crate::SettingId::from_static(id.name()),
             label: id.label().into(),
             description: None,
             category: Category::State,
@@ -573,20 +613,20 @@ mod test {
         };
 
         let event = googlepixel::Event::Setting(SettingValue::AncMode(AncState::Aware));
-        let expected = Event::Setting { id: "anc-mode".into(), value: Value::Choice(3) };
+        let expected = Event::Setting { id: crate::SettingId::from_static("anc-mode"), value: Value::Choice(3) };
         assert_eq!(convert_event(&description, event), Some(expected));
 
         let event = googlepixel::Event::Setting(SettingValue::Mono(true));
-        let expected = Event::Setting { id: "mono".into(), value: Value::Bool(true) };
+        let expected = Event::Setting { id: crate::SettingId::from_static("mono"), value: Value::Bool(true) };
         assert_eq!(convert_event(&description, event), Some(expected));
 
         // States are reported like settings.
         let event = googlepixel::Event::State(StateValue::LeftInCase(true));
-        let expected = Event::Setting { id: "left-in-case".into(), value: Value::Bool(true) };
+        let expected = Event::Setting { id: crate::SettingId::from_static("left-in-case"), value: Value::Bool(true) };
         assert_eq!(convert_event(&description, event), Some(expected));
 
         let event = googlepixel::Event::State(StateValue::Volume(62.5));
-        let expected = Event::Setting { id: "volume".into(), value: Value::Float(62.5) };
+        let expected = Event::Setting { id: crate::SettingId::from_static("volume"), value: Value::Float(62.5) };
         assert_eq!(convert_event(&description, event), Some(expected));
 
         // Settings not in the description are not reported.

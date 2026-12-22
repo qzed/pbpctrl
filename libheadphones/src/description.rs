@@ -5,6 +5,7 @@ use std::fmt;
 
 use crate::action::{ActionInfo, MonitorInfo};
 use crate::eq::EqualizerInfo;
+use crate::id::{ActionId, GroupId, MonitorId, SettingId};
 use crate::settings::SettingInfo;
 
 
@@ -42,28 +43,28 @@ pub struct Description {
 
 impl Description {
     /// The setting or state with the given ID.
-    pub fn setting(&self, id: &str) -> Option<&SettingInfo> {
-        self.settings.iter().find(|s| s.id == id)
+    pub fn setting(&self, id: &SettingId) -> Option<&SettingInfo> {
+        self.settings.iter().find(|s| s.id == *id)
     }
 
     /// The action with the given ID.
-    pub fn action(&self, id: &str) -> Option<&ActionInfo> {
-        self.actions.iter().find(|a| a.id == id)
+    pub fn action(&self, id: &ActionId) -> Option<&ActionInfo> {
+        self.actions.iter().find(|a| a.id == *id)
     }
 
     /// The monitor with the given ID.
-    pub fn monitor(&self, id: &str) -> Option<&MonitorInfo> {
-        self.monitors.iter().find(|m| m.id == id)
+    pub fn monitor(&self, id: &MonitorId) -> Option<&MonitorInfo> {
+        self.monitors.iter().find(|m| m.id == *id)
     }
 
     /// The group with the given ID.
-    pub fn group(&self, id: &str) -> Option<&GroupInfo> {
-        self.groups.iter().find(|g| g.id == id)
+    pub fn group(&self, id: &GroupId) -> Option<&GroupInfo> {
+        self.groups.iter().find(|g| g.id == *id)
     }
 
     /// Settings and states of the given group, or the ones without group.
-    pub fn grouped<'a>(&'a self, group: Option<&'a str>) -> impl Iterator<Item = &'a SettingInfo> + 'a {
-        self.settings.iter().filter(move |s| s.group.as_deref() == group)
+    pub fn grouped<'a>(&'a self, group: Option<&'a GroupId>) -> impl Iterator<Item = &'a SettingInfo> + 'a {
+        self.settings.iter().filter(move |s| s.group.as_ref() == group)
     }
 }
 
@@ -72,8 +73,8 @@ impl Description {
 /// prompts`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupInfo {
-    /// Stable ID, in kebab case, e.g. `voice-prompts`.
-    pub id: String,
+    /// Stable ID, e.g. `voice-prompts`.
+    pub id: GroupId,
 
     /// Short human-readable name, e.g. `Voice prompts`.
     pub label: String,

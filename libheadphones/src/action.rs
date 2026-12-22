@@ -10,16 +10,16 @@
 //! normal operation of the device, e.g. end a test, before they finish.
 
 use crate::settings::{Value, ValueKind};
-use crate::Error;
+use crate::{ActionId, Error, FieldId, GroupId, MonitorId};
 
 
 /// Description of a command a device runs, e.g. skipping to the next track
 /// or testing the fit of the eartips.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActionInfo {
-    /// Stable ID, in kebab case, e.g. `next-track`. Actions of different
-    /// vendors with the same ID have the same meaning.
-    pub id: String,
+    /// Stable ID, e.g. `next-track`. Actions of different vendors with the
+    /// same ID have the same meaning.
+    pub id: ActionId,
 
     /// Short human-readable name, e.g. `Next track`.
     pub label: String,
@@ -29,7 +29,7 @@ pub struct ActionInfo {
 
     /// ID of the group this belongs to, see
     /// [`Description::groups`](crate::Description::groups).
-    pub group: Option<String>,
+    pub group: Option<GroupId>,
 
     /// Parameters, see [`Device::run`](crate::Device::run).
     pub params: Vec<FieldInfo>,
@@ -44,7 +44,7 @@ pub struct ActionInfo {
     /// ID of an action that restores the normal operation of the device if
     /// this one has not completed, e.g. because the connection has been
     /// lost. Run it after connecting again.
-    pub recovery: Option<String>,
+    pub recovery: Option<ActionId>,
 
     /// Whether this is only relevant for diagnostics or setup, and should not
     /// be shown by default.
@@ -56,8 +56,8 @@ pub struct ActionInfo {
 /// monitored, e.g. detected head gestures.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonitorInfo {
-    /// Stable ID, in kebab case, e.g. `head-gestures`.
-    pub id: String,
+    /// Stable ID, e.g. `head-gestures`.
+    pub id: MonitorId,
 
     /// Short human-readable name, e.g. `Head gestures`.
     pub label: String,
@@ -67,7 +67,7 @@ pub struct MonitorInfo {
 
     /// ID of the group this belongs to, see
     /// [`Description::groups`](crate::Description::groups).
-    pub group: Option<String>,
+    pub group: Option<GroupId>,
 
     /// Parameters, see [`Device::monitor`](crate::Device::monitor).
     pub params: Vec<FieldInfo>,
@@ -85,8 +85,8 @@ pub struct MonitorInfo {
 /// their records.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FieldInfo {
-    /// Stable ID, in kebab case, e.g. `left-fit`.
-    pub id: String,
+    /// Stable ID, e.g. `left-fit`.
+    pub id: FieldId,
 
     /// Short human-readable name, e.g. `Left bud: fit`.
     pub label: String,
@@ -108,7 +108,7 @@ pub struct FieldInfo {
 /// bud that is in the case.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Record {
-    pub values: Vec<(String, Value)>,
+    pub values: Vec<(FieldId, Value)>,
 }
 
 impl Record {
@@ -117,15 +117,13 @@ impl Record {
     }
 
     /// Add a value.
-    pub fn with(mut self, id: impl Into<String>, value: Value) -> Self {
+    pub fn with(mut self, id: FieldId, value: Value) -> Self {
         self.push(id, value);
         self
     }
 
     /// Add or replace a value.
-    pub fn push(&mut self, id: impl Into<String>, value: Value) {
-        let id = id.into();
-
+    pub fn push(&mut self, id: FieldId, value: Value) {
         match self.values.iter_mut().find(|(i, _)| *i == id) {
             Some((_, v)) => *v = value,
             None => self.values.push((id, value)),
@@ -134,7 +132,7 @@ impl Record {
 
     /// The value of the given field.
     pub fn get(&self, id: &str) -> Option<&Value> {
-        self.values.iter().find(|(i, _)| i == id).map(|(_, v)| v)
+        self.values.iter().find(|(i, _)| *i == id).map(|(_, v)| v)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -175,15 +173,19 @@ pub(crate) fn check_params(params: &[FieldInfo], given: Record) -> Result<Record
 mod test {
     use super::*;
 
-    fn param(id: &str, default: Option<Value>) -> FieldInfo {
-        FieldInfo { id: id.into(), label: id.into(), description: None, kind: ValueKind::Bool, default }
+    fn param(id: &'static str, default: Option<Value>) -> FieldInfo {
+        FieldInfo { id: FieldId::from_static(id), label: id.into(), description: None, kind: ValueKind::Bool, default }
+    }
+
+    fn id(name: &'static str) -> FieldId {
+        FieldId::from_static(name)
     }
 
     #[test]
     fn test_record() {
-        let mut record = Record::new().with("a", Value::Bool(true));
-        record.push("b", Value::Int(1));
-        record.push("a", Value::Bool(false));
+        let mut record = Record::new().with(id("a"), Value::Bool(true));
+        record.push(id("b"), Value::Int(1));
+        record.push(id("a"), Value::Bool(false));
 
         assert_eq!(record.get("a"), Some(&Value::Bool(false)));
         assert_eq!(record.get("b"), Some(&Value::Int(1)));
@@ -195,17 +197,17 @@ mod test {
     fn test_check_params() {
         let params = [param("sound", Some(Value::Bool(true))), param("left", None)];
 
-        let given = Record::new().with("left", Value::Bool(false));
+        let given = Record::new().with(id("left"), Value::Bool(false));
         let checked = check_params(&params, given).unwrap();
-        assert_eq!(checked, Record::new().with("sound", Value::Bool(true)).with("left", Value::Bool(false)));
+        assert_eq!(checked, Record::new().with(id("sound"), Value::Bool(true)).with(id("left"), Value::Bool(false)));
 
         // Missing, unknown, and invalid parameters.
         assert!(matches!(check_params(&params, Record::new()), Err(Error::InvalidParam(id)) if id == "left"));
 
-        let given = Record::new().with("left", Value::Bool(true)).with("right", Value::Bool(true));
+        let given = Record::new().with(id("left"), Value::Bool(true)).with(id("right"), Value::Bool(true));
         assert!(matches!(check_params(&params, given), Err(Error::InvalidParam(id)) if id == "right"));
 
-        let given = Record::new().with("left", Value::Int(1));
+        let given = Record::new().with(id("left"), Value::Int(1));
         assert!(matches!(check_params(&params, given), Err(Error::InvalidParam(id)) if id == "left"));
     }
 }

@@ -2,6 +2,7 @@
 
 use crate::info::Battery;
 use crate::settings::Value;
+use crate::SettingId;
 
 
 /// Change reported by a device, see [`Device::events`](crate::Device::events).
@@ -9,7 +10,7 @@ use crate::settings::Value;
 pub enum Event {
     /// A setting has changed, e.g. via the controls of the device or another
     /// connected app. Also reported for changes made via this connection.
-    Setting { id: String, value: Value },
+    Setting { id: SettingId, value: Value },
 
     /// Battery levels have changed.
     Battery(Battery),

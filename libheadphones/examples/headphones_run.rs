@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use futures::StreamExt;
 
-use headphones::{CancellationToken, Device, FieldInfo, Record, Registry};
+use headphones::{ActionId, CancellationToken, Device, FieldInfo, MonitorId, Record, Registry};
 
 
 fn main() -> Result<()> {
@@ -73,6 +73,7 @@ async fn command(device: &Device, args: &[String], stop: CancellationToken) -> R
             }
         },
         [flag, id, params @ ..] if flag == "--monitor" => {
+            let id: &MonitorId = &id.parse()?;
             let monitor = description.monitor(id).context("unknown monitor")?;
             let params = parse_params(&monitor.params, params)?;
 
@@ -84,6 +85,7 @@ async fn command(device: &Device, args: &[String], stop: CancellationToken) -> R
             println!("stopped");
         },
         [id, params @ ..] => {
+            let id: &ActionId = &id.parse()?;
             let action = description.action(id).context("unknown action")?;
             let params = parse_params(&action.params, params)?;
 
@@ -102,7 +104,7 @@ fn parse_params(params: &[FieldInfo], args: &[String]) -> Result<Record> {
     for arg in args {
         let (id, value) = arg.split_once('=').context("expected <param>=<value>")?;
         let param = params.iter().find(|p| p.id == id).context("unknown parameter")?;
-        record.push(id, param.kind.parse(value)?);
+        record.push(param.id.clone(), param.kind.parse(value)?);
     }
 
     Ok(record)

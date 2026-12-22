@@ -15,7 +15,7 @@ use crate::eq::EqBand;
 use crate::event::Event;
 use crate::info::{Battery, Details};
 use crate::settings::{Category, SettingInfo, Value};
-use crate::Error;
+use crate::{ActionId, Error, MonitorId, SettingId};
 
 
 /// A connected device. Cheap to clone, all clones access the same
@@ -67,15 +67,15 @@ impl Device {
     }
 
     /// Description of the setting or state with the given ID.
-    pub async fn setting(&self, id: &str) -> Result<SettingInfo, Error> {
+    pub async fn setting(&self, id: &SettingId) -> Result<SettingInfo, Error> {
         self.describe().await?
             .setting(id)
             .cloned()
-            .ok_or_else(|| Error::UnknownSetting(id.into()))
+            .ok_or_else(|| Error::UnknownSetting(id.clone()))
     }
 
     /// Read a setting or state.
-    pub async fn get(&self, id: &str) -> Result<Value, Error> {
+    pub async fn get(&self, id: &SettingId) -> Result<Value, Error> {
         let setting = self.setting(id).await?;
         self.inner.ops.get(&setting).await
     }
@@ -83,7 +83,7 @@ impl Device {
     /// Change a setting. Only accepts the values offered by the vendor, see
     /// [`SettingInfo::kind`]. Fails with [`Error::InvalidValue`] otherwise,
     /// and with [`Error::ReadOnly`] for states.
-    pub async fn set(&self, id: &str, value: Value) -> Result<(), Error> {
+    pub async fn set(&self, id: &SettingId, value: Value) -> Result<(), Error> {
         let setting = self.writable(id).await?;
 
         if !setting.kind.contains(&value) {
@@ -166,7 +166,7 @@ impl Device {
     /// vendor, e.g. a level the app does not offer. The value must still
     /// have the right type, and the vendor crate may still reject it. States
     /// cannot be changed this way either.
-    pub async fn set_unchecked(&self, id: &str, value: Value) -> Result<(), Error> {
+    pub async fn set_unchecked(&self, id: &SettingId, value: Value) -> Result<(), Error> {
         let setting = self.writable(id).await?;
         self.inner.ops.set(&setting, value).await
     }
@@ -180,9 +180,9 @@ impl Device {
     ///
     /// Cancelling `stop` stops the action: it then restores the normal
     /// operation of the device and fails with [`Error::Cancelled`].
-    pub async fn run(&self, id: &str, params: Record, stop: CancellationToken) -> Result<Record, Error> {
+    pub async fn run(&self, id: &ActionId, params: Record, stop: CancellationToken) -> Result<Record, Error> {
         let description = self.describe().await?;
-        let action = description.action(id).ok_or_else(|| Error::UnknownAction(id.into()))?;
+        let action = description.action(id).ok_or_else(|| Error::UnknownAction(id.clone()))?;
         let params = check_params(&action.params, params)?;
 
         self.inner.ops.run(action, params, stop).await
@@ -195,16 +195,16 @@ impl Device {
     /// device has been restored, or with an error if that failed. It also
     /// ends with an error if the device stops reporting, e.g. because the
     /// connection has been lost.
-    pub async fn monitor(&self, id: &str, params: Record, stop: CancellationToken) -> Result<RecordStream, Error> {
+    pub async fn monitor(&self, id: &MonitorId, params: Record, stop: CancellationToken) -> Result<RecordStream, Error> {
         let description = self.describe().await?;
-        let monitor = description.monitor(id).ok_or_else(|| Error::UnknownMonitor(id.into()))?;
+        let monitor = description.monitor(id).ok_or_else(|| Error::UnknownMonitor(id.clone()))?;
         let params = check_params(&monitor.params, params)?;
 
         self.inner.ops.monitor(monitor, params, stop).await
     }
 
     /// Description of the setting with the given ID, if it can be changed.
-    async fn writable(&self, id: &str) -> Result<SettingInfo, Error> {
+    async fn writable(&self, id: &SettingId) -> Result<SettingInfo, Error> {
         let setting = self.setting(id).await?;
 
         match setting.category {

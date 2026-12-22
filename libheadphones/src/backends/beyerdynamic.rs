@@ -73,11 +73,11 @@ impl DeviceOps for Headphones {
 
             let settings: Vec<_> = supported.into_iter()
                 .map(|id| SettingInfo {
-                    id: id.name().into(),
+                    id: crate::SettingId::from_static(id.name()),
                     label: id.label().into(),
                     description: Some(id.description().into()),
                     category: Category::Setting,
-                    group: Some(id.group().name().into()),
+                    group: Some(crate::GroupId::from_static(id.group().name())),
                     kind: kind(id.values(model)),
                     disconnects: id.disconnects(model),
                     advanced: false,
@@ -222,7 +222,7 @@ impl DeviceOps for Headphones {
                         remaining = Some(value);
                         battery.map(|battery| Event::Battery(convert_battery(battery, remaining)))
                     },
-                    E::Setting(value) => description.setting(value.id().name()).and_then(|setting| {
+                    E::Setting(value) => description.setting(&crate::SettingId::from_static(value.id().name())).and_then(|setting| {
                         let value = setting.kind.from_number(value.to_number()).ok()?;
                         Some(Event::Setting { id: setting.id.clone(), value })
                     }),
@@ -296,7 +296,7 @@ fn setting_id(setting: &SettingInfo) -> Result<SettingId, Error> {
 fn groups(settings: &[SettingInfo]) -> Vec<GroupInfo> {
     Group::ALL.iter()
         .filter(|group| settings.iter().any(|s| s.group.as_deref() == Some(group.name())))
-        .map(|group| GroupInfo { id: group.name().into(), label: group.label().into(), description: None })
+        .map(|group| GroupInfo { id: crate::GroupId::from_static(group.name()), label: group.label().into(), description: None })
         .collect()
 }
 
@@ -309,7 +309,7 @@ fn kind(values: Values) -> ValueKind {
                 .filter_map(|value| {
                     Some(Choice {
                         id: u32::try_from(value.to_number()).ok()?,
-                        name: value.to_string(),
+                        name: crate::ChoiceName::new(value.to_string()).ok()?,
                         label: value.label(),
                         description: value.description().map(Into::into),
                     })
@@ -326,5 +326,32 @@ fn error(err: beyerdynamic::Error) -> Error {
         beyerdynamic::Error::Unsupported => Error::Unsupported,
         beyerdynamic::Error::InvalidValue => Error::InvalidValue,
         err => Error::backend(err),
+    }
+}
+
+
+#[cfg(test)]
+mod test {
+    use beyerdynamic::types::Model;
+
+    use super::*;
+
+    #[test]
+    fn test_ids() {
+        for group in Group::ALL {
+            crate::GroupId::from_static(group.name());
+        }
+
+        for model in [Model::Amiron300, Model::Aventho300, Model::Unknown(0)] {
+            for id in SettingId::ALL {
+                crate::SettingId::from_static(id.name());
+
+                // All values offered have valid names.
+                if let Values::List(values) = id.values(model) {
+                    let ValueKind::Choice(choices) = kind(id.values(model)) else { panic!() };
+                    assert_eq!(choices.len(), values.len(), "{id}");
+                }
+            }
+        }
     }
 }

@@ -27,6 +27,7 @@ pub mod registry;
 pub mod settings;
 
 mod error;
+mod id;
 
 pub use action::{ActionInfo, FieldInfo, MonitorInfo, Record};
 pub use backend::{Backend, Connection, DeviceOps, Driver, RecordStream};
@@ -36,6 +37,7 @@ pub use event::Event;
 pub use info::{Battery, BatteryLevel, ChargingState, Details, Part};
 pub use device::Device;
 pub use error::Error;
+pub use id::{ActionId, ChoiceName, FieldId, GroupId, Id, InvalidId, MonitorId, SettingId};
 pub use registry::{Found, Registry};
 pub use settings::{Category, Choice, SettingInfo, Unit, Value, ValueKind};
 pub use tokio_util::sync::CancellationToken;

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use headphones::{Category, Choice, Device, Registry, ValueKind};
+use headphones::{Category, Choice, Device, Registry, SettingId, ValueKind};
 
 
 fn main() -> Result<()> {
@@ -87,6 +87,7 @@ async fn command(device: &Device, args: &[&str], force: bool) -> Result<()> {
             }
         },
         [id, value] => {
+            let id: &SettingId = &id.parse()?;
             let setting = device.setting(id).await?;
             let value = setting.parse(value)?;
 

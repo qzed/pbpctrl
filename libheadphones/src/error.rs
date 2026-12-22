@@ -1,5 +1,7 @@
 use std::fmt;
 
+use crate::{ActionId, FieldId, MonitorId, SettingId};
+
 
 /// Error when accessing a device.
 #[derive(Debug)]
@@ -12,20 +14,20 @@ pub enum Error {
     Unsupported,
 
     /// The device does not have a setting with the given ID.
-    UnknownSetting(String),
+    UnknownSetting(SettingId),
 
     /// The setting with the given ID is a state, which can only be read.
-    ReadOnly(String),
+    ReadOnly(SettingId),
 
     /// The device does not have an action with the given ID.
-    UnknownAction(String),
+    UnknownAction(ActionId),
 
     /// The device does not have a monitor with the given ID.
-    UnknownMonitor(String),
+    UnknownMonitor(MonitorId),
 
     /// The parameter with the given ID is unknown, missing, or its value is
     /// not offered.
-    InvalidParam(String),
+    InvalidParam(FieldId),
 
     /// The action has been stopped before it completed.
     Cancelled,
