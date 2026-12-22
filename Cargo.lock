@@ -603,11 +603,14 @@ dependencies = [
 name = "googlepixel"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "futures",
  "maestro",
+ "rfcomm",
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

@@ -16,4 +16,7 @@ tracing = "0.1.41"
 uuid = "1.16.0"
 
 [dev-dependencies]
-tokio = { version = "1.44.2", features = ["macros", "rt", "test-util"] }
+anyhow = "1.0.98"
+rfcomm = { path = "../librfcomm" }
+tokio = { version = "1.44.2", features = ["macros", "rt", "signal", "test-util"] }
+tracing-subscriber = "0.3.19"

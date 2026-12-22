@@ -2,7 +2,9 @@
 
 use std::fmt;
 
-use maestro::protocol::types::{BatteryInfo, BatteryState, DeviceBatteryInfo};
+use maestro::protocol::types::{BatteryInfo, BatteryState, DeviceBatteryInfo, PlacementInfo};
+
+use crate::settings::SettingValue;
 
 
 /// Model of the buds, from the device type in the hardware info.
@@ -30,6 +32,59 @@ impl fmt::Display for Model {
             Self::PixelBudsPro2 => write!(f, "Pixel Buds Pro 2"),
             Self::Unknown(device_type) => write!(f, "unknown ({device_type})"),
         }
+    }
+}
+
+
+/// Change reported by the buds, see [`Service::events`](crate::Service::events).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// A setting has changed. For settings that the buds store together,
+    /// e.g. the hold gesture of both buds, all of them are reported.
+    Setting(SettingValue),
+
+    /// Battery levels have changed.
+    Battery(Battery),
+
+    /// A bud has been put into or taken out of the case.
+    Placement(Placement),
+
+    /// The low latency mode has been turned on or off, e.g. by a game.
+    LowLatencyMode(bool),
+}
+
+/// Whether the buds are in the case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    pub left_in_case: bool,
+    pub right_in_case: bool,
+}
+
+impl Placement {
+    pub fn from_info(info: &PlacementInfo) -> Self {
+        Self { left_in_case: info.left_bud_in_case, right_in_case: info.right_bud_in_case }
+    }
+}
+
+
+/// Names of the bands of the custom EQ, from low to high frequencies.
+pub const EQ_BANDS: [&str; 5] = ["low bass", "bass", "mid", "treble", "upper treble"];
+
+/// Gains offered for the bands of the custom EQ, in dB.
+pub const EQ_GAIN_RANGE: std::ops::RangeInclusive<f32> = -6.0..=6.0;
+
+/// Band of the custom EQ.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EqBand {
+    pub name: &'static str,
+
+    /// Gain in dB.
+    pub gain: f32,
+}
+
+impl fmt::Display for EqBand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {:+.1} dB", self.name, self.gain)
     }
 }
 

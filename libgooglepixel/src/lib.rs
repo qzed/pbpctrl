@@ -5,11 +5,12 @@
 //! Verified with the Pixel Buds Pro 2.
 
 pub mod service;
+pub mod settings;
 pub mod types;
 
 pub use maestro;
 pub use service::{Error, Service};
-pub use types::Model;
+pub use types::{Event, Model};
 
 use maestro::protocol::codec::Codec;
 use maestro::protocol::utils;
