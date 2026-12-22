@@ -459,6 +459,17 @@ async fn cmd_properties(ctx: &Ctx, device: &Device, kind: Kind, group: Option<St
         }
     }
 
+    // Same columns in all sections, wide enough for all IDs and short
+    // values. Long values, e.g. names, overflow.
+    const MAX_VALUE_WIDTH: usize = 24;
+
+    let rows = sections.iter().flat_map(|(_, rows)| rows);
+    let id_width = rows.clone().map(|(id, _, _)| id.chars().count()).max().unwrap_or(0).max(28);
+    let value_width = rows
+        .map(|(_, value, _)| value.chars().count())
+        .filter(|width| *width <= MAX_VALUE_WIDTH)
+        .max().unwrap_or(0).max(16);
+
     for (i, (label, rows)) in sections.iter().enumerate() {
         if i > 0 {
             print_line("")?;
@@ -466,7 +477,7 @@ async fn cmd_properties(ctx: &Ctx, device: &Device, kind: Kind, group: Option<St
 
         print_line(label)?;
         for (id, value, offered) in rows {
-            print_line(format!("  {id:<28} {value:<16} {offered}").trim_end())?;
+            print_line(format!("  {id:<id_width$} {value:<value_width$} {offered}").trim_end())?;
         }
     }
 
