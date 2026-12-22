@@ -215,8 +215,10 @@ The app shows the values from command `06`.
 ### Notifications
 
 Notifications are sent without any subscription and have the same payload as the corresponding read command:
-Battery (`06`) and remaining time (`41`) every 60 seconds, the adaptive ANC level (`36`) when it changes, and the ANC mode (`60`) when it is changed via touch controls, cycling through transparency, off, and ANC.
+Battery (`06`) and remaining time (`41`) every 60 seconds, the adaptive ANC level (`36`) when it changes, and the ANC mode (`60`) when it is changed via touch controls, cycling through off, ANC, and transparency.
 Changes made via write commands do not cause a notification.
+
+With adaptive ANC enabled, the adaptive ANC level drops to 0 when leaving ANC mode, and is sent about three seconds after entering it (e.g. 2).
 
 Sending `01 11` (subscription according to PairFree) does not receive a response, but seems to trigger battery and remaining time notifications right away.
 
