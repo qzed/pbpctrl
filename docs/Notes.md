@@ -137,3 +137,69 @@ However, it is not reliable then: We have seen 78% there, while the actual level
 If this is indeed the level of the case, it is likely the last value known to the buds.
 
 [gsound-prism]: https://github.com/BierDav/prism/blob/main/docs/pixel-buds.md
+
+
+## beyerdynamic AMIRON 300
+
+The AMIRON 300 is based on an Airoha chip (its Device ID vendor is `0x0094`, Airoha), but settings are changed via a protocol that uses the framing of Qualcomm's GAIA protocol.
+According to [PairFree][pairfree-beyerdynamic], which derived its information from the beyerdynamic Android app (`com.beyerdynamic.app`), the same commands are also used on other current beyerdynamic models, including the AVENTHO 300.
+The latter is Qualcomm-based and uses actual GAIA v3, partially also with Qualcomm's own commands.
+The information below has been verified on the AMIRON 300 (firmware 3.2.1) unless noted otherwise.
+
+The buds advertise the following services (apart from the standard audio profiles and Device ID):
+- `54943f52-bdfd-48a0-855a-3b5471a6b4ab`: Settings protocol (GAIA framing, see below).
+- `df21fe2c-2515-4fdb-8886-f12c4d67927c`: Google Fast Pair message stream, works with the `gfps` crate.
+- `7b46e8de-5a7e-4512-be0d-863aeaa3312b`: Airoha's RACE protocol, used for firmware updates (see [ERNW's white paper][ernw-race]).
+  RACE allows reading and writing flash and RAM, so do not send anything there unless you know what you are doing.
+- `0000ff01-0000-1000-8000-00805f9b34ff` and `fa349b5f-8050-0030-0010-00001bbb231d`: Unknown.
+
+[pairfree-beyerdynamic]: https://github.com/Omega-Destroyer/PairFree/tree/main/docs/beyerdynamic
+[ernw-race]: https://static.ernw.de/whitepaper/ERNW_White_Paper_74_1.0.pdf
+
+### Framing
+
+Frames have the format `ff <version> <flags> <length> <vendor:u16> <command:u16> <payload> [<checksum>]`, with all multi-byte values in big endian.
+The length counts only the payload.
+Flag `0x01` adds a checksum byte (XOR of all preceding frame bytes), flag `0x02` makes the length 16 bits wide (version 4 and above).
+The AMIRON 300 uses version 4, the AVENTHO 300 version 3 (unverified).
+
+The command word consists of a 7-bit feature ID, a 2-bit packet type (0: command, 1: notification, 2: response, 3: error), and a 7-bit command ID, from most to least significant bit.
+beyerdynamic uses vendor ID `0x2e50` and feature `0x11`, so a command `cmd` has the word `0x2200 | cmd` and its response `0x2300 | cmd`.
+Write commands usually have the ID of the corresponding read command plus one and respond by echoing the written value.
+
+The buds do not respond to unsupported commands at all, so a timeout is needed.
+
+### Commands
+
+| Command | Description | Payload |
+|---|---|---|
+| `00` | Device type | Model ID, `02` for the AMIRON 300 |
+| `01` | Subscribe to notifications | Request: `11`. No response, notifications are sent right away. |
+| `02` | Serial numbers | Two strings (left, right), each prefixed by its length and terminated by NUL |
+| `06` | Battery | Left, right, and case level in percent |
+| `14` | Firmware versions | `03 02 01 03 02 01 00 00 00`: 3.2.1 for both buds, the last entry is unknown |
+| `30`, `32`, `34`, `36`, `37` | ANC level, transparency level, wind noise mode, adaptive ANC level, adaptive ANC | `05`, `05`, `01`, `00`, `00`; ranges unknown |
+| `41` | Remaining battery time | Hours and minutes for left and right bud, e.g. `09 1e 09 00` for 9:30 h and 9:00 h |
+| `44` | EQ preset | `00` (off) |
+| `4a` | Device name | UTF-8 string without terminator |
+| `4c` | Auto-off timer | Minutes, e.g. `1e` |
+| `59` | Touch controls | Pairs of `(side << 5) \| gesture` and action |
+| `60` / `61` | Read / write ANC mode | `00`: off, `01`: transparency, `02`: ANC |
+
+Commands `03` (feature version), `46` (custom EQ, also with payload `05`), and `72` (sidetone level) did not receive any response.
+
+The battery levels differ from the ones reported via GFPS, e.g., 95% and 90% for the buds here versus 90% and 88% via GFPS at the same time.
+The app shows the values from command `06`.
+
+### Notifications
+
+After subscribing, the buds send notifications with the same payload as the corresponding read command:
+Battery (`06`) and remaining time (`41`) right after subscribing, and the ANC mode (`60`) when it is changed via touch controls, cycling through transparency, off, and ANC.
+Changes made via command `61` do not cause a notification.
+
+### Changing the ANC Mode
+
+Switching the ANC mode takes about two to three seconds, during which reading the mode still returns the previous one.
+Reading the mode (`60`) within about one second after writing it (`61`) cancels the switch, even though the write has been acknowledged: The buds stay in the previous mode.
+Other commands, e.g. reading the battery level, do not interfere with the switch.
+After writing the mode, assume that it has been applied and do not read it back immediately.
