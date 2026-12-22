@@ -1,40 +1,40 @@
-//! Description of a connected device: what it is, and which settings and
-//! states it has.
+//! Description of a connected device: what it is, and which properties,
+//! actions, and monitors it has.
 
 use std::fmt;
 
 use crate::action::{ActionInfo, MonitorInfo};
 use crate::eq::EqualizerInfo;
-use crate::id::{ActionId, GroupId, MonitorId, SettingId};
-use crate::settings::SettingInfo;
+use crate::id::{ActionId, GroupId, MonitorId, PropertyId};
+use crate::property::PropertyInfo;
 
 
 /// Description of a connected device, see
-/// [`Device::describe`](crate::Device::describe).
+/// `Device::describe`.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Description {
     /// Vendor, e.g. `Google`.
     pub vendor: String,
 
-    /// Model, e.g. `Pixel Buds Pro 2`. Settings and offered values of
+    /// Model, e.g. `Pixel Buds Pro 2`. Properties and offered values of
     /// unknown models are best guesses.
     pub model: Model,
 
     /// Earbuds or headphones, if known.
     pub form_factor: Option<FormFactor>,
 
-    /// Features available in addition to the settings.
+    /// Features available in addition to the properties.
     pub features: Features,
 
-    /// Settings and states of the device, see [`SettingInfo::category`].
-    pub settings: Vec<SettingInfo>,
+    /// Settings and states of the device, see [`PropertyInfo::access`].
+    pub properties: Vec<PropertyInfo>,
 
-    /// Commands the device runs, see [`Device::run`](crate::Device::run).
+    /// Commands the device runs, see `Device::run`.
     pub actions: Vec<ActionInfo>,
 
     /// Streams of records the device reports while being monitored, see
-    /// [`Device::monitor`](crate::Device::monitor).
+    /// `Device::monitor`.
     pub monitors: Vec<MonitorInfo>,
 
     /// Groups of related settings, states, actions, and monitors, in the
@@ -43,9 +43,19 @@ pub struct Description {
 }
 
 impl Description {
-    /// The setting or state with the given ID.
-    pub fn setting(&self, id: &SettingId) -> Option<&SettingInfo> {
-        self.settings.iter().find(|s| s.id == *id)
+    /// The property with the given ID.
+    pub fn property(&self, id: &PropertyId) -> Option<&PropertyInfo> {
+        self.properties.iter().find(|p| p.id == *id)
+    }
+
+    /// Properties that can be changed.
+    pub fn settings(&self) -> impl Iterator<Item = &PropertyInfo> {
+        self.properties.iter().filter(|p| p.is_setting())
+    }
+
+    /// Properties that can only be read or are only reported.
+    pub fn states(&self) -> impl Iterator<Item = &PropertyInfo> {
+        self.properties.iter().filter(|p| !p.is_setting())
     }
 
     /// The action with the given ID.
@@ -63,14 +73,14 @@ impl Description {
         self.groups.iter().find(|g| g.id == *id)
     }
 
-    /// Settings and states of the given group, or the ones without group.
-    pub fn grouped<'a>(&'a self, group: Option<&'a GroupId>) -> impl Iterator<Item = &'a SettingInfo> + 'a {
-        self.settings.iter().filter(move |s| s.group.as_ref() == group)
+    /// Properties of the given group, or the ones without group.
+    pub fn grouped<'a>(&'a self, group: Option<&'a GroupId>) -> impl Iterator<Item = &'a PropertyInfo> + 'a {
+        self.properties.iter().filter(move |p| p.group.as_ref() == group)
     }
 }
 
 
-/// Group of related settings, states, actions, and monitors, e.g. `Voice
+/// Group of related properties, actions, and monitors, e.g. `Voice
 /// prompts`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -109,21 +119,23 @@ impl fmt::Display for Model {
 }
 
 
-/// Features available for a device in addition to the settings.
+/// Features available for a device in addition to the properties.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Features {
-    /// Battery levels, see [`Device::battery`](crate::Device::battery).
+    /// Battery levels, see `Device::battery`.
     pub battery: bool,
 
-    /// Device details, see [`Device::details`](crate::Device::details).
+    /// Device details, see `Device::details`.
     pub details: bool,
 
-    /// Custom EQ, see [`Device::equalizer`](crate::Device::equalizer).
+    /// Custom EQ, see `Device::equalizer`.
     pub equalizer: Option<EqualizerInfo>,
 
-    /// Reported changes, see [`Device::events`](crate::Device::events).
-    pub events: bool,
+    /// Reported changes, see `Device::changes`, and
+    /// [`Access::notify`](crate::Access::notify) for which properties are
+    /// reported.
+    pub changes: bool,
 }
 
 

@@ -193,6 +193,14 @@ impl SettingId {
         }
     }
 
+    /// Whether changes of this setting are reported, e.g. made via the
+    /// controls of the buds or another app, see
+    /// [`Service::events`](crate::Service::events). The buds report all
+    /// setting changes.
+    pub fn notifies(&self) -> bool {
+        true
+    }
+
     /// Group this setting belongs to.
     pub fn group(&self) -> Group {
         match self {

@@ -17,7 +17,7 @@ pub mod backends;
 pub mod device;
 pub mod registry;
 
-pub use headphones_model::{action, description, eq, event, id, info, settings};
+pub use headphones_model::{action, change, description, eq, id, info, property, value};
 pub use headphones_model::*;
 
 pub use backend::{Backend, Connection, DeviceOps, Driver, RecordStream};

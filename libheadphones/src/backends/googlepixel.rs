@@ -17,9 +17,10 @@ use crate::action::{ActionInfo, FieldInfo, MonitorInfo, Record};
 use crate::backend::{Connection, DeviceOps, RecordStream};
 use crate::description::{Description, Features, FormFactor, GroupInfo, Model};
 use crate::eq::{EqBand, EqBandInfo, EqualizerInfo};
-use crate::event::Event;
+use crate::change::Change;
 use crate::info::{Battery, BatteryLevel, ChargingState, Details, Part};
-use crate::settings::{Category, Choice, SettingInfo, Unit, Value, ValueKind};
+use crate::property::{Access, PropertyInfo};
+use crate::value::{Choice, Unit, Value, ValueKind};
 use crate::{Backend, Device, Driver, Error};
 
 
@@ -74,26 +75,26 @@ impl DeviceOps for PixelBuds {
             let supported = self.service.supported_settings().await.map_err(error)?;
             let states = self.service.supported_states().await.map_err(error)?;
 
-            let mut settings: Vec<_> = supported.into_iter()
-                .map(|id| SettingInfo {
-                    id: crate::SettingId::from_static(id.name()),
+            let mut properties: Vec<_> = supported.into_iter()
+                .map(|id| PropertyInfo {
+                    id: crate::PropertyId::from_static(id.name()),
                     label: id.label().into(),
                     description: Some(id.description().into()),
-                    category: Category::Setting,
                     group: Some(crate::GroupId::from_static(id.group().name())),
                     kind: kind(id.values(model)),
+                    access: Access::SETTING.notify(id.notifies()),
                     disconnects: false,
                     advanced: id.is_internal(),
                 })
                 .collect();
 
-            settings.extend(states.iter().map(|id| SettingInfo {
-                id: crate::SettingId::from_static(id.name()),
+            properties.extend(states.iter().map(|id| PropertyInfo {
+                id: crate::PropertyId::from_static(id.name()),
                 label: id.label().into(),
                 description: Some(id.description().into()),
-                category: Category::State,
                 group: Some(crate::GroupId::from_static(id.group().name())),
                 kind: state_kind(id.values()),
+                access: Access::STATE.notify(id.notifies()),
                 disconnects: false,
                 advanced: false,
             }));
@@ -120,20 +121,20 @@ impl DeviceOps for PixelBuds {
                         step: None,
                         preview: false,
                     }),
-                    events: true,
+                    changes: true,
                 },
-                groups: groups(&settings, &actions, &monitors),
-                settings,
+                groups: groups(&properties, &actions, &monitors),
+                properties,
                 actions,
                 monitors,
             })
         }.boxed()
     }
 
-    fn get<'a>(&'a self, setting: &'a SettingInfo) -> BoxFuture<'a, Result<Value, Error>> {
+    fn get<'a>(&'a self, setting: &'a PropertyInfo) -> BoxFuture<'a, Result<Value, Error>> {
         async move {
-            if setting.category == Category::State {
-                let id = setting.id.parse().map_err(|_| Error::UnknownSetting(setting.id.clone()))?;
+            if !setting.is_setting() {
+                let id = setting.id.parse().map_err(|_| Error::UnknownProperty(setting.id.clone()))?;
                 let value = self.service.state(id).await.map_err(error)?;
 
                 return Ok(state_value(&setting.kind, value));
@@ -146,7 +147,7 @@ impl DeviceOps for PixelBuds {
         }.boxed()
     }
 
-    fn set<'a>(&'a self, setting: &'a SettingInfo, value: Value) -> BoxFuture<'a, Result<(), Error>> {
+    fn set<'a>(&'a self, setting: &'a PropertyInfo, value: Value) -> BoxFuture<'a, Result<(), Error>> {
         async move {
             let id = setting_id(setting)?;
             let value = setting.kind.to_number(&value).ok_or(Error::InvalidValue)?;
@@ -279,7 +280,7 @@ impl DeviceOps for PixelBuds {
         }.boxed()
     }
 
-    fn events(&self, description: Arc<Description>) -> BoxFuture<'_, Result<BoxStream<'static, Event>, Error>> {
+    fn changes(&self, description: Arc<Description>) -> BoxFuture<'_, Result<BoxStream<'static, Change>, Error>> {
         async move {
             let events = self.service.events().map_err(error)?;
 
@@ -296,19 +297,19 @@ impl DeviceOps for PixelBuds {
     }
 }
 
-fn convert_event(description: &Description, event: googlepixel::Event) -> Option<Event> {
+fn convert_event(description: &Description, event: googlepixel::Event) -> Option<Change> {
     use googlepixel::Event as E;
 
     let event = match event {
         E::Setting(value) => {
-            let setting = description.setting(&crate::SettingId::from_static(value.id().name()))?;
+            let setting = description.property(&crate::PropertyId::from_static(value.id().name()))?;
             let value = setting.kind.from_number(value.to_number()).ok()?;
-            Event::Setting { id: setting.id.clone(), value }
+            Change::Property { id: setting.id.clone(), value: Some(value) }
         },
-        E::Battery(battery) => Event::Battery(convert_battery(&battery)),
+        E::Battery(battery) => Change::Battery(convert_battery(&battery)),
         E::State(value) => {
-            let state = description.setting(&crate::SettingId::from_static(value.id().name()))?;
-            Event::Setting { id: state.id.clone(), value: state_value(&state.kind, value) }
+            let state = description.property(&crate::PropertyId::from_static(value.id().name()))?;
+            Change::Property { id: state.id.clone(), value: Some(state_value(&state.kind, value)) }
         },
     };
 
@@ -341,13 +342,13 @@ fn convert_battery(battery: &googlepixel::types::Battery) -> Battery {
     Battery { levels }
 }
 
-fn setting_id(setting: &SettingInfo) -> Result<SettingId, Error> {
-    setting.id.parse().map_err(|_| Error::UnknownSetting(setting.id.clone()))
+fn setting_id(setting: &PropertyInfo) -> Result<SettingId, Error> {
+    setting.id.parse().map_err(|_| Error::UnknownProperty(setting.id.clone()))
 }
 
 /// Groups used by the given entries, in the order of the vendor crate.
-fn groups(settings: &[SettingInfo], actions: &[ActionInfo], monitors: &[MonitorInfo]) -> Vec<GroupInfo> {
-    let used: Vec<_> = settings.iter().map(|s| &s.group)
+fn groups(properties: &[PropertyInfo], actions: &[ActionInfo], monitors: &[MonitorInfo]) -> Vec<GroupInfo> {
+    let used: Vec<_> = properties.iter().map(|p| &p.group)
         .chain(actions.iter().map(|a| &a.group))
         .chain(monitors.iter().map(|m| &m.group))
         .flatten()
@@ -362,19 +363,19 @@ fn groups(settings: &[SettingInfo], actions: &[ActionInfo], monitors: &[MonitorI
 fn kind(values: Values) -> ValueKind {
     match values {
         Values::Bool => ValueKind::Bool,
-        Values::Range(range) => ValueKind::Int { min: (*range.start()).into(), max: (*range.end()).into(), unit: None },
+        Values::Range(range) => ValueKind::Int { min: Some((*range.start()).into()), max: Some((*range.end()).into()), unit: None },
         Values::List(values) => ValueKind::Choice(choices(values)),
         Values::Flags { values, min } => ValueKind::Flags { choices: choices(values), min },
     }
 }
 
 fn state_kind(values: StateValues) -> ValueKind {
-    let number = |unit| ValueKind::Float { min: 0.0, max: f64::INFINITY, step: None, unit: Some(unit) };
+    let number = |min, unit| ValueKind::Float { min, max: None, step: None, unit: Some(unit) };
 
     match values {
         StateValues::Bool => ValueKind::Bool,
-        StateValues::Decibel => number(Unit::Decibel),
-        StateValues::Percent => number(Unit::Percent),
+        StateValues::Decibel => number(None, Unit::Decibel),
+        StateValues::Percent => number(Some(0.0), Unit::Percent),
     }
 }
 
@@ -389,7 +390,7 @@ fn choices(values: &[SettingValue]) -> Vec<Choice> {
     values.iter()
         .filter_map(|value| {
             Some(Choice {
-                id: u32::try_from(value.to_number()).ok()?,
+                number: u32::try_from(value.to_number()).ok()?,
                 name: crate::ChoiceName::new(value.to_string()).ok()?,
                 label: value.label(),
                 description: value.description().map(Into::into),
@@ -444,14 +445,14 @@ fn seal_fields(ids: &SealFields) -> [FieldInfo; 3] {
     let verdicts = SealVerdict::ALL.iter()
         .enumerate()
         .map(|(i, verdict)| Choice {
-            id: i as u32,
+            number: i as u32,
             name: crate::ChoiceName::from_static(verdict.name()),
             label: verdict.label().into(),
             description: Some(verdict.description().into()),
         })
         .collect();
 
-    let score = ValueKind::Float { min: 0.0, max: f64::INFINITY, step: None, unit: None };
+    let score = ValueKind::Float { min: Some(0.0), max: None, step: None, unit: None };
 
     [
         field(ids.seal, format!("{}: seal", ids.label), ValueKind::Choice(verdicts)),
@@ -481,7 +482,7 @@ fn monitor_info(id: &MonitorId) -> MonitorInfo {
         MonitorId::HeadGestures => {
             let gestures = HeadGestureKind::ALL.iter()
                 .map(|kind| Choice {
-                    id: kind.to_number() as u32,
+                    number: kind.to_number() as u32,
                     name: crate::ChoiceName::from_static(kind.name()),
                     label: kind.label().into(),
                     description: None,
@@ -492,7 +493,7 @@ fn monitor_info(id: &MonitorId) -> MonitorInfo {
                 field("gesture", "Gesture", ValueKind::Choice(gestures)),
                 FieldInfo {
                     description: Some("Number of consecutive movements, where a full nod or shake counts as two.".into()),
-                    ..field("count", "Count", ValueKind::Int { min: 0, max: u32::MAX.into(), unit: None })
+                    ..field("count", "Count", ValueKind::Int { min: Some(0), max: Some(u32::MAX.into()), unit: None })
                 },
             ];
 
@@ -549,7 +550,7 @@ mod test {
 
         for model in [googlepixel::Model::PixelBudsPro, googlepixel::Model::PixelBudsPro2, googlepixel::Model::Unknown(0)] {
             for id in SettingId::ALL {
-                crate::SettingId::from_static(id.name());
+                crate::PropertyId::from_static(id.name());
 
                 // All values offered have valid names.
                 let count = match (id.values(model), kind(id.values(model))) {
@@ -564,7 +565,7 @@ mod test {
             }
 
             for id in StateId::supported(model) {
-                crate::SettingId::from_static(id.name());
+                crate::PropertyId::from_static(id.name());
             }
 
             let _: Vec<_> = ActionId::supported(model).iter().map(action_info).collect();
@@ -574,24 +575,24 @@ mod test {
 
     #[test]
     fn test_convert_event() {
-        let setting = |id: SettingId| SettingInfo {
-            id: crate::SettingId::from_static(id.name()),
+        let setting = |id: SettingId| PropertyInfo {
+            id: crate::PropertyId::from_static(id.name()),
             label: id.label().into(),
             description: None,
-            category: Category::Setting,
             group: None,
             kind: kind(id.values(googlepixel::Model::PixelBudsPro2)),
+            access: Access::SETTING.notify(true),
             disconnects: false,
             advanced: false,
         };
 
-        let state = |id: StateId| SettingInfo {
-            id: crate::SettingId::from_static(id.name()),
+        let state = |id: StateId| PropertyInfo {
+            id: crate::PropertyId::from_static(id.name()),
             label: id.label().into(),
             description: None,
-            category: Category::State,
             group: None,
             kind: state_kind(id.values()),
+            access: Access::STATE.notify(true),
             disconnects: false,
             advanced: false,
         };
@@ -601,7 +602,7 @@ mod test {
             model: crate::Model::Known("Pixel Buds Pro 2".into()),
             form_factor: Some(FormFactor::Earbuds),
             features: Features::default(),
-            settings: vec![
+            properties: vec![
                 setting(SettingId::AncMode),
                 setting(SettingId::Mono),
                 state(StateId::LeftInCase),
@@ -613,20 +614,20 @@ mod test {
         };
 
         let event = googlepixel::Event::Setting(SettingValue::AncMode(AncState::Aware));
-        let expected = Event::Setting { id: crate::SettingId::from_static("anc-mode"), value: Value::Choice(3) };
+        let expected = Change::Property { id: crate::PropertyId::from_static("anc-mode"), value: Some(Value::Choice(3)) };
         assert_eq!(convert_event(&description, event), Some(expected));
 
         let event = googlepixel::Event::Setting(SettingValue::Mono(true));
-        let expected = Event::Setting { id: crate::SettingId::from_static("mono"), value: Value::Bool(true) };
+        let expected = Change::Property { id: crate::PropertyId::from_static("mono"), value: Some(Value::Bool(true)) };
         assert_eq!(convert_event(&description, event), Some(expected));
 
         // States are reported like settings.
         let event = googlepixel::Event::State(StateValue::LeftInCase(true));
-        let expected = Event::Setting { id: crate::SettingId::from_static("left-in-case"), value: Value::Bool(true) };
+        let expected = Change::Property { id: crate::PropertyId::from_static("left-in-case"), value: Some(Value::Bool(true)) };
         assert_eq!(convert_event(&description, event), Some(expected));
 
         let event = googlepixel::Event::State(StateValue::Volume(62.5));
-        let expected = Event::Setting { id: crate::SettingId::from_static("volume"), value: Value::Float(62.5) };
+        let expected = Change::Property { id: crate::PropertyId::from_static("volume"), value: Some(Value::Float(62.5)) };
         assert_eq!(convert_event(&description, event), Some(expected));
 
         // Settings not in the description are not reported.

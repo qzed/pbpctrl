@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use headphones_model::{
-    Battery, BatteryLevel, Choice, ChoiceName, FieldId, Part, Record, SettingId, Value, ValueKind,
+    Battery, BatteryLevel, Choice, ChoiceName, FieldId, Part, PropertyId, Record, Unit, Value, ValueKind,
 };
 
 
@@ -20,11 +20,11 @@ where
 
 #[test]
 fn test_ids() {
-    let id = SettingId::from_static("anc-mode");
+    let id = PropertyId::from_static("anc-mode");
     assert_eq!(roundtrip(&id), serde_json::json!("anc-mode"));
 
     // Invalid IDs are rejected when reading.
-    assert!(serde_json::from_str::<SettingId>("\"ANC mode\"").is_err());
+    assert!(serde_json::from_str::<PropertyId>("\"ANC mode\"").is_err());
 }
 
 #[test]
@@ -33,14 +33,25 @@ fn test_values() {
     assert_eq!(roundtrip(&Value::Flags(vec![0, 2])), serde_json::json!({ "flags": [0, 2] }));
 
     let kind = ValueKind::Choice(vec![Choice {
-        id: 1,
+        number: 1,
         name: ChoiceName::from_static("off"),
         label: "Off".into(),
         description: None,
     }]);
     assert_eq!(
         roundtrip(&kind),
-        serde_json::json!({ "choice": [{ "id": 1, "name": "off", "label": "Off", "description": null }] }),
+        serde_json::json!({ "choice": [{ "number": 1, "name": "off", "label": "Off", "description": null }] }),
+    );
+}
+
+#[test]
+fn test_bounds() {
+    // Missing bounds are left out instead of infinite numbers, which JSON
+    // does not have.
+    let kind = ValueKind::Float { min: Some(0.0), max: None, step: None, unit: Some(Unit::Percent) };
+    assert_eq!(
+        roundtrip(&kind),
+        serde_json::json!({ "float": { "min": 0.0, "max": null, "step": null, "unit": "percent" } }),
     );
 }
 

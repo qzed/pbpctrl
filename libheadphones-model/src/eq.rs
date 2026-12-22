@@ -19,7 +19,7 @@ pub struct EqualizerInfo {
     pub step: Option<f32>,
 
     /// Whether gains can be applied without storing them, see
-    /// [`Device::preview_equalizer`](crate::Device::preview_equalizer).
+    /// `Device::preview_equalizer`.
     pub preview: bool,
 }
 

@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use futures::StreamExt;
 
-use headphones::{Device, Event, Registry};
+use headphones::{Change, Device, Registry};
 
 
 fn main() -> Result<()> {
@@ -35,26 +35,24 @@ async fn run() -> Result<()> {
 
 async fn listen(device: &Device) -> Result<()> {
     let description = device.describe().await?;
-    let mut events = device.events().await?;
+    let mut changes = device.changes().await?;
 
     println!("listening");
 
-    while let Some(event) = events.next().await {
-        match event {
-            Event::Setting { id, value } => {
-                let value = description.setting(&id).map(|s| s.format(&value)).unwrap_or_default();
-                println!("setting: {id} = {value}");
+    while let Some(change) = changes.next().await {
+        match change {
+            Change::Property { id, value: Some(value) } => {
+                let value = description.property(&id).map(|p| p.format(&value)).unwrap_or_default();
+                println!("{id} = {value}");
             },
-            Event::Battery(battery) => {
+            Change::Property { id, value: None } => println!("{id} = unavailable"),
+            Change::Battery(battery) => {
                 let levels: Vec<_> = battery.levels.iter()
                     .map(|l| format!("{}: {}", l.part, l.percent.map(|p| format!("{p}%")).unwrap_or("unknown".into())))
                     .collect();
                 println!("battery: {}", levels.join(", "));
             },
-            Event::Placement { left_in_case, right_in_case } => {
-                println!("placement: left in case: {left_in_case}, right in case: {right_in_case}");
-            },
-            Event::Other { label, value } => println!("{label}: {value}"),
+            Change::Other { label, value } => println!("{label}: {value}"),
         }
     }
 

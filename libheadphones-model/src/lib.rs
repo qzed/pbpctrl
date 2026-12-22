@@ -7,20 +7,22 @@
 //! feature adds serialization.
 //!
 //! - [`id`]: Identifiers of settings, actions, and other things.
-//! - [`description`]: What a device is, and which settings and states it has.
-//! - [`settings`]: Generic value model of settings and states.
+//! - [`description`]: What a device is, and what it offers.
+//! - [`property`]: Settings and states.
+//! - [`value`]: Generic value model of properties and records.
 //! - [`action`]: Actions and monitors, which produce records.
 //! - [`info`]: Battery levels and device details.
 //! - [`eq`]: Custom EQ.
-//! - [`event`]: Changes reported by a device.
+//! - [`change`]: Changes reported by a device.
 
 pub mod action;
+pub mod change;
 pub mod description;
 pub mod eq;
-pub mod event;
 pub mod id;
 pub mod info;
-pub mod settings;
+pub mod property;
+pub mod value;
 
 mod error;
 
@@ -28,7 +30,8 @@ pub use action::{ActionInfo, FieldInfo, MonitorInfo, Record};
 pub use description::{Description, Features, FormFactor, GroupInfo, Model};
 pub use eq::{EqBand, EqBandInfo, EqualizerInfo};
 pub use error::Error;
-pub use event::Event;
-pub use id::{ActionId, ChoiceName, FieldId, GroupId, Id, InvalidId, MonitorId, SettingId};
+pub use change::Change;
+pub use id::{ActionId, ChoiceName, FieldId, GroupId, Id, InvalidId, MonitorId, PropertyId};
 pub use info::{Battery, BatteryLevel, ChargingState, Details, Part};
-pub use settings::{Category, Choice, SettingInfo, Unit, Value, ValueKind};
+pub use property::{Access, PropertyInfo};
+pub use value::{Choice, Unit, Value, ValueKind};

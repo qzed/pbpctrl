@@ -262,6 +262,16 @@ impl SettingId {
         )
     }
 
+    /// Whether the given model reports changes of this setting, e.g. made via
+    /// its controls, see [`Service::events`](crate::Service::events).
+    ///
+    /// Both models report the ANC mode when it is changed via the touch
+    /// controls. Changes made via write commands are not reported by the
+    /// AMIRON 300.
+    pub fn notifies(&self, _model: Model) -> bool {
+        matches!(self, Self::AncMode)
+    }
+
     /// ID of the command for reading this setting.
     pub fn read_command(&self) -> u8 {
         match self {

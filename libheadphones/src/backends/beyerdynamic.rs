@@ -13,9 +13,10 @@ use beyerdynamic::Transport;
 use crate::backend::{Connection, DeviceOps};
 use crate::description::{Description, Features, FormFactor, GroupInfo, Model};
 use crate::eq::{frequency_label, EqBand, EqBandInfo, EqualizerInfo};
-use crate::event::Event;
+use crate::change::Change;
 use crate::info::{Battery, BatteryLevel, Details, Part};
-use crate::settings::{Category, Choice, SettingInfo, Value, ValueKind};
+use crate::property::{Access, PropertyInfo};
+use crate::value::{Choice, Value, ValueKind};
 use crate::{Backend, Device, Driver, Error};
 
 
@@ -71,14 +72,14 @@ impl DeviceOps for Headphones {
             let model = self.service.model().await.map_err(error)?;
             let supported = self.service.supported_settings().await.map_err(error)?;
 
-            let settings: Vec<_> = supported.into_iter()
-                .map(|id| SettingInfo {
-                    id: crate::SettingId::from_static(id.name()),
+            let properties: Vec<_> = supported.into_iter()
+                .map(|id| PropertyInfo {
+                    id: crate::PropertyId::from_static(id.name()),
                     label: id.label().into(),
                     description: Some(id.description().into()),
-                    category: Category::Setting,
                     group: Some(crate::GroupId::from_static(id.group().name())),
                     kind: kind(id.values(model)),
+                    access: Access::SETTING.notify(id.notifies(model)),
                     disconnects: id.disconnects(model),
                     advanced: false,
                 })
@@ -104,17 +105,17 @@ impl DeviceOps for Headphones {
                         step: Some(beyerdynamic::eq::GAIN_STEP),
                         preview: model.can_preview_custom_eq(),
                     }),
-                    events: true,
+                    changes: true,
                 },
-                groups: groups(&settings),
-                settings,
+                groups: groups(&properties),
+                properties,
                 actions: Vec::new(),
                 monitors: Vec::new(),
             })
         }.boxed()
     }
 
-    fn get<'a>(&'a self, setting: &'a SettingInfo) -> BoxFuture<'a, Result<Value, Error>> {
+    fn get<'a>(&'a self, setting: &'a PropertyInfo) -> BoxFuture<'a, Result<Value, Error>> {
         async move {
             let id = setting_id(setting)?;
             let value = self.service.get(id).await.map_err(error)?;
@@ -123,7 +124,7 @@ impl DeviceOps for Headphones {
         }.boxed()
     }
 
-    fn set<'a>(&'a self, setting: &'a SettingInfo, value: Value) -> BoxFuture<'a, Result<(), Error>> {
+    fn set<'a>(&'a self, setting: &'a PropertyInfo, value: Value) -> BoxFuture<'a, Result<(), Error>> {
         async move {
             let id = setting_id(setting)?;
             let value = setting.kind.to_number(&value).ok_or(Error::InvalidValue)?;
@@ -202,7 +203,7 @@ impl DeviceOps for Headphones {
         }.boxed()
     }
 
-    fn events(&self, description: Arc<Description>) -> BoxFuture<'_, Result<BoxStream<'static, Event>, Error>> {
+    fn changes(&self, description: Arc<Description>) -> BoxFuture<'_, Result<BoxStream<'static, Change>, Error>> {
         async move {
             let events = self.service.events().await.map_err(error)?;
 
@@ -216,21 +217,21 @@ impl DeviceOps for Headphones {
                 let event = match event {
                     E::Battery(value) => {
                         battery = Some(value);
-                        Some(Event::Battery(convert_battery(value, remaining)))
+                        Some(Change::Battery(convert_battery(value, remaining)))
                     },
                     E::RemainingTime(value) => {
                         remaining = Some(value);
-                        battery.map(|battery| Event::Battery(convert_battery(battery, remaining)))
+                        battery.map(|battery| Change::Battery(convert_battery(battery, remaining)))
                     },
-                    E::Setting(value) => description.setting(&crate::SettingId::from_static(value.id().name())).and_then(|setting| {
+                    E::Setting(value) => description.property(&crate::PropertyId::from_static(value.id().name())).and_then(|setting| {
                         let value = setting.kind.from_number(value.to_number()).ok()?;
-                        Some(Event::Setting { id: setting.id.clone(), value })
+                        Some(Change::Property { id: setting.id.clone(), value: Some(value) })
                     }),
-                    E::AdaptiveAncLevel(level) => Some(Event::Other {
+                    E::AdaptiveAncLevel(level) => Some(Change::Other {
                         label: "Adaptive noise cancelling level".into(),
                         value: level.to_string(),
                     }),
-                    E::PlayStatus(status) => Some(Event::Other {
+                    E::PlayStatus(status) => Some(Change::Other {
                         label: "Playback".into(),
                         value: status.to_string(),
                     }),
@@ -288,12 +289,12 @@ fn optional<T>(result: Result<T, beyerdynamic::Error>) -> Result<Option<T>, Erro
     }
 }
 
-fn setting_id(setting: &SettingInfo) -> Result<SettingId, Error> {
-    setting.id.parse().map_err(|_| Error::UnknownSetting(setting.id.clone()))
+fn setting_id(setting: &PropertyInfo) -> Result<SettingId, Error> {
+    setting.id.parse().map_err(|_| Error::UnknownProperty(setting.id.clone()))
 }
 
 /// Groups used by the given settings, in the order of the vendor crate.
-fn groups(settings: &[SettingInfo]) -> Vec<GroupInfo> {
+fn groups(settings: &[PropertyInfo]) -> Vec<GroupInfo> {
     Group::ALL.iter()
         .filter(|group| settings.iter().any(|s| s.group.as_deref() == Some(group.name())))
         .map(|group| GroupInfo { id: crate::GroupId::from_static(group.name()), label: group.label().into(), description: None })
@@ -303,12 +304,12 @@ fn groups(settings: &[SettingInfo]) -> Vec<GroupInfo> {
 fn kind(values: Values) -> ValueKind {
     match values {
         Values::Bool => ValueKind::Bool,
-        Values::Range(range) => ValueKind::Int { min: (*range.start()).into(), max: (*range.end()).into(), unit: None },
+        Values::Range(range) => ValueKind::Int { min: Some((*range.start()).into()), max: Some((*range.end()).into()), unit: None },
         Values::List(values) => {
             let choices = values.iter()
                 .filter_map(|value| {
                     Some(Choice {
-                        id: u32::try_from(value.to_number()).ok()?,
+                        number: u32::try_from(value.to_number()).ok()?,
                         name: crate::ChoiceName::new(value.to_string()).ok()?,
                         label: value.label(),
                         description: value.description().map(Into::into),
@@ -344,7 +345,7 @@ mod test {
 
         for model in [Model::Amiron300, Model::Aventho300, Model::Unknown(0)] {
             for id in SettingId::ALL {
-                crate::SettingId::from_static(id.name());
+                crate::PropertyId::from_static(id.name());
 
                 // All values offered have valid names.
                 if let Values::List(values) = id.values(model) {

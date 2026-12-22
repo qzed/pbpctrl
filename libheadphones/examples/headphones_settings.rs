@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use headphones::{Category, Choice, Device, Registry, SettingId, ValueKind};
+use headphones::{Choice, Device, PropertyId, Registry, ValueKind};
 
 
 fn main() -> Result<()> {
@@ -51,31 +51,44 @@ async fn command(device: &Device, args: &[&str], force: bool) -> Result<()> {
             println!("described in {:.2?}", start.elapsed());
             println!();
 
-            for setting in &description.settings {
+            for setting in &description.properties {
                 let value = match device.get(&setting.id).await {
                     Ok(value) => setting.format(&value),
                     Err(err) => format!("error: {err}"),
                 };
 
                 let choices = |choices: &[Choice]| choices.iter()
-                    .map(|c| format!("{} ({})", c.name, c.id))
+                    .map(|c| format!("{} ({})", c.name, c.number))
                     .collect::<Vec<_>>()
                     .join(", ");
 
+                let bound = |b: Option<String>| b.unwrap_or_default();
+
                 let offered = match &setting.kind {
                     ValueKind::Bool => "on, off".to_string(),
-                    ValueKind::Int { min, max, .. } => format!("{min}..{max}"),
-                    ValueKind::Float { min, max, step: Some(step), .. } => format!("{min}..{max} by {step}"),
-                    ValueKind::Float { min, max, step: None, .. } => format!("{min}..{max}"),
+                    ValueKind::Int { min, max, .. } => {
+                        format!("{}..{}", bound(min.map(|v| v.to_string())), bound(max.map(|v| v.to_string())))
+                    },
+                    ValueKind::Float { min, max, step, .. } => {
+                        let step = step.map(|s| format!(" by {s}")).unwrap_or_default();
+                        format!("{}..{}{step}", bound(min.map(|v| v.to_string())), bound(max.map(|v| v.to_string())))
+                    },
                     ValueKind::Choice(c) => choices(c),
                     ValueKind::Flags { choices: c, min } => format!("at least {min} of: {}", choices(c)),
                     ValueKind::Text { min_bytes, max_bytes } => format!("text, {min_bytes}..{max_bytes} bytes"),
                 };
 
-                let state = setting.category == Category::State;
                 let group = setting.group.as_deref().unwrap_or_default();
 
-                let flags = [(state, "state"), (setting.advanced, "advanced"), (setting.disconnects, "disconnects")]
+                let flags = [
+                    (!setting.access.write, "read-only"),
+                    (!setting.access.read, "not readable"),
+                    (setting.access.notify, "notifies"),
+                    (setting.advanced, "advanced"),
+                    (setting.disconnects, "disconnects"),
+                ];
+
+                let flags = flags
                     .iter()
                     .filter(|(on, _)| *on)
                     .map(|(_, name)| *name)
@@ -87,8 +100,8 @@ async fn command(device: &Device, args: &[&str], force: bool) -> Result<()> {
             }
         },
         [id, value] => {
-            let id: &SettingId = &id.parse()?;
-            let setting = device.setting(id).await?;
+            let id: &PropertyId = &id.parse()?;
+            let setting = device.property(id).await?;
             let value = setting.parse(value)?;
 
             println!("before: {}", setting.format(&device.get(id).await?));

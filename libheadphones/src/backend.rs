@@ -12,9 +12,10 @@ use tokio_util::sync::CancellationToken;
 use crate::action::{ActionInfo, MonitorInfo, Record};
 use crate::description::Description;
 use crate::eq::EqBand;
-use crate::event::Event;
+use crate::change::Change;
 use crate::info::{Battery, Details};
-use crate::settings::{SettingInfo, Value};
+use crate::property::PropertyInfo;
+use crate::value::Value;
 use crate::{Device, Error};
 
 
@@ -60,17 +61,18 @@ pub trait DeviceOps: Send + Sync {
     /// The service of the vendor crate, see [`Device::vendor`].
     fn vendor(&self) -> &dyn Any;
 
-    /// What the device is and which settings it has, see
+    /// What the device is and which properties it has, see
     /// [`Device::describe`]. Only called once per connection.
     fn describe(&self) -> BoxFuture<'_, Result<Description, Error>>;
 
-    /// Read a setting from the description.
-    fn get<'a>(&'a self, setting: &'a SettingInfo) -> BoxFuture<'a, Result<Value, Error>>;
+    /// Read a property of the description. Only called for readable
+    /// properties.
+    fn get<'a>(&'a self, property: &'a PropertyInfo) -> BoxFuture<'a, Result<Value, Error>>;
 
-    /// Change a setting from the description. The value is not necessarily
+    /// Change a setting of the description. The value is not necessarily
     /// offered, see [`Device::set_unchecked`], but must be rejected if it
     /// does not have the right type or cannot be sent to the device.
-    fn set<'a>(&'a self, setting: &'a SettingInfo, value: Value) -> BoxFuture<'a, Result<(), Error>>;
+    fn set<'a>(&'a self, property: &'a PropertyInfo, value: Value) -> BoxFuture<'a, Result<(), Error>>;
 
     /// Battery levels, see [`Device::battery`]. Must be implemented if the
     /// description lists this feature.
@@ -102,10 +104,10 @@ pub trait DeviceOps: Send + Sync {
         Box::pin(async { Err(Error::Unsupported) })
     }
 
-    /// Changes reported by the device, see [`Device::events`]. Setting
-    /// changes are reported for the settings of the description, with values
-    /// of their kind.
-    fn events(&self, _description: Arc<Description>) -> BoxFuture<'_, Result<BoxStream<'static, Event>, Error>> {
+    /// Changes reported by the device, see [`Device::changes`]. Property
+    /// changes are reported for the properties of the description, with
+    /// values of their kind.
+    fn changes(&self, _description: Arc<Description>) -> BoxFuture<'_, Result<BoxStream<'static, Change>, Error>> {
         Box::pin(async { Err(Error::Unsupported) })
     }
 

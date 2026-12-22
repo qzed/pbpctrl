@@ -12,10 +12,11 @@ use crate::action::{check_params, Record};
 use crate::backend::{DeviceOps, RecordStream};
 use crate::description::Description;
 use crate::eq::EqBand;
-use crate::event::Event;
+use crate::change::Change;
 use crate::info::{Battery, Details};
-use crate::settings::{Category, SettingInfo, Value};
-use crate::{ActionId, Error, MonitorId, SettingId};
+use crate::property::PropertyInfo;
+use crate::value::Value;
+use crate::{ActionId, Error, MonitorId, PropertyId};
 
 
 /// A connected device. Cheap to clone, all clones access the same
@@ -56,7 +57,7 @@ impl Device {
         self.inner.ops.vendor()
     }
 
-    /// What the device is and which settings it has. Determined once, which
+    /// What the device is and which properties it has. Determined once, which
     /// may take a moment, e.g. to check which settings the device supports.
     pub async fn describe(&self) -> Result<Arc<Description>, Error> {
         let description = self.inner.description
@@ -66,31 +67,37 @@ impl Device {
         Ok(description.clone())
     }
 
-    /// Description of the setting or state with the given ID.
-    pub async fn setting(&self, id: &SettingId) -> Result<SettingInfo, Error> {
-        self.describe().await?
-            .setting(id)
-            .cloned()
-            .ok_or_else(|| Error::UnknownSetting(id.clone()))
+    /// Description of the property with the given ID.
+    pub async fn property(&self, id: &PropertyId) -> Result<PropertyInfo, Error> {
+        let description = self.describe().await?;
+        property(&description, id).cloned()
     }
 
-    /// Read a setting or state.
-    pub async fn get(&self, id: &SettingId) -> Result<Value, Error> {
-        let setting = self.setting(id).await?;
-        self.inner.ops.get(&setting).await
+    /// Read a property. Fails with [`Error::NotReadable`] if its changes are
+    /// only reported, see [`Access::read`](crate::Access::read).
+    pub async fn get(&self, id: &PropertyId) -> Result<Value, Error> {
+        let description = self.describe().await?;
+        let property = property(&description, id)?;
+
+        if !property.access.read {
+            return Err(Error::NotReadable(property.id.clone()));
+        }
+
+        self.inner.ops.get(property).await
     }
 
     /// Change a setting. Only accepts the values offered by the vendor, see
-    /// [`SettingInfo::kind`]. Fails with [`Error::InvalidValue`] otherwise,
+    /// [`PropertyInfo::kind`]. Fails with [`Error::InvalidValue`] otherwise,
     /// and with [`Error::ReadOnly`] for states.
-    pub async fn set(&self, id: &SettingId, value: Value) -> Result<(), Error> {
-        let setting = self.writable(id).await?;
+    pub async fn set(&self, id: &PropertyId, value: Value) -> Result<(), Error> {
+        let description = self.describe().await?;
+        let property = writable(&description, id)?;
 
-        if !setting.kind.contains(&value) {
+        if !property.kind.contains(&value) {
             return Err(Error::InvalidValue);
         }
 
-        self.inner.ops.set(&setting, value).await
+        self.inner.ops.set(property, value).await
     }
 
     /// Current battery levels. Fails with [`Error::Unsupported`] if the
@@ -153,22 +160,24 @@ impl Device {
         }
     }
 
-    /// Changes reported by the device, e.g. setting changes and battery
-    /// levels. Ends when the device stops reporting, usually because the
-    /// connection has been lost: the [`Driver`](crate::Driver) then tells
-    /// why. Each call creates a separate stream.
-    pub async fn events(&self) -> Result<BoxStream<'static, Event>, Error> {
+    /// Changes reported by the device, e.g. of properties with
+    /// [`Access::notify`](crate::Access::notify) and battery levels. Ends
+    /// when the device stops reporting, usually because the connection has
+    /// been lost: the [`Driver`](crate::Driver) then tells why. Each call
+    /// creates a separate stream.
+    pub async fn changes(&self) -> Result<BoxStream<'static, Change>, Error> {
         let description = self.describe().await?;
-        self.inner.ops.events(description).await
+        self.inner.ops.changes(description).await
     }
 
     /// Change a setting to a value that is not necessarily offered by the
     /// vendor, e.g. a level the app does not offer. The value must still
     /// have the right type, and the vendor crate may still reject it. States
     /// cannot be changed this way either.
-    pub async fn set_unchecked(&self, id: &SettingId, value: Value) -> Result<(), Error> {
-        let setting = self.writable(id).await?;
-        self.inner.ops.set(&setting, value).await
+    pub async fn set_unchecked(&self, id: &PropertyId, value: Value) -> Result<(), Error> {
+        let description = self.describe().await?;
+        let property = writable(&description, id)?;
+        self.inner.ops.set(property, value).await
     }
 
     /// Run an action, e.g. skip to the next track or test the fit of the
@@ -202,15 +211,22 @@ impl Device {
 
         self.inner.ops.monitor(monitor, params, stop).await
     }
+}
 
-    /// Description of the setting with the given ID, if it can be changed.
-    async fn writable(&self, id: &SettingId) -> Result<SettingInfo, Error> {
-        let setting = self.setting(id).await?;
 
-        match setting.category {
-            Category::Setting => Ok(setting),
-            Category::State => Err(Error::ReadOnly(setting.id)),
-        }
+/// The property with the given ID.
+fn property<'a>(description: &'a Description, id: &PropertyId) -> Result<&'a PropertyInfo, Error> {
+    description.property(id).ok_or_else(|| Error::UnknownProperty(id.clone()))
+}
+
+/// The property with the given ID, if it can be changed.
+fn writable<'a>(description: &'a Description, id: &PropertyId) -> Result<&'a PropertyInfo, Error> {
+    let property = property(description, id)?;
+
+    if property.access.write {
+        Ok(property)
+    } else {
+        Err(Error::ReadOnly(property.id.clone()))
     }
 }
 

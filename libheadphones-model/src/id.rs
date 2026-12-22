@@ -1,7 +1,7 @@
 //! Stable identifiers of settings, states, actions, monitors, fields, groups,
 //! and choices.
 //!
-//! Each kind has its own type, e.g. [`SettingId`] and [`ActionId`], so that
+//! Each kind has its own type, e.g. [`PropertyId`] and [`ActionId`], so that
 //! they cannot be mixed up. All of them follow the rules of [`Id`].
 
 use std::borrow::{Borrow, Cow};
@@ -254,10 +254,9 @@ macro_rules! id_type {
 }
 
 id_type! {
-    /// Identifier of a setting or state, e.g. `anc-mode`. Settings and
-    /// states share their identifiers, see
-    /// [`SettingInfo`](crate::SettingInfo).
-    SettingId
+    /// Identifier of a property, i.e. a setting or state, e.g. `anc-mode`,
+    /// see [`PropertyInfo`](crate::PropertyInfo).
+    PropertyId
 }
 
 id_type! {
@@ -322,7 +321,7 @@ mod test {
 
     #[test]
     fn test_kinds() {
-        let setting = SettingId::from_static("mono");
+        let setting = PropertyId::from_static("mono");
         assert_eq!(setting, "mono");
         assert_eq!(setting.to_string(), "mono");
         assert_eq!(Id::from(setting), Id::from_static("mono"));

@@ -115,6 +115,14 @@ impl StateId {
         }
     }
 
+    /// Whether changes of this state are reported, see
+    /// [`Service::events`](crate::Service::events). The placement of the buds
+    /// and the low latency mode are part of the runtime information the buds
+    /// send, other states have to be read again.
+    pub fn notifies(&self) -> bool {
+        matches!(self, Self::LeftInCase | Self::RightInCase | Self::LowLatency)
+    }
+
     /// Group this state belongs to.
     pub fn group(&self) -> Group {
         match self {

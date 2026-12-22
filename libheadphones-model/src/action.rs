@@ -6,10 +6,10 @@
 //! without knowing what they are.
 //!
 //! Both can be stopped with a
-//! [`CancellationToken`](tokio_util::sync::CancellationToken). They then restore the
+//! `CancellationToken`. They then restore the
 //! normal operation of the device, e.g. end a test, before they finish.
 
-use crate::settings::{Value, ValueKind};
+use crate::value::{Value, ValueKind};
 use crate::{ActionId, Error, FieldId, GroupId, MonitorId};
 
 
@@ -32,7 +32,7 @@ pub struct ActionInfo {
     /// [`Description::groups`](crate::Description::groups).
     pub group: Option<GroupId>,
 
-    /// Parameters, see [`Device::run`](crate::Device::run).
+    /// Parameters, see `Device::run`.
     pub params: Vec<FieldInfo>,
 
     /// Fields of the result. Empty if there is none.
@@ -71,7 +71,7 @@ pub struct MonitorInfo {
     /// [`Description::groups`](crate::Description::groups).
     pub group: Option<GroupId>,
 
-    /// Parameters, see [`Device::monitor`](crate::Device::monitor).
+    /// Parameters, see `Device::monitor`.
     pub params: Vec<FieldInfo>,
 
     /// Fields of the reported records.

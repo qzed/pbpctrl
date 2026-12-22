@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::{ActionId, FieldId, MonitorId, SettingId};
+use crate::{ActionId, FieldId, MonitorId, PropertyId};
 
 
 /// Error when accessing a device.
@@ -13,11 +13,15 @@ pub enum Error {
     /// supports the device.
     Unsupported,
 
-    /// The device does not have a setting with the given ID.
-    UnknownSetting(SettingId),
+    /// The device does not have a property with the given ID.
+    UnknownProperty(PropertyId),
 
-    /// The setting with the given ID is a state, which can only be read.
-    ReadOnly(SettingId),
+    /// The property with the given ID cannot be changed.
+    ReadOnly(PropertyId),
+
+    /// The property with the given ID cannot be read, its changes are only
+    /// reported.
+    NotReadable(PropertyId),
 
     /// The device does not have an action with the given ID.
     UnknownAction(ActionId),
@@ -61,8 +65,9 @@ impl fmt::Display for Error {
         match self {
             Self::Bluetooth(err) => write!(f, "{err}"),
             Self::Unsupported => write!(f, "not supported by the device"),
-            Self::UnknownSetting(id) => write!(f, "the device has no setting '{id}'"),
+            Self::UnknownProperty(id) => write!(f, "the device has no setting or state '{id}'"),
             Self::ReadOnly(id) => write!(f, "'{id}' is reported by the device and cannot be changed"),
+            Self::NotReadable(id) => write!(f, "'{id}' cannot be read, its changes are only reported"),
             Self::UnknownAction(id) => write!(f, "the device has no action '{id}'"),
             Self::UnknownMonitor(id) => write!(f, "the device has nothing to monitor named '{id}'"),
             Self::InvalidParam(id) => write!(f, "parameter '{id}' is unknown, missing, or has an invalid value"),
@@ -79,8 +84,9 @@ impl std::error::Error for Error {
         match self {
             Self::Bluetooth(err) => Some(err.as_ref()),
             Self::Unsupported
-            | Self::UnknownSetting(_)
+            | Self::UnknownProperty(_)
             | Self::ReadOnly(_)
+            | Self::NotReadable(_)
             | Self::UnknownAction(_)
             | Self::UnknownMonitor(_)
             | Self::InvalidParam(_)
