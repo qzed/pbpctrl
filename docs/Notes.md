@@ -230,6 +230,13 @@ Other commands, e.g. reading the battery level, do not interfere with the switch
 After writing the mode, assume that it has been applied and do not read it back immediately.
 The app also never reads the mode after writing it.
 
+### ANC and Transparency Levels
+
+Higher levels are stronger: At ANC level 5, the buds cancel more noise than at 0, with more audible hiss, and at transparency level 5 more ambient sound passes through than at 0.
+The buds only accept a level while the corresponding mode is active, i.e. the ANC level in ANC mode (tested with adaptive ANC disabled), and the transparency level in transparency mode.
+Otherwise, they acknowledge the write but keep the previous level.
+Like the mode, a new level takes a moment to apply: Reading it right after writing it returns the previous level, but unlike for the mode, this does not cancel the change.
+
 ### Custom EQ
 
 The custom EQ is not set via the commands above, but via RACE.
