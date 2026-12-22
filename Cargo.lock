@@ -12,6 +12,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "airoha"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "alsa"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -114,6 +123,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 name = "beyerdynamic"
 version = "0.1.0"
 dependencies = [
+ "airoha",
  "anyhow",
  "bytes",
  "futures",
