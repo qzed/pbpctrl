@@ -7,7 +7,7 @@
 use headphones_model as generic;
 use headphones_model::{
     Access, ActionInfo, Change, Choice, ChoiceName, Description, EqBandInfo, EqualizerInfo, Features, FieldInfo, FormFactor,
-    GroupId, GroupInfo, Part, PropertyId, PropertyInfo, Record, Value, ValueKind, known,
+    Condition, GroupId, GroupInfo, Part, PropertyId, PropertyInfo, Record, Value, ValueKind, known,
 };
 
 use num_enum::FromPrimitive;
@@ -552,16 +552,17 @@ impl SettingId {
         PropertyInfo {
             id: self.id(),
             label: self.label().into(),
-            description: Some(match self.required_mode(model) {
-                Some(mode) => format!("{} Only applied in {} mode.", self.description(), mode_label(mode)),
-                None => self.description().into(),
-            }),
+            description: Some(self.description().into()),
             group: Some(self.group().id()),
             kind: self.kind(model),
             access: Access::SETTING.notify(self.notifies(model)),
             disconnects: self.disconnects(model),
             advanced: false,
-            writable_when: None,
+            writable_when: self.required_mode(model).map(|mode| Condition {
+                property: SettingId::AncMode.id(),
+                values: vec![SettingValue::AncMode(mode).to_value()],
+                reason: format!("Only applied in {} mode.", mode_label(mode)),
+            }),
         }
     }
 
@@ -821,6 +822,21 @@ mod test {
         let name = Property::Name.info(Model::Amiron300);
         assert!(name.disconnects);
         assert!(!name.kind.contains(&Value::Text("x".repeat(31))));
+
+        // The levels of the AMIRON 300 can only be changed in their mode, and
+        // the mode they depend on is offered.
+        let level = SettingId::AncLevel.info(Model::Amiron300);
+        let condition = level.writable_when.as_ref().unwrap();
+        assert_eq!(condition.property, PropertyId::from_static("anc-mode"));
+        assert_eq!(condition.reason, "Only applied in noise cancelling mode.");
+        let mode = SettingId::AncMode.info(Model::Amiron300);
+        assert!(condition.values.iter().all(|v| mode.kind.accepts(v)));
+        assert_eq!(level.blocked_by(|_| Some(SettingValue::AncMode(AncMode::Anc).to_value())), None);
+        assert!(level.blocked_by(|_| Some(SettingValue::AncMode(AncMode::Off).to_value())).is_some());
+
+        let transparency = SettingId::TransparencyLevel.info(Model::Amiron300);
+        assert_eq!(transparency.writable_when.unwrap().reason, "Only applied in transparency mode.");
+        assert_eq!(SettingId::AncLevel.info(Model::Aventho300).writable_when, None);
 
         // The AVENTHO 300 only reports the play status.
         let play_status = Property::PlayStatus.info(Model::Aventho300);
