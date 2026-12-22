@@ -40,7 +40,7 @@ async fn listen(device: &Device) -> Result<()> {
     println!("listening");
 
     while let Some(change) = changes.next().await {
-        match change {
+        match change? {
             Change::Property { id, value: Some(value) } => {
                 let value = description.property(&id).map(|p| p.format(&value)).unwrap_or_default();
                 println!("{id} = {value}");
@@ -56,6 +56,5 @@ async fn listen(device: &Device) -> Result<()> {
         }
     }
 
-    println!("the device stopped reporting changes");
     Ok(())
 }

@@ -72,7 +72,7 @@ impl Registry {
     /// Find the backend for a specific device.
     pub async fn find(&self, device: rfcomm::Device) -> Result<Found, Error> {
         let info = device.info().await.map_err(Error::bluetooth)?;
-        let backend = self.probe(&info).ok_or(Error::Unsupported)?;
+        let backend = self.probe(&info).ok_or(Error::NoBackend)?;
 
         Ok(Found { device, info, backend })
     }

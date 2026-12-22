@@ -3,14 +3,25 @@ use std::fmt;
 use crate::{ActionId, FieldId, MonitorId, PropertyId};
 
 
+/// Underlying error, e.g. of a vendor crate.
+pub type Source = Box<dyn std::error::Error + Send + Sync>;
+
+
 /// Error when accessing a device.
+///
+/// Vendor crates classify their errors, so that frontends can react to
+/// them without knowing the vendor, e.g. connect again after
+/// [`Error::ConnectionLost`].
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// Bluetooth error, e.g. when connecting.
-    Bluetooth(Box<dyn std::error::Error + Send + Sync>),
+    Bluetooth(Source),
 
-    /// The device does not support the device or operation, or no backend
-    /// supports the device.
+    /// No backend supports the device.
+    NoBackend,
+
+    /// The device does not support the operation.
     Unsupported,
 
     /// The device does not have a property with the given ID.
@@ -44,8 +55,18 @@ pub enum Error {
     /// closed case.
     Unavailable,
 
-    /// Error of the vendor crate.
-    Backend(Box<dyn std::error::Error + Send + Sync>),
+    /// The connection to the device has been lost, e.g. because it has been
+    /// turned off or restarts. The device needs to be connected again.
+    ConnectionLost(Option<Source>),
+
+    /// The device did not respond in time. The connection may still work.
+    NoResponse,
+
+    /// The device rejected the request.
+    Rejected(Option<Source>),
+
+    /// Other error of the vendor crate, e.g. an unexpected response.
+    Backend(Source),
 }
 
 impl Error {
@@ -54,9 +75,25 @@ impl Error {
         Self::Bluetooth(Box::new(err))
     }
 
-    /// Wrap an error of a vendor crate.
+    /// Wrap an error of a vendor crate that the connection has been lost.
+    pub fn connection_lost(err: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::ConnectionLost(Some(Box::new(err)))
+    }
+
+    /// Wrap an error of a vendor crate that the device rejected the request.
+    pub fn rejected(err: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Rejected(Some(Box::new(err)))
+    }
+
+    /// Wrap another error of a vendor crate.
     pub fn backend(err: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self::Backend(Box::new(err))
+    }
+
+    /// Whether the connection has been lost, after which the device needs to
+    /// be connected again.
+    pub fn is_connection_lost(&self) -> bool {
+        matches!(self, Self::ConnectionLost(_))
     }
 }
 
@@ -64,6 +101,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Bluetooth(err) => write!(f, "{err}"),
+            Self::NoBackend => write!(f, "the device is not supported"),
             Self::Unsupported => write!(f, "not supported by the device"),
             Self::UnknownProperty(id) => write!(f, "the device has no setting or state '{id}'"),
             Self::ReadOnly(id) => write!(f, "'{id}' is reported by the device and cannot be changed"),
@@ -74,6 +112,10 @@ impl fmt::Display for Error {
             Self::Cancelled => write!(f, "cancelled"),
             Self::InvalidValue => write!(f, "invalid value"),
             Self::Unavailable => write!(f, "not available right now"),
+            Self::ConnectionLost(_) => write!(f, "the connection to the device has been lost"),
+            Self::NoResponse => write!(f, "the device did not respond in time"),
+            Self::Rejected(Some(err)) => write!(f, "{err}"),
+            Self::Rejected(None) => write!(f, "the device rejected the request"),
             Self::Backend(err) => write!(f, "{err}"),
         }
     }
@@ -82,18 +124,10 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Bluetooth(err) => Some(err.as_ref()),
-            Self::Unsupported
-            | Self::UnknownProperty(_)
-            | Self::ReadOnly(_)
-            | Self::NotReadable(_)
-            | Self::UnknownAction(_)
-            | Self::UnknownMonitor(_)
-            | Self::InvalidParam(_)
-            | Self::Cancelled
-            | Self::InvalidValue
-            | Self::Unavailable => None,
-            Self::Backend(err) => Some(err.as_ref()),
+            // Shown as this error, see above.
+            Self::Bluetooth(err) | Self::Backend(err) | Self::Rejected(Some(err)) => err.source(),
+            Self::ConnectionLost(Some(err)) => Some(err.as_ref()),
+            _ => None,
         }
     }
 }

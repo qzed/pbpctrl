@@ -11,6 +11,7 @@ use headphones_model::{
     Unit, Value, ValueKind, known,
 };
 
+use maestro::pwrpc::Status;
 use maestro::service::settings::{self as raw, AncState, RegularActionTarget};
 use num_enum::FromPrimitive;
 
@@ -113,6 +114,28 @@ impl Service {
         }
 
         Ok(details)
+    }
+}
+
+
+/// Errors classified for frontends, e.g. whether the connection has been
+/// lost, see [`Error::is_connection_lost`].
+impl From<Error> for generic::Error {
+    fn from(err: Error) -> Self {
+        match err {
+            Error::Unsupported => Self::Unsupported,
+            Error::Unavailable | Error::NoChannel(_) => Self::Unavailable,
+            Error::InvalidValue => Self::InvalidValue,
+            Error::Cancelled => Self::Cancelled,
+            Error::NoResponse => Self::NoResponse,
+            Error::Rpc(ref rpc) => match rpc.code() {
+                _ if err.is_connection_lost() => Self::connection_lost(err),
+                Status::DeadlineExceeded => Self::NoResponse,
+                Status::Cancelled | Status::Internal | Status::DataLoss | Status::Ok => Self::backend(err),
+                _ => Self::rejected(err),
+            },
+            Error::NoData => Self::backend(err),
+        }
     }
 }
 

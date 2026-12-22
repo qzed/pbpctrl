@@ -30,6 +30,9 @@ pub type Connection = (Device, Driver);
 /// Records reported by a monitor, see [`Device::monitor`].
 pub type RecordStream = BoxStream<'static, Result<Record, Error>>;
 
+/// Changes reported by a device, see [`Device::changes`].
+pub type ChangeStream = BoxStream<'static, Result<Change, Error>>;
+
 /// Support for the devices of a vendor.
 ///
 /// Backends are registered in a [`Registry`](crate::Registry), which asks
@@ -106,8 +109,9 @@ pub trait DeviceOps: Send + Sync {
 
     /// Changes reported by the device, see [`Device::changes`]. Property
     /// changes are reported for the properties of the description, with
-    /// values of their kind.
-    fn changes(&self, _description: Arc<Description>) -> BoxFuture<'_, Result<BoxStream<'static, Change>, Error>> {
+    /// values of their kind. Ends with an error when the device stops
+    /// reporting.
+    fn changes(&self, _description: Arc<Description>) -> BoxFuture<'_, Result<ChangeStream, Error>> {
         Box::pin(async { Err(Error::Unsupported) })
     }
 

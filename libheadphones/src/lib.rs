@@ -20,7 +20,7 @@ pub mod registry;
 pub use headphones_model::{action, change, description, eq, id, info, property, value};
 pub use headphones_model::*;
 
-pub use backend::{Backend, Connection, DeviceOps, Driver, RecordStream};
+pub use backend::{Backend, ChangeStream, Connection, DeviceOps, Driver, RecordStream};
 pub use device::Device;
 pub use registry::{Found, Registry};
 pub use tokio_util::sync::CancellationToken;

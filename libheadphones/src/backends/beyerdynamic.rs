@@ -7,14 +7,13 @@ use std::any::Any;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
 
 use beyerdynamic::generic::Changes;
 use beyerdynamic::settings::SettingId;
 use beyerdynamic::Transport;
 
-use crate::backend::{Connection, DeviceOps};
+use crate::backend::{ChangeStream, Connection, DeviceOps};
 use crate::change::Change;
 use crate::description::Description;
 use crate::eq::{frequency_label, EqBand};
@@ -54,7 +53,7 @@ impl Backend for Beyerdynamic {
             let (mut client, service) = beyerdynamic::connect(stream, transport);
 
             let driver: Driver = Box::pin(async move {
-                client.run().await.map_err(Error::backend)
+                client.run().await.map_err(|err| beyerdynamic::Error::Gaia(err).into())
             });
 
             Ok((Device::new(self.id(), Headphones { service }), driver))
@@ -73,14 +72,14 @@ impl DeviceOps for Headphones {
 
     fn describe(&self) -> BoxFuture<'_, Result<Description, Error>> {
         async move {
-            self.service.describe().await.map_err(error)
+            self.service.describe().await.map_err(Error::from)
         }.boxed()
     }
 
     fn get<'a>(&'a self, property: &'a PropertyInfo) -> BoxFuture<'a, Result<Value, Error>> {
         async move {
             let id = setting_id(property)?;
-            let value = self.service.get(id).await.map_err(error)?;
+            let value = self.service.get(id).await.map_err(Error::from)?;
 
             Ok(value.to_value())
         }.boxed()
@@ -91,25 +90,25 @@ impl DeviceOps for Headphones {
             let id = setting_id(property)?;
             let value = id.from_value(&value).map_err(|_| Error::InvalidValue)?;
 
-            self.service.set(value).await.map_err(error)
+            self.service.set(value).await.map_err(Error::from)
         }.boxed()
     }
 
     fn battery(&self) -> BoxFuture<'_, Result<Battery, Error>> {
         async move {
-            self.service.battery_levels().await.map_err(error)
+            self.service.battery_levels().await.map_err(Error::from)
         }.boxed()
     }
 
     fn details(&self) -> BoxFuture<'_, Result<Details, Error>> {
         async move {
-            self.service.details().await.map_err(error)
+            self.service.details().await.map_err(Error::from)
         }.boxed()
     }
 
     fn equalizer(&self) -> BoxFuture<'_, Result<Vec<EqBand>, Error>> {
         async move {
-            let bands = self.service.custom_eq().await.map_err(error)?;
+            let bands = self.service.custom_eq().await.map_err(Error::from)?;
 
             let bands = bands.into_iter()
                 .map(|band| EqBand {
@@ -125,29 +124,32 @@ impl DeviceOps for Headphones {
 
     fn set_equalizer<'a>(&'a self, gains: &'a [f32]) -> BoxFuture<'a, Result<(), Error>> {
         async move {
-            self.service.set_custom_eq(gains).await.map_err(error)
+            self.service.set_custom_eq(gains).await.map_err(Error::from)
         }.boxed()
     }
 
     fn preview_equalizer<'a>(&'a self, gains: &'a [f32]) -> BoxFuture<'a, Result<(), Error>> {
         async move {
-            self.service.preview_custom_eq(gains).await.map_err(error)
+            self.service.preview_custom_eq(gains).await.map_err(Error::from)
         }.boxed()
     }
 
-    fn changes(&self, description: Arc<Description>) -> BoxFuture<'_, Result<BoxStream<'static, Change>, Error>> {
+    fn changes(&self, description: Arc<Description>) -> BoxFuture<'_, Result<ChangeStream, Error>> {
         async move {
-            let events = self.service.events().await.map_err(error)?;
+            let events = self.service.events().await?;
             let mut changes = Changes::new();
 
-            let changes = events.filter_map(move |event| {
-                let change = changes.convert(event).filter(|change| match change {
-                    Change::Property { id, .. } => description.property(id).is_some(),
-                    _ => true,
-                });
+            let changes = events
+                .filter_map(move |event| {
+                    let change = changes.convert(event).filter(|change| match change {
+                        Change::Property { id, .. } => description.property(id).is_some(),
+                        _ => true,
+                    });
 
-                std::future::ready(change)
-            });
+                    std::future::ready(change.map(Ok))
+                })
+                // Events end when the connection is closed.
+                .chain(futures::stream::once(async { Err(Error::ConnectionLost(None)) }));
 
             Ok(changes.boxed())
         }.boxed()
@@ -158,10 +160,3 @@ fn setting_id(property: &PropertyInfo) -> Result<SettingId, Error> {
     property.id.parse().map_err(|_| Error::UnknownProperty(property.id.clone()))
 }
 
-fn error(err: beyerdynamic::Error) -> Error {
-    match err {
-        beyerdynamic::Error::Unsupported => Error::Unsupported,
-        beyerdynamic::Error::InvalidValue => Error::InvalidValue,
-        err => Error::backend(err),
-    }
-}

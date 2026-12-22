@@ -112,6 +112,45 @@ fn optional<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
 }
 
 
+/// Errors classified for frontends, e.g. whether the connection has been
+/// lost.
+impl From<Error> for generic::Error {
+    fn from(err: Error) -> Self {
+        use airoha::race::Error as R;
+
+        enum Class {
+            Lost,
+            NoResponse,
+            Rejected,
+            Other,
+        }
+
+        let class = match &err {
+            Error::Unsupported => return Self::Unsupported,
+            Error::InvalidValue => return Self::InvalidValue,
+            Error::Peq(airoha::peq::Error::NoPartner) => return Self::Unavailable,
+            Error::Gaia(gaia::Error::Disconnected | gaia::Error::Aborted | gaia::Error::Io(_)) => Class::Lost,
+            Error::Gaia(gaia::Error::Timeout) => Class::NoResponse,
+            Error::Gaia(gaia::Error::Rejected(_)) => Class::Rejected,
+            Error::Race(race) | Error::Peq(airoha::peq::Error::Race(race)) => match race {
+                R::Disconnected => Class::Lost,
+                R::Timeout => Class::NoResponse,
+                R::Status { .. } => Class::Rejected,
+                R::InvalidResponse { .. } | R::InvalidRequest => Class::Other,
+            },
+            Error::InvalidPayload { .. } | Error::Peq(_) => Class::Other,
+        };
+
+        match class {
+            Class::Lost => Self::connection_lost(err),
+            Class::NoResponse => Self::NoResponse,
+            Class::Rejected => Self::rejected(err),
+            Class::Other => Self::backend(err),
+        }
+    }
+}
+
+
 impl Group {
     /// ID of this group, one of the well-known groups.
     pub fn id(&self) -> GroupId {
@@ -397,6 +436,18 @@ mod test {
         assert_eq!(SettingId::Ldac.from_value(&Value::Int(1)), Err(InvalidValue));
         assert_eq!(SettingId::AncLevel.from_value(&Value::Int(-1)), Err(InvalidValue));
         assert_eq!(SettingId::AncMode.from_value(&Value::Choice(256)), Err(InvalidValue));
+    }
+
+    #[test]
+    fn test_errors() {
+        let lost = generic::Error::from(Error::Gaia(gaia::Error::Disconnected));
+        assert!(lost.is_connection_lost());
+
+        let timeout = generic::Error::from(Error::Race(airoha::race::Error::Timeout));
+        assert!(matches!(timeout, generic::Error::NoResponse));
+
+        let rejected = generic::Error::from(Error::Race(airoha::race::Error::Status { command: 1, status: 2 }));
+        assert!(matches!(rejected, generic::Error::Rejected(Some(_))));
     }
 
     #[test]

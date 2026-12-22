@@ -7,7 +7,6 @@ use std::any::Any;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
 
 use googlepixel::extras::{ActionId, MonitorId};
@@ -18,7 +17,8 @@ use googlepixel::states::StateId;
 use tokio_util::sync::CancellationToken;
 
 use crate::action::{ActionInfo, MonitorInfo, Record};
-use crate::backend::{Connection, DeviceOps, RecordStream};
+use crate::backend::{ChangeStream, Connection, DeviceOps, RecordStream};
+use crate::backends::until_error;
 use crate::change::Change;
 use crate::description::Description;
 use crate::eq::EqBand;
@@ -52,11 +52,10 @@ impl Backend for GooglePixel {
     ) -> BoxFuture<'a, Result<Connection, Error>> {
         async move {
             let stream = device.connect(googlepixel::UUID).await.map_err(Error::bluetooth)?;
-            let (mut client, service) = googlepixel::connect(stream).await
-                .map_err(Error::backend)?;
+            let (mut client, service) = googlepixel::connect(stream).await?;
 
             let driver: Driver = Box::pin(async move {
-                client.run().await.map_err(Error::backend)
+                client.run().await.map_err(|err| googlepixel::Error::Rpc(err).into())
             });
 
             Ok((Device::new(self.id(), PixelBuds { service }), driver))
@@ -75,19 +74,19 @@ impl DeviceOps for PixelBuds {
 
     fn describe(&self) -> BoxFuture<'_, Result<Description, Error>> {
         async move {
-            self.service.describe().await.map_err(error)
+            self.service.describe().await.map_err(Error::from)
         }.boxed()
     }
 
     fn get<'a>(&'a self, property: &'a PropertyInfo) -> BoxFuture<'a, Result<Value, Error>> {
         async move {
             if let Ok(id) = property.id.parse::<StateId>() {
-                let value = self.service.state(id).await.map_err(error)?;
+                let value = self.service.state(id).await.map_err(Error::from)?;
                 return Ok(value.to_value());
             }
 
             let id = setting_id(property)?;
-            let value = self.service.get(id).await.map_err(error)?;
+            let value = self.service.get(id).await.map_err(Error::from)?;
 
             Ok(value.to_value())
         }.boxed()
@@ -98,26 +97,26 @@ impl DeviceOps for PixelBuds {
             let id = setting_id(property)?;
             let value = id.from_value(&value).map_err(|_| Error::InvalidValue)?;
 
-            self.service.set(value).await.map_err(error)
+            self.service.set(value).await.map_err(Error::from)
         }.boxed()
     }
 
     fn battery(&self) -> BoxFuture<'_, Result<Battery, Error>> {
         async move {
-            let battery = self.service.battery().await.map_err(error)?;
+            let battery = self.service.battery().await.map_err(Error::from)?;
             Ok(battery.into())
         }.boxed()
     }
 
     fn details(&self) -> BoxFuture<'_, Result<Details, Error>> {
         async move {
-            self.service.details().await.map_err(error)
+            self.service.details().await.map_err(Error::from)
         }.boxed()
     }
 
     fn equalizer(&self) -> BoxFuture<'_, Result<Vec<EqBand>, Error>> {
         async move {
-            let bands = self.service.custom_eq().await.map_err(error)?;
+            let bands = self.service.custom_eq().await.map_err(Error::from)?;
 
             let bands = bands.into_iter()
                 .map(|band| EqBand { label: band.name.into(), frequency: None, gain: band.gain })
@@ -129,7 +128,7 @@ impl DeviceOps for PixelBuds {
 
     fn set_equalizer<'a>(&'a self, gains: &'a [f32]) -> BoxFuture<'a, Result<(), Error>> {
         async move {
-            self.service.set_custom_eq(gains).await.map_err(error)
+            self.service.set_custom_eq(gains).await.map_err(Error::from)
         }.boxed()
     }
 
@@ -143,11 +142,11 @@ impl DeviceOps for PixelBuds {
             let id: ActionId = action.id.parse().map_err(|_| Error::UnknownAction(action.id.clone()))?;
 
             match id {
-                ActionId::TakeAudio => self.service.take_audio(stop).await.map_err(error)?,
-                ActionId::EndTestMode => self.service.end_test_mode().await.map_err(error)?,
+                ActionId::TakeAudio => self.service.take_audio(stop).await.map_err(Error::from)?,
+                ActionId::EndTestMode => self.service.end_test_mode().await.map_err(Error::from)?,
                 ActionId::EartipSealTest => {
                     let sound = params.get(PARAM_SOUND) == Some(&Value::Bool(true));
-                    let seal = self.service.test_eartip_seal(sound, stop).await.map_err(error)?;
+                    let seal = self.service.test_eartip_seal(sound, stop).await.map_err(Error::from)?;
 
                     return Ok(seal.to_record());
                 },
@@ -167,14 +166,14 @@ impl DeviceOps for PixelBuds {
             let id: MonitorId = monitor.id.parse().map_err(|_| Error::UnknownMonitor(monitor.id.clone()))?;
 
             let records = match id {
-                MonitorId::HeadGestures => self.service.head_gestures(stop).await.map_err(error)?
-                    .map(|gesture| gesture.map(|g| g.to_record()).map_err(error))
+                MonitorId::HeadGestures => self.service.head_gestures(stop).await.map_err(Error::from)?
+                    .map(|gesture| gesture.map(|g| g.to_record()).map_err(Error::from))
                     .boxed(),
                 MonitorId::MicMute => {
                     let muted = params.get(PARAM_MUTED) == Some(&Value::Bool(true));
 
-                    self.service.mic_mute(muted, stop).await.map_err(error)?
-                        .map(|muted| muted.map(mute_record).map_err(error))
+                    self.service.mic_mute(muted, stop).await.map_err(Error::from)?
+                        .map(|muted| muted.map(mute_record).map_err(Error::from))
                         .boxed()
                 },
             };
@@ -183,17 +182,19 @@ impl DeviceOps for PixelBuds {
         }.boxed()
     }
 
-    fn changes(&self, description: Arc<Description>) -> BoxFuture<'_, Result<BoxStream<'static, Change>, Error>> {
+    fn changes(&self, description: Arc<Description>) -> BoxFuture<'_, Result<ChangeStream, Error>> {
         async move {
-            let events = self.service.events().map_err(error)?;
+            let events = self.service.events()?;
 
-            let changes = events
-                // Errors mean that the buds stopped reporting, see the driver.
-                .scan((), |_, event| {
-                    let event = event.inspect_err(|err| tracing::debug!("events ended: {err}")).ok();
-                    std::future::ready(event)
-                })
-                .filter_map(move |event| std::future::ready(described(&description, event.to_change())));
+            let changes = until_error(events)
+                .filter_map(move |event| {
+                    let change = match event {
+                        Ok(event) => described(&description, event.to_change()).map(Ok),
+                        Err(err) => Some(Err(err.into())),
+                    };
+
+                    std::future::ready(change)
+                });
 
             Ok(changes.boxed())
         }.boxed()
@@ -212,15 +213,6 @@ fn setting_id(property: &PropertyInfo) -> Result<SettingId, Error> {
     property.id.parse().map_err(|_| Error::UnknownProperty(property.id.clone()))
 }
 
-fn error(err: googlepixel::Error) -> Error {
-    match err {
-        googlepixel::Error::Unsupported => Error::Unsupported,
-        googlepixel::Error::InvalidValue => Error::InvalidValue,
-        googlepixel::Error::Unavailable => Error::Unavailable,
-        googlepixel::Error::Cancelled => Error::Cancelled,
-        err => Error::backend(err),
-    }
-}
 
 
 #[cfg(test)]

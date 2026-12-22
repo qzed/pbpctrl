@@ -3,16 +3,14 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use futures::stream::BoxStream;
 use tokio::sync::OnceCell;
 
 use tokio_util::sync::CancellationToken;
 
 use crate::action::{check_params, Record};
-use crate::backend::{DeviceOps, RecordStream};
+use crate::backend::{ChangeStream, DeviceOps, RecordStream};
 use crate::description::Description;
 use crate::eq::EqBand;
-use crate::change::Change;
 use crate::info::{Battery, Details};
 use crate::property::PropertyInfo;
 use crate::value::Value;
@@ -162,10 +160,9 @@ impl Device {
 
     /// Changes reported by the device, e.g. of properties with
     /// [`Access::notify`](crate::Access::notify) and battery levels. Ends
-    /// when the device stops reporting, usually because the connection has
-    /// been lost: the [`Driver`](crate::Driver) then tells why. Each call
-    /// creates a separate stream.
-    pub async fn changes(&self) -> Result<BoxStream<'static, Change>, Error> {
+    /// with an error when the device stops reporting, usually
+    /// [`Error::ConnectionLost`]. Each call creates a separate stream.
+    pub async fn changes(&self) -> Result<ChangeStream, Error> {
         let description = self.describe().await?;
         self.inner.ops.changes(description).await
     }
