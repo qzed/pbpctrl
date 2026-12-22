@@ -49,17 +49,27 @@ async fn show(device: &Device) -> Result<()> {
 
     let details = device.details().await?;
     println!();
-    println!("name:  {}", details.name.as_deref().unwrap_or("-"));
-    println!("color: {}", details.color.as_deref().unwrap_or("-"));
 
-    println!("firmware:");
-    for (part, version) in &details.firmware {
-        println!("  {:<10} {version}", part.label());
+    if let Some(name) = &details.name {
+        println!("name:  {name}");
     }
 
-    println!("serial numbers:");
-    for (part, serial) in &details.serial_numbers {
-        println!("  {:<10} {serial}", part.label());
+    if let Some(color) = &details.color {
+        println!("color: {color}");
+    }
+
+    if !details.firmware.is_empty() {
+        println!("firmware:");
+        for (part, version) in &details.firmware {
+            println!("  {:<10} {version}", part.label());
+        }
+    }
+
+    if !details.serial_numbers.is_empty() {
+        println!("serial numbers:");
+        for (part, serial) in &details.serial_numbers {
+            println!("  {:<10} {serial}", part.label());
+        }
     }
 
     for (label, value) in &details.other {
