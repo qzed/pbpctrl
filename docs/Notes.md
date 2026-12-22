@@ -224,8 +224,9 @@ Sending `01 11` (subscription according to PairFree) does not receive a response
 
 ### Changing the ANC Mode
 
-Switching the ANC mode takes about two to three seconds, during which reading the mode still returns the previous one.
-Reading the mode (`60`) within about one second after writing it (`61`) cancels the switch, even though the write has been acknowledged: The buds stay in the previous mode.
+Switching the ANC mode takes about 2.3 seconds after the write (`61`) has been acknowledged, during which reading the mode (`60`) still returns the previous one.
+Reading the mode within the first 0.7 to 1 second after the write cancels the switch, even though the write has been acknowledged: The buds stay in the previous mode.
+Later reads do not interfere (verified at 1.0, 1.2, 1.5, 2.0, and 2.2 seconds).
 Other commands, e.g. reading the battery level, do not interfere with the switch.
 After writing the mode, assume that it has been applied and do not read it back immediately.
 The app also never reads the mode after writing it.
@@ -235,7 +236,7 @@ The app also never reads the mode after writing it.
 Higher levels are stronger: At ANC level 5, the buds cancel more noise than at 0, with more audible hiss, and at transparency level 5 more ambient sound passes through than at 0.
 The buds only accept a level while the corresponding mode is active, i.e. the ANC level in ANC mode (tested with adaptive ANC disabled), and the transparency level in transparency mode.
 Otherwise, they acknowledge the write but keep the previous level.
-Like the mode, a new level takes a moment to apply: Reading it right after writing it returns the previous level, but unlike for the mode, this does not cancel the change.
+Like the mode, a new level takes a moment to apply, about 0.3 seconds: Reading it before that returns the previous level, but unlike for the mode, this does not cancel the change.
 
 ### Custom EQ
 
