@@ -144,16 +144,14 @@ pub fn battery_level(level: &BatteryLevel) -> String {
     text
 }
 
-/// Text form of battery levels on one line, e.g. `left 64%, right 55%`.
+/// Text form of battery levels on one line, e.g. `left 64%, charging;
+/// right 55%, 3h 10min left`.
 pub fn battery_line(battery: &Battery) -> String {
     let levels: Vec<_> = battery.levels.iter()
-        .map(|level| match level.percent {
-            Some(percent) => format!("{} {percent}%", level.part.name()),
-            None => format!("{} unknown", level.part.name()),
-        })
+        .map(|level| format!("{} {}", level.part.name(), battery_level(level)))
         .collect();
 
-    levels.join(", ")
+    levels.join("; ")
 }
 
 
@@ -257,6 +255,32 @@ mod test {
                 description: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn test_battery_line() {
+        use std::time::Duration;
+        use headphones::{BatteryLevel, ChargingState, Part};
+
+        let level = |part, percent, charging, remaining: Option<u64>| BatteryLevel {
+            part,
+            percent,
+            charging,
+            remaining: remaining.map(|m| Duration::from_secs(m * 60)),
+        };
+
+        let battery = Battery {
+            levels: vec![
+                level(Part::Left, None, None, Some(600)),
+                level(Part::Right, Some(95), Some(ChargingState::NotCharging), Some(570)),
+                level(Part::Case, Some(100), None, None),
+            ],
+        };
+
+        assert_eq!(
+            battery_line(&battery),
+            "left unknown, 10h 00min left; right 95%, not-charging, 9h 30min left; case 100%",
+        );
     }
 
     #[test]
