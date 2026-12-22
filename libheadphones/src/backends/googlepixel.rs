@@ -8,13 +8,14 @@ use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
 
 use googlepixel::settings::{Group, SettingId, SettingValue, Values};
+use googlepixel::states::{StateValue, StateValues};
 
 use crate::backend::{Connection, DeviceOps};
 use crate::description::{Description, Features, FormFactor, GroupInfo, Model};
 use crate::eq::{EqBand, EqBandInfo, EqualizerInfo};
 use crate::event::Event;
 use crate::info::{Battery, BatteryLevel, ChargingState, Details, Part};
-use crate::settings::{Category, Choice, SettingInfo, Value, ValueKind};
+use crate::settings::{Category, Choice, SettingInfo, Unit, Value, ValueKind};
 use crate::{Backend, Device, Driver, Error};
 
 
@@ -67,8 +68,9 @@ impl DeviceOps for PixelBuds {
         async move {
             let model = self.service.model().await.map_err(error)?;
             let supported = self.service.supported_settings().await.map_err(error)?;
+            let states = self.service.supported_states().await.map_err(error)?;
 
-            let settings: Vec<_> = supported.into_iter()
+            let mut settings: Vec<_> = supported.into_iter()
                 .map(|id| SettingInfo {
                     id: id.name().into(),
                     label: id.label().into(),
@@ -80,6 +82,17 @@ impl DeviceOps for PixelBuds {
                     advanced: id.is_internal(),
                 })
                 .collect();
+
+            settings.extend(states.iter().map(|id| SettingInfo {
+                id: id.name().into(),
+                label: id.label().into(),
+                description: Some(id.description().into()),
+                category: Category::State,
+                group: Some(id.group().name().into()),
+                kind: state_kind(id.values()),
+                disconnects: false,
+                advanced: false,
+            }));
 
             Ok(Description {
                 vendor: "Google".into(),
@@ -112,6 +125,13 @@ impl DeviceOps for PixelBuds {
 
     fn get<'a>(&'a self, setting: &'a SettingInfo) -> BoxFuture<'a, Result<Value, Error>> {
         async move {
+            if setting.category == Category::State {
+                let id = setting.id.parse().map_err(|_| Error::UnknownSetting(setting.id.clone()))?;
+                let value = self.service.state(id).await.map_err(error)?;
+
+                return Ok(state_value(&setting.kind, value));
+            }
+
             let id = setting_id(setting)?;
             let value = self.service.get(id).await.map_err(error)?;
 
@@ -218,13 +238,9 @@ fn convert_event(description: &Description, event: googlepixel::Event) -> Option
             Event::Setting { id: setting.id.clone(), value }
         },
         E::Battery(battery) => Event::Battery(convert_battery(&battery)),
-        E::Placement(placement) => Event::Placement {
-            left_in_case: placement.left_in_case,
-            right_in_case: placement.right_in_case,
-        },
-        E::LowLatencyMode(on) => Event::Other {
-            label: "Low latency mode".into(),
-            value: if on { "on" } else { "off" }.into(),
+        E::State(value) => {
+            let state = description.setting(value.id().name())?;
+            Event::Setting { id: state.id.clone(), value: state_value(&state.kind, value) }
         },
     };
 
@@ -278,6 +294,23 @@ fn kind(values: Values) -> ValueKind {
     }
 }
 
+fn state_kind(values: StateValues) -> ValueKind {
+    let number = |unit| ValueKind::Float { min: 0.0, max: f64::INFINITY, step: None, unit: Some(unit) };
+
+    match values {
+        StateValues::Bool => ValueKind::Bool,
+        StateValues::Decibel => number(Unit::Decibel),
+        StateValues::Percent => number(Unit::Percent),
+    }
+}
+
+fn state_value(kind: &ValueKind, value: StateValue) -> Value {
+    match kind {
+        ValueKind::Bool => Value::Bool(value.to_number() != 0.0),
+        _ => Value::Float(value.to_number()),
+    }
+}
+
 fn choices(values: &[SettingValue]) -> Vec<Choice> {
     values.iter()
         .filter_map(|value| {
@@ -295,6 +328,7 @@ fn error(err: googlepixel::Error) -> Error {
     match err {
         googlepixel::Error::Unsupported => Error::Unsupported,
         googlepixel::Error::InvalidValue => Error::InvalidValue,
+        googlepixel::Error::Unavailable => Error::Unavailable,
         err => Error::backend(err),
     }
 }
@@ -303,6 +337,8 @@ fn error(err: googlepixel::Error) -> Error {
 #[cfg(test)]
 mod test {
     use googlepixel::maestro::service::settings::AncState;
+
+    use googlepixel::states::StateId;
 
     use super::*;
 
@@ -319,12 +355,28 @@ mod test {
             advanced: false,
         };
 
+        let state = |id: StateId| SettingInfo {
+            id: id.name().into(),
+            label: id.label().into(),
+            description: None,
+            category: Category::State,
+            group: None,
+            kind: state_kind(id.values()),
+            disconnects: false,
+            advanced: false,
+        };
+
         let description = Description {
             vendor: "Google".into(),
             model: crate::Model::Known("Pixel Buds Pro 2".into()),
             form_factor: Some(FormFactor::Earbuds),
             features: Features::default(),
-            settings: vec![setting(SettingId::AncMode), setting(SettingId::Mono)],
+            settings: vec![
+                setting(SettingId::AncMode),
+                setting(SettingId::Mono),
+                state(StateId::LeftInCase),
+                state(StateId::Volume),
+            ],
             actions: Vec::new(),
             monitors: Vec::new(),
             groups: Vec::new(),
@@ -338,8 +390,20 @@ mod test {
         let expected = Event::Setting { id: "mono".into(), value: Value::Bool(true) };
         assert_eq!(convert_event(&description, event), Some(expected));
 
+        // States are reported like settings.
+        let event = googlepixel::Event::State(StateValue::LeftInCase(true));
+        let expected = Event::Setting { id: "left-in-case".into(), value: Value::Bool(true) };
+        assert_eq!(convert_event(&description, event), Some(expected));
+
+        let event = googlepixel::Event::State(StateValue::Volume(62.5));
+        let expected = Event::Setting { id: "volume".into(), value: Value::Float(62.5) };
+        assert_eq!(convert_event(&description, event), Some(expected));
+
         // Settings not in the description are not reported.
         let event = googlepixel::Event::Setting(SettingValue::CaseSounds(true));
+        assert_eq!(convert_event(&description, event), None);
+
+        let event = googlepixel::Event::State(StateValue::LowLatency(true));
         assert_eq!(convert_event(&description, event), None);
     }
 }

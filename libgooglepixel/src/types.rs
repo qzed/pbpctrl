@@ -3,10 +3,11 @@
 use std::fmt;
 
 use maestro::protocol::types::{
-    BatteryInfo, BatteryState, DeviceBatteryInfo, HardwareVersion, PlacementInfo,
+    BatteryInfo, BatteryState, DeviceBatteryInfo, HardwareVersion,
 };
 
 use crate::settings::SettingValue;
+use crate::states::StateValue;
 
 
 /// Model of the buds, from the device type in the hardware info.
@@ -58,27 +59,12 @@ pub enum Event {
     /// Battery levels have changed.
     Battery(Battery),
 
-    /// A bud has been put into or taken out of the case.
-    Placement(Placement),
-
-    /// The low latency mode has been turned on or off, e.g. by a game.
-    LowLatencyMode(bool),
-}
-
-/// Whether the buds are in the case.
-///
-/// Only reliable for buds the connected bud can reach. A bud in the closed
-/// case is reported as not in the case, and its battery level as unknown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Placement {
-    pub left_in_case: bool,
-    pub right_in_case: bool,
-}
-
-impl Placement {
-    pub fn from_info(info: &PlacementInfo) -> Self {
-        Self { left_in_case: info.left_bud_in_case, right_in_case: info.right_bud_in_case }
-    }
+    /// A state has changed, e.g. a bud has been put into the case.
+    ///
+    /// Whether a bud is in the case is only reliable for buds the connected
+    /// bud can reach. A bud in the closed case is reported as not in the
+    /// case, and its battery level as unknown.
+    State(StateValue),
 }
 
 

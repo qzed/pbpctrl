@@ -48,8 +48,7 @@ async fn listen(service: &Service) -> Result<()> {
         match event? {
             Event::Setting(value) => println!("setting: {} = {value}", value.id()),
             Event::Battery(battery) => println!("battery: {battery:?}"),
-            Event::Placement(placement) => println!("placement: {placement:?}"),
-            Event::LowLatencyMode(on) => println!("low latency mode: {on}"),
+            Event::State(value) => println!("state: {} = {value}", value.id()),
         }
     }
 

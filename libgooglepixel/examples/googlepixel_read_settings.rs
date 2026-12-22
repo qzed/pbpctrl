@@ -96,6 +96,15 @@ async fn read(service: &Service) -> Result<()> {
     for band in service.custom_eq().await? {
         println!("  {band}");
     }
+    println!();
+
+    println!("states:");
+    for id in service.supported_states().await? {
+        match service.state(*id).await {
+            Ok(value) => println!("  {:<32} {value}", id.name()),
+            Err(e) => println!("  {:<32} error: {e}", id.name()),
+        }
+    }
 
     Ok(())
 }

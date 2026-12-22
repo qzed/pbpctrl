@@ -14,13 +14,15 @@ use maestro::protocol::types::{
 };
 use maestro::pwrpc::client::{ClientHandle, StreamResponse};
 use maestro::pwrpc::Status;
-use maestro::service::MaestroService;
+use maestro::service::{DosimeterService, MaestroService, MultipointService};
+use maestro::protocol::types::DosimeterSummary;
 use maestro::service::settings::{self as raw, EqBands};
-use maestro::service::state::{self, StateValue};
+use maestro::service::state::{self, StateValue as TransientState};
 use tokio::sync::OnceCell;
 
 use crate::settings::{InvalidValue, SettingId, SettingValue};
-use crate::types::{Battery, EqBand, Event, Model, Placement, EQ_BANDS, EQ_GAIN_RANGE};
+use crate::states::{StateId, StateValue};
+use crate::types::{Battery, EqBand, Event, Model, EQ_BANDS, EQ_GAIN_RANGE};
 
 
 /// Default time limit for requests the buds are expected to answer right
@@ -50,6 +52,10 @@ pub enum Error {
     /// The buds do not support the setting or feature.
     Unsupported,
 
+    /// The information is not available right now, e.g. because a bud is
+    /// in the closed case.
+    Unavailable,
+
     /// The value cannot be sent to the buds.
     InvalidValue,
 }
@@ -73,6 +79,7 @@ impl fmt::Display for Error {
             Self::NoData => write!(f, "the buds did not send the requested information"),
             Self::NoChannel(peer) => write!(f, "no channel available for {peer:?}"),
             Self::Unsupported => write!(f, "not supported by the buds"),
+            Self::Unavailable => write!(f, "not available right now"),
             Self::InvalidValue => write!(f, "invalid value"),
         }
     }
@@ -195,12 +202,8 @@ impl Service {
     /// Current runtime info: battery, placement, and low latency mode.
     pub async fn runtime_info(&self) -> Result<RuntimeInfo, Error> {
         // The buds send the current state right after subscribing.
-        let mut call = self.maestro().subscribe_to_runtime_info()?;
-
-        self.call(async {
-            call.stream().next().await
-                .unwrap_or_else(|| Err(maestro::pwrpc::Error::aborted("stream terminated without item")))
-        }).await
+        let call = self.maestro().subscribe_to_runtime_info()?;
+        self.call(first(call)).await
     }
 
     /// Battery levels of the buds and the case.
@@ -280,6 +283,71 @@ impl Service {
         Ok(supported.clone())
     }
 
+    /// States the buds support, see [`StateId::supported`].
+    pub async fn supported_states(&self) -> Result<&'static [StateId], Error> {
+        Ok(StateId::supported(self.model().await?))
+    }
+
+    /// Read a state. Fails with [`Error::Unavailable`] if it is not available
+    /// right now, e.g. the volume while nothing is played.
+    pub async fn state(&self, id: StateId) -> Result<StateValue, Error> {
+        match id {
+            StateId::LeftInCase | StateId::RightInCase | StateId::LowLatency => {
+                let placement = self.runtime_info().await?.placement.ok_or(Error::NoData)?;
+
+                let value = match id {
+                    StateId::LeftInCase => StateValue::LeftInCase(placement.left_bud_in_case),
+                    StateId::RightInCase => StateValue::RightInCase(placement.right_bud_in_case),
+                    _ => StateValue::LowLatency(placement.low_latency_mode),
+                };
+
+                Ok(value)
+            },
+            StateId::OtherDevicePlaying => {
+                // The buds send the current status right after subscribing.
+                let mut service = MultipointService::new(self.handle.clone(), self.channel);
+                let status = self.call(first(service.subscribe_to_quiet_mode_status()?)).await?;
+                Ok(StateValue::OtherDevicePlaying(status.quiet))
+            },
+            StateId::Volume => {
+                let mut service = DosimeterService::new(self.handle.clone(), self.channel);
+                let live = self.call(first(service.subscribe_to_live_db()?)).await?;
+                live.volume_db().map(StateValue::Volume).ok_or(Error::Unavailable)
+            },
+            StateId::LeftDailyExposure | StateId::LeftWeeklyExposure => {
+                let summary = self.exposure(Peer::LeftBtCore).await?;
+
+                let value = match id {
+                    StateId::LeftDailyExposure => StateValue::LeftDailyExposure(daily_percent(&summary)),
+                    _ => StateValue::LeftWeeklyExposure(weekly_percent(&summary)),
+                };
+
+                Ok(value)
+            },
+            StateId::RightDailyExposure | StateId::RightWeeklyExposure => {
+                let summary = self.exposure(Peer::RightBtCore).await?;
+
+                let value = match id {
+                    StateId::RightDailyExposure => StateValue::RightDailyExposure(daily_percent(&summary)),
+                    _ => StateValue::RightWeeklyExposure(weekly_percent(&summary)),
+                };
+
+                Ok(value)
+            },
+        }
+    }
+
+    /// Sound exposure tracked by the given bud. Fails with
+    /// [`Error::Unavailable`] if the bud does not respond, e.g. because it
+    /// is in the closed case.
+    async fn exposure(&self, bud: Peer) -> Result<DosimeterSummary, Error> {
+        let mut service = DosimeterService::new(self.handle.clone(), self.channel_for(bud)?);
+
+        tokio::time::timeout(OTHER_BUD_TIMEOUT, service.fetch_daily_summaries()).await
+            .map_err(|_| Error::Unavailable)?
+            .map_err(Error::from)
+    }
+
     /// Read a setting. Fails with [`Error::Unsupported`] if the buds do not
     /// know it.
     pub async fn get(&self, id: SettingId) -> Result<SettingValue, Error> {
@@ -306,7 +374,7 @@ impl Service {
             SettingValue::HoldLeft(action) => self.set_hold(action, true).await,
             SettingValue::HoldRight(action) => self.set_hold(action, false).await,
             SettingValue::BedtimeModeActive(on) => {
-                self.call_setting(self.maestro().write_state(StateValue::BedtimeMode(on))).await
+                self.call_setting(self.maestro().write_state(TransientState::BedtimeMode(on))).await
             },
             _ => Err(Error::InvalidValue),
         }
@@ -375,6 +443,22 @@ impl Service {
     }
 }
 
+/// First item of a stream, which the buds send right after subscribing.
+async fn first<T: prost::Message + Default>(mut call: StreamResponse<T>) -> Result<T, maestro::pwrpc::Error> {
+    call.stream().next().await
+        .unwrap_or_else(|| Err(maestro::pwrpc::Error::aborted("stream terminated without item")))
+}
+
+/// Exposure in the last 24 hours, in percent of the recommended limit.
+fn daily_percent(summary: &DosimeterSummary) -> f32 {
+    summary.daily_exposure() / DosimeterSummary::DAILY_EXPOSURE_LIMIT * 100.0
+}
+
+/// Exposure in the last seven days, in percent of the recommended limit.
+fn weekly_percent(summary: &DosimeterSummary) -> f32 {
+    summary.weekly_exposure() / DosimeterSummary::WEEKLY_EXPOSURE_LIMIT * 100.0
+}
+
 struct Subscriptions {
     runtime: StreamResponse<RuntimeInfo>,
     settings: Option<StreamResponse<SettingsRsp>>,
@@ -387,8 +471,7 @@ struct Subscriptions {
 struct SubscriptionState {
     pending: VecDeque<Event>,
     battery: Option<Battery>,
-    placement: Option<Placement>,
-    low_latency: Option<bool>,
+    states: Vec<StateValue>,
 }
 
 impl Subscriptions {
@@ -436,16 +519,21 @@ impl SubscriptionState {
         }
 
         if let Some(placement) = &info.placement {
-            let value = Placement::from_info(placement);
-            if self.placement.replace(value) != Some(value) {
-                self.pending.push_back(Event::Placement(value));
-            }
-
-            let low_latency = placement.low_latency_mode;
-            if self.low_latency.replace(low_latency) != Some(low_latency) {
-                self.pending.push_back(Event::LowLatencyMode(low_latency));
-            }
+            self.on_state(StateValue::LeftInCase(placement.left_bud_in_case));
+            self.on_state(StateValue::RightInCase(placement.right_bud_in_case));
+            self.on_state(StateValue::LowLatency(placement.low_latency_mode));
         }
+    }
+
+    /// Report a state if it has changed.
+    fn on_state(&mut self, value: StateValue) {
+        match self.states.iter_mut().find(|s| s.id() == value.id()) {
+            Some(last) if *last == value => return,
+            Some(last) => *last = value,
+            None => self.states.push(value),
+        }
+
+        self.pending.push_back(Event::State(value));
     }
 
     fn on_settings(&mut self, rsp: SettingsRsp) {
@@ -462,7 +550,7 @@ impl SubscriptionState {
                 }
             },
             Some(settings_rsp::ValueOneof::TransientState(state)) => {
-                if let Some(StateValue::BedtimeMode(on)) = state.value_oneof.map(StateValue::from) {
+                if let Some(TransientState::BedtimeMode(on)) = state.value_oneof.map(TransientState::from) {
                     self.pending.push_back(Event::Setting(SettingValue::BedtimeModeActive(on)));
                 }
             },
@@ -533,11 +621,25 @@ mod test {
 
         subs.on_runtime_info(&info);
         let events: Vec<_> = subs.pending.drain(..).collect();
-        assert!(matches!(events[..], [Event::Battery(_), Event::Placement(_), Event::LowLatencyMode(false)]));
+        assert!(matches!(events[..], [Event::Battery(_), ..]));
+        assert_eq!(events[1..], [
+            Event::State(StateValue::LeftInCase(false)),
+            Event::State(StateValue::RightInCase(true)),
+            Event::State(StateValue::LowLatency(false)),
+        ]);
 
         // Unchanged values are not reported again.
         subs.on_runtime_info(&info);
         assert!(subs.pending.is_empty());
+
+        let info = RuntimeInfo {
+            placement: Some(PlacementInfo { left_bud_in_case: true, right_bud_in_case: true, ..Default::default() }),
+            ..info
+        };
+
+        subs.on_runtime_info(&info);
+        let events: Vec<_> = subs.pending.drain(..).collect();
+        assert_eq!(events, [Event::State(StateValue::LeftInCase(true))]);
 
         let gestures = raw::SettingValue::GestureControl(raw::GestureControl {
             left: raw::RegularActionTarget::AssistantQuery,
