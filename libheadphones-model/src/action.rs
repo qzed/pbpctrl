@@ -71,7 +71,10 @@ pub struct MonitorInfo {
     /// [`Description::groups`](crate::Description::groups).
     pub group: Option<GroupId>,
 
-    /// Parameters, see `Device::monitor`.
+    /// Parameters, see `Device::monitor`. A parameter with the ID of a
+    /// field is the state to start with, e.g. whether the microphone is
+    /// muted. When monitoring again, e.g. after the connection has been
+    /// lost, pass the last reported value of that field.
     pub params: Vec<FieldInfo>,
 
     /// Fields of the reported records.
@@ -150,6 +153,14 @@ impl Record {
     /// The value of the given field.
     pub fn get(&self, id: &str) -> Option<&Value> {
         self.values.iter().find(|(i, _)| *i == id).map(|(_, v)| v)
+    }
+
+    /// Set the value of a field, replacing any previous one.
+    pub fn set(&mut self, id: FieldId, value: Value) {
+        match self.values.iter_mut().find(|(i, _)| *i == id) {
+            Some((_, v)) => *v = value,
+            None => self.values.push((id, value)),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
