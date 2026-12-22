@@ -185,7 +185,7 @@ Commands used by the app and verified with the buds (read / write):
 | `02` | | Serial numbers | Two strings (left, right), each prefixed by its length and terminated by NUL |
 | `06` | | Battery | Left, right, and case level in percent, `ff` if not available (e.g. while restarting) |
 | `14` | | Firmware versions | `03 02 01 03 02 01 00 00 00`: 3.2.1 for both buds, the last entry (0.0.0) is unknown |
-| `15` | | Color and connected buds | Color index (`00` on black buds; the app shows a different product image for 1, presumably white) and connected buds (1: left, 2: right, 3: both) |
+| `15` | | Color and connected buds | Color (0: black; the app shows a different product image for 1, presumably white, as both models are available in black and white) and connected buds (1: left, 2: right, 3: both) |
 | `30` | `31` | ANC level, if not adaptive | 0 to 5 |
 | `32` | `33` | Transparency level | 0 to 5 (no adaptive variant) |
 | `34` | `35` | Wind noise reduction | 0 or 1 |
