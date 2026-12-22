@@ -194,7 +194,7 @@ Commands used by the app and verified with the buds (read / write):
 | `41` | | Remaining battery time | Hours and minutes for left and right bud, e.g. `09 1e 09 00` for 9:30 h and 9:00 h, `ff ff` if not available |
 | | `48` | Media control | 0: play/pause, 1: previous, 2: next track |
 | `44` | `45` | EQ preset | 0: off, 5: custom ("My EQ"), 6, 8, 9, 10: presets (according to PairFree bass, loudness, neutral, speech) |
-| `49` | | Play status | 0: playing, 1: paused according to the app, but does not follow the actual playback state (read `01` while playing) |
+| `49` | | Play status | 0: playing, 1: paused, also sent as notification when it changes (see below) |
 | `4a` | `4b` | Device name | UTF-8 string without terminator, 1 to 31 bytes (the app allows up to 30). The buds restart right after a write and close the connection, usually without responding. |
 | `4c` | `4d` | Auto-off timer | Minutes: 15, 30, 60, 120, or 0 for never |
 | `4e` | `4f` | Voice assistant | 0: default assistant of the phone, 1: none (according to the app) |
@@ -216,6 +216,11 @@ The app offers none and play/pause for single taps, none, volume up, and volume 
 
 Voice prompt types are 0: power off, 1: power on, 2: battery low, 3: ANC on, 4: transparency, 5: ANC off, 6: pairing, 7: connected, 8: maximum volume, 9: minimum volume, 10: ringtone, 11: single tap, 12: double tap, 13: triple tap (according to the app, which offers all but the ringtone).
 Disabling a single type, e.g. ANC on, only silences that prompt.
+
+The buds only know the play status if the source reports it via AVRCP.
+On Linux, BlueZ only does so if a bridge between the media players (MPRIS) and BlueZ is running, e.g. BlueZ's `mpris-proxy`.
+Without it, the play status keeps its last value, and the buds respond to media control (`48`) only after about five seconds, although the command takes effect right away.
+With it, they respond right away and send the new play status as notification about 1.5 seconds after it changed.
 
 The battery levels differ from the ones reported via GFPS, e.g., 95% and 90% for the buds here versus 90% and 88% via GFPS at the same time.
 The app shows the values from command `06`.
@@ -273,7 +278,7 @@ The headphones do not advertise Qualcomm's standard GAIA UUID.
   Reading the language right after the write returns it with the top bit set (e.g. `83` for German).
 - Renaming (`4b`) does not cause a restart.
 - Touch controls (`59`) are not available.
-- Media control (`48`) works, the play status (`49`) did not follow the playback state either (read `00` while playing and paused).
+- Media control (`48`) works.
 - Wind noise reduction (`34`), adaptive ANC (`36`, `37`), custom EQ gains (`46`), and LDAC (`7e`) are rejected.
   Low latency mode (`62`) is accepted, but not used by the app.
 
