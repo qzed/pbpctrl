@@ -21,6 +21,15 @@ pub const HEAD_FOTA: u8 = 0x15;
 /// Default timeout for responses.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Command for listing the devices commands can be relayed to.
+pub const CMD_RELAY_DESTINATIONS: u16 = 0x0d00;
+
+/// Command for relaying a command to another device, e.g. the partner bud.
+pub const CMD_RELAY: u16 = 0x0d01;
+
+/// Destination type of the partner bud in [`CMD_RELAY_DESTINATIONS`].
+pub const DESTINATION_PARTNER: u8 = 0x05;
+
 
 /// Kind of a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +165,9 @@ pub enum Error {
 
     /// The device reported a failure.
     Status { command: u16, status: u8 },
+
+    /// The request cannot be encoded, e.g. because it is too long.
+    InvalidRequest,
 }
 
 impl fmt::Display for Error {
@@ -169,11 +181,30 @@ impl fmt::Display for Error {
             Self::Status { command, status } => {
                 write!(f, "RACE command 0x{command:04x} failed with status {status}")
             },
+            Self::InvalidRequest => write!(f, "invalid RACE request"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+
+/// Destination for relayed commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Destination {
+    pub kind: u8,
+    pub id: u8,
+}
+
+/// Device a command is sent to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// The device connected to the host.
+    Agent,
+
+    /// Another device, via the agent, e.g. the partner bud.
+    Relay(Destination),
+}
 
 
 /// Transport side of a RACE channel: frames to send to the device, and a
@@ -218,15 +249,77 @@ impl Handle {
     /// Send a command and wait for its response. Calls are processed one
     /// after the other, as responses only carry the command ID.
     pub async fn call(&self, command: u16, payload: impl Into<Bytes>) -> Result<Bytes, Error> {
+        let frame = Frame::new(FrameKind::Command, command, payload);
+        let matches = |f: &Frame| f.kind == FrameKind::Response && f.command == command;
+
+        Ok(self.exchange(frame, matches).await?.payload)
+    }
+
+    /// Send a command to the given target and wait for its response.
+    pub async fn call_to(&self, target: Target, command: u16, payload: impl Into<Bytes>) -> Result<Bytes, Error> {
+        match target {
+            Target::Agent => self.call(command, payload).await,
+            Target::Relay(dst) => self.relay_call(dst, command, payload).await,
+        }
+    }
+
+    /// Relay a command to another device and wait for its response.
+    ///
+    /// The command is sent as complete frame in the payload of
+    /// [`CMD_RELAY`], prefixed by the destination. The agent acknowledges the
+    /// relay command itself with a response, and forwards the response of the
+    /// destination as indication with the same layout.
+    pub async fn relay_call(&self, dst: Destination, command: u16, payload: impl Into<Bytes>) -> Result<Bytes, Error> {
+        let mut inner = BytesMut::new();
+        Frame::new(FrameKind::Command, command, payload).encode(&mut inner);
+
+        let mut outer = BytesMut::with_capacity(2 + inner.len());
+        outer.put_u8(dst.kind);
+        outer.put_u8(dst.id);
+        outer.put_slice(&inner);
+
+        let frame = Frame::new(FrameKind::Command, CMD_RELAY, outer.freeze());
+        let matches = |f: &Frame| {
+            f.kind == FrameKind::Indication && f.command == CMD_RELAY && f.payload.starts_with(&[dst.kind, dst.id])
+        };
+
+        let response = self.exchange(frame, matches).await?.payload;
+
+        let mut buf = BytesMut::from(&response[2..]);
+        match Frame::decode(&mut buf) {
+            Ok(Some(f)) if f.kind == FrameKind::Response && f.command == command && buf.is_empty() => Ok(f.payload),
+            _ => Err(Error::InvalidResponse { command: CMD_RELAY, payload: response }),
+        }
+    }
+
+    /// Devices commands can be relayed to.
+    pub async fn destinations(&self) -> Result<Vec<Destination>, Error> {
+        let payload = self.call(CMD_RELAY_DESTINATIONS, Bytes::new()).await?;
+
+        let (pairs, rest) = payload.as_chunks::<2>();
+        if !rest.is_empty() {
+            return Err(Error::InvalidResponse { command: CMD_RELAY_DESTINATIONS, payload });
+        }
+
+        Ok(pairs.iter().map(|&[kind, id]| Destination { kind, id }).collect())
+    }
+
+    /// The partner bud, if connected.
+    pub async fn partner(&self) -> Result<Option<Destination>, Error> {
+        let destinations = self.destinations().await?;
+        Ok(destinations.into_iter().find(|d| d.kind == DESTINATION_PARTNER))
+    }
+
+    async fn exchange(&self, frame: Frame, matches: impl Fn(&Frame) -> bool) -> Result<Frame, Error> {
         let _guard = self.lock.lock().await;
 
         let mut rx = self.incoming.subscribe();
-        self.send_frame(Frame::new(FrameKind::Command, command, payload))?;
+        self.send_frame(frame)?;
 
         let response = async {
             loop {
                 match rx.recv().await {
-                    Ok(f) if f.kind == FrameKind::Response && f.command == command => return Ok(f.payload),
+                    Ok(f) if matches(&f) => return Ok(f),
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => return Err(Error::Disconnected),
                 }
@@ -300,6 +393,35 @@ mod test {
 
         drop(device.await.unwrap());
         assert_eq!(handle.call(0x0a00, Bytes::new()).await, Err(Error::Disconnected));
+    }
+
+    #[tokio::test]
+    async fn test_relay() {
+        let (handle, mut port) = channel();
+
+        let device = tokio::spawn(async move {
+            let frame = port.outgoing.recv().await.unwrap();
+            assert_eq!(frame.command, CMD_RELAY_DESTINATIONS);
+            port.incoming.send(Frame::new(FrameKind::Response, CMD_RELAY_DESTINATIONS, &[0x05, 0x06][..])).unwrap();
+
+            let frame = port.outgoing.recv().await.unwrap();
+            assert_eq!(frame.command, CMD_RELAY);
+            assert_eq!(&frame.payload[..], &[0x05, 0x06, 0x05, 0x5a, 0x04, 0x00, 0x03, 0x0a, 0xb9, 0x00]);
+
+            // Acknowledgement of the relay command, then the relayed response.
+            port.incoming.send(Frame::new(FrameKind::Response, CMD_RELAY, &[0x00][..])).unwrap();
+            let relayed = [0x05, 0x06, 0x05, 0x5b, 0x03, 0x00, 0x03, 0x0a, 0x01];
+            port.incoming.send(Frame::new(FrameKind::Indication, CMD_RELAY, Bytes::copy_from_slice(&relayed))).unwrap();
+            port
+        });
+
+        let partner = handle.partner().await.unwrap().unwrap();
+        assert_eq!(partner, Destination { kind: 0x05, id: 0x06 });
+
+        let response = handle.call_to(Target::Relay(partner), 0x0a03, &[0xb9, 0x00][..]).await.unwrap();
+        assert_eq!(&response[..], &[0x01]);
+
+        drop(device.await.unwrap());
     }
 
     #[tokio::test(start_paused = true)]

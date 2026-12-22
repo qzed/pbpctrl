@@ -19,8 +19,12 @@
 
 use std::f64::consts::PI;
 use std::fmt;
+use std::time::Duration;
 
-use bytes::{Buf, BufMut};
+use bytes::{Buf, BufMut, Bytes};
+
+use crate::nvkey;
+use crate::race::{self, Handle, Target};
 
 
 /// NVKey holding the UI data of the first PEQ set (185 bytes).
@@ -46,6 +50,25 @@ pub const CMD_REALTIME_COEFFICIENTS: u16 = 0x0e03;
 /// Audio path for [`CMD_REALTIME_COEFFICIENTS`]: A2DP.
 pub const PATH_A2DP: u8 = 0;
 
+/// NVKey holding the audio path table, on AB158x chips.
+pub const NVKEY_AUDIO_PATH: u16 = 0xe401;
+
+/// NVKey holding the PEQ group table, on AB158x chips:
+/// `<count:u16> { <n:u16> n * { <path:u16> <coefficient-nvkey:u16> } }`.
+pub const NVKEY_GROUPS: u16 = 0xe402;
+
+/// RACE command for reporting saved coefficients: `00 <coefficient-nvkey:u16>`.
+pub const CMD_SAVE_STATUS: u16 = 0x09fd;
+
+/// RACE command for selecting a PEQ group: `00 00 <group>`.
+pub const CMD_SET_GROUP: u16 = 0x0900;
+
+/// RACE command for reading the selected PEQ group: `00 00`.
+pub const CMD_GET_GROUP: u16 = 0x0901;
+
+/// Timeout used by the app while saving.
+const SAVE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Number of bands in the UI data.
 pub const UI_BANDS: usize = 10;
 
@@ -55,15 +78,24 @@ const UI_DATA_LEN: usize = UI_HEADER_LEN + UI_BANDS * UI_BAND_LEN;
 const UI_EXT_LEN: usize = 18;
 
 
-/// Error returned when data cannot be decoded or a configuration is not
-/// supported.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Error returned when data cannot be decoded, a configuration is not
+/// supported, or saving fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// The data has an unexpected format.
     InvalidData,
 
     /// The filter type is not supported by the coefficient calculation.
     UnsupportedFilter(FilterType),
+
+    /// Communication with the device failed.
+    Race(race::Error),
+
+    /// The partner bud is not connected.
+    NoPartner,
+
+    /// The group table does not contain the coefficient NVKey.
+    MissingGroup,
 }
 
 impl fmt::Display for Error {
@@ -71,11 +103,20 @@ impl fmt::Display for Error {
         match self {
             Self::InvalidData => write!(f, "invalid PEQ data"),
             Self::UnsupportedFilter(t) => write!(f, "unsupported filter type {t:?}"),
+            Self::Race(e) => write!(f, "{e}"),
+            Self::NoPartner => write!(f, "partner bud not connected"),
+            Self::MissingGroup => write!(f, "PEQ group table does not contain the coefficients"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+impl From<race::Error> for Error {
+    fn from(e: race::Error) -> Self {
+        Self::Race(e)
+    }
+}
 
 
 /// Filter type.
@@ -273,6 +314,16 @@ impl UiExt {
             band_count: buf.get_u16_le(),
             master_gain: buf.get_i32_le(),
         })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(UI_EXT_LEN);
+        buf.put_u32_le(self.category);
+        buf.put_u32_le(self.index);
+        buf.put_u32_le(self.rates);
+        buf.put_u16_le(self.band_count);
+        buf.put_i32_le(self.master_gain);
+        buf
     }
 
     pub fn sample_rates(&self) -> Vec<SampleRate> {
@@ -538,13 +589,21 @@ pub fn decode_table(data: &[u8]) -> Result<Vec<Coefficients>, Error> {
     Ok(sets)
 }
 
-/// Payload of [`CMD_REALTIME_UI`].
-pub fn realtime_ui_payload(ui: &UiData, rescale: f64) -> Vec<u8> {
+/// Encode a rescale value in dB, as stored in [`NVKEY_RESCALE`] and sent with
+/// [`CMD_REALTIME_UI`].
+pub fn encode_rescale(rescale: f64) -> Vec<u8> {
     let rescale = (rescale * 100.0) as i32;
 
+    let mut buf = Vec::with_capacity(8);
+    buf.put_i32_le(rescale);
+    buf.put_i32_le(rescale);
+    buf
+}
+
+/// Payload of [`CMD_REALTIME_UI`].
+pub fn realtime_ui_payload(ui: &UiData, rescale: f64) -> Vec<u8> {
     let mut buf = ui.encode();
-    buf.put_i32_le(rescale);
-    buf.put_i32_le(rescale);
+    buf.extend(encode_rescale(rescale));
     buf
 }
 
@@ -553,6 +612,178 @@ pub fn realtime_coefficients_payload(path: u8, sets: &[Coefficients]) -> Vec<u8>
     let mut buf = vec![path];
     buf.extend(encode_table(sets));
     buf
+}
+
+
+/// Index of the group (starting at 1) whose sets use the given coefficient
+/// NVKey, from the group table in [`NVKEY_GROUPS`].
+pub fn group_index(groups: &[u8], key: u16) -> Result<Option<u8>, Error> {
+    let mut buf = groups;
+    if buf.remaining() < 2 {
+        return Err(Error::InvalidData);
+    }
+
+    let mut found = None;
+    for i in 0..buf.get_u16_le() {
+        if buf.remaining() < 2 {
+            return Err(Error::InvalidData);
+        }
+
+        let n = buf.get_u16_le() as usize;
+        if buf.remaining() < 4 * n {
+            return Err(Error::InvalidData);
+        }
+
+        for _ in 0..n {
+            let _path = buf.get_u16_le();
+            if buf.get_u16_le() == key && found.is_none() {
+                found = Some(u8::try_from(i + 1).map_err(|_| Error::InvalidData)?);
+            }
+        }
+    }
+
+    if buf.has_remaining() {
+        return Err(Error::InvalidData);
+    }
+
+    Ok(found)
+}
+
+/// Selected PEQ group.
+pub async fn group(race: &Handle) -> Result<u8, Error> {
+    let payload = race.call(CMD_GET_GROUP, vec![0x00, 0x00]).await?;
+
+    match payload[..] {
+        [0, 0, 0, group, ..] => Ok(group),
+        [_, _, status, ..] if status != 0 => Err(race::Error::Status { command: CMD_GET_GROUP, status }.into()),
+        _ => Err(race::Error::InvalidResponse { command: CMD_GET_GROUP, payload }.into()),
+    }
+}
+
+/// Select a PEQ group, see [`group_index`].
+pub async fn set_group(race: &Handle, group: u8) -> Result<(), Error> {
+    let payload = race.call(CMD_SET_GROUP, vec![0x00, 0x00, group]).await?;
+
+    match payload[..] {
+        [_, _, 0, ..] => Ok(()),
+        [_, _, status, ..] => Err(race::Error::Status { command: CMD_SET_GROUP, status }.into()),
+        _ => Err(race::Error::InvalidResponse { command: CMD_SET_GROUP, payload }.into()),
+    }
+}
+
+
+/// Contents of the NVKeys of the first PEQ set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    /// [`NVKEY_UI_DATA`], see [`UiData`].
+    pub ui_data: Bytes,
+
+    /// [`NVKEY_UI_EXT`], see [`UiExt`].
+    pub ui_ext: Bytes,
+
+    /// [`NVKEY_RESCALE`], see [`encode_rescale`].
+    pub rescale: Bytes,
+
+    /// [`NVKEY_COEFFICIENTS`], see [`encode_table`].
+    pub coefficients: Bytes,
+}
+
+impl Stored {
+    /// Read the stored PEQ set from the given bud.
+    pub async fn read(race: &Handle, target: Target) -> Result<Self, Error> {
+        Ok(Self {
+            ui_data: nvkey::read_from(race, target, NVKEY_UI_DATA).await?,
+            ui_ext: nvkey::read_from(race, target, NVKEY_UI_EXT).await?,
+            rescale: nvkey::read_from(race, target, NVKEY_RESCALE).await?,
+            coefficients: nvkey::read_from(race, target, NVKEY_COEFFICIENTS).await?,
+        })
+    }
+
+    /// Store the PEQ set on both buds and select its group, following the
+    /// sequence of the beyerdynamic app (version 3.1). Returns the group.
+    ///
+    /// For each NVKey, the partner bud is written first (via relay), then
+    /// the connected one. The group table is written back unchanged, as it
+    /// already contains the coefficients, which is checked before writing
+    /// anything. Stops at the first failure without restoring previous
+    /// values, like the app.
+    ///
+    /// Selecting an EQ preset of the vendor protocol afterwards may select a
+    /// different group, see [`set_group`].
+    pub async fn save(&self, race: &Handle) -> Result<u8, Error> {
+        let race = &race.clone().with_timeout(SAVE_TIMEOUT);
+        let agent = Target::Agent;
+
+        // Not done by the app: check the group table before writing anything.
+        let groups = nvkey::read(race, NVKEY_GROUPS).await?;
+        let group = group_index(&groups, NVKEY_COEFFICIENTS)?.ok_or(Error::MissingGroup)?;
+        let partner = partner(race).await?;
+
+        // UI data.
+        for target in [partner, agent] {
+            nvkey::reclaim(race, target, self.ui_data.len()).await?;
+            nvkey::write(race, target, NVKEY_UI_DATA, &self.ui_data).await?;
+        }
+
+        // Extended UI data. The app reclaims the length of the UI data on the
+        // partner bud.
+        let partner = self::partner(race).await?;
+        nvkey::reclaim(race, partner, self.ui_data.len()).await?;
+        nvkey::write(race, partner, NVKEY_UI_EXT, &self.ui_ext).await?;
+        nvkey::reclaim(race, agent, self.ui_ext.len()).await?;
+        nvkey::write(race, agent, NVKEY_UI_EXT, &self.ui_ext).await?;
+
+        // Rescale value, without reclaiming.
+        for target in [partner, agent] {
+            nvkey::write(race, target, NVKEY_RESCALE, &self.rescale).await?;
+        }
+
+        // Tables, as read by the app before writing the coefficients.
+        let audio_path = nvkey::read(race, NVKEY_AUDIO_PATH).await?;
+        let groups = nvkey::read(race, NVKEY_GROUPS).await?;
+        if group_index(&groups, NVKEY_COEFFICIENTS)? != Some(group) {
+            return Err(Error::MissingGroup);
+        }
+
+        // Coefficients.
+        let partner = self::partner(race).await?;
+        for target in [partner, agent] {
+            nvkey::reclaim(race, target, self.coefficients.len()).await?;
+            nvkey::write(race, target, NVKEY_COEFFICIENTS, &self.coefficients).await?;
+        }
+
+        // Group table, unchanged, and space for the audio path table, which
+        // the app does not write.
+        for target in [partner, agent] {
+            nvkey::reclaim(race, target, groups.len()).await?;
+            nvkey::write(race, target, NVKEY_GROUPS, &groups).await?;
+            nvkey::reclaim(race, target, audio_path.len()).await?;
+        }
+
+        // Report the saved coefficients.
+        let mut status = vec![0x00];
+        status.extend_from_slice(&NVKEY_COEFFICIENTS.to_le_bytes());
+        for target in [partner, agent] {
+            let payload = race.call_to(target, CMD_SAVE_STATUS, status.clone()).await?;
+            nvkey::expect_success(CMD_SAVE_STATUS, payload)?;
+        }
+
+        // Read again by the app, then select the group.
+        nvkey::read(race, NVKEY_AUDIO_PATH).await?;
+        nvkey::read(race, NVKEY_GROUPS).await?;
+
+        set_group(race, group).await?;
+        if self::group(race).await? != group {
+            return Err(race::Error::InvalidResponse { command: CMD_GET_GROUP, payload: Bytes::new() }.into());
+        }
+
+        Ok(group)
+    }
+}
+
+async fn partner(race: &Handle) -> Result<Target, Error> {
+    let partner = race.partner().await?.ok_or(Error::NoPartner)?;
+    Ok(Target::Relay(partner))
 }
 
 
@@ -669,6 +900,194 @@ mod test {
 
         // Two values differ in the least-significant bit due to rounding.
         assert!(mismatches <= 2, "{mismatches} mismatches");
+    }
+
+    #[test]
+    fn test_group_index() {
+        // As read from an AMIRON 300.
+        let groups = hex(&[
+            "07000200000010e401002ae402000000",
+            "11e401002be40100000012e401000000",
+            "13e40100000014e40100000015e40100",
+            "00002ce4",
+        ]);
+
+        assert_eq!(group_index(&groups, NVKEY_COEFFICIENTS), Ok(Some(7)));
+        assert_eq!(group_index(&groups, 0xe411), Ok(Some(2)));
+        assert_eq!(group_index(&groups, 0xe4ff), Ok(None));
+        assert_eq!(group_index(&groups[..groups.len() - 1], NVKEY_COEFFICIENTS), Err(Error::InvalidData));
+    }
+
+    /// Simulated buds answering all commands of the save sequence. Records
+    /// `(partner, command, payload)` for each command.
+    async fn simulate(mut port: race::Port, groups: Vec<u8>, group: u8) -> Vec<(bool, u16, Vec<u8>)> {
+        use race::{Frame, FrameKind};
+
+        let mut log = Vec::new();
+        let mut selected = 1;
+
+        while let Some(frame) = port.outgoing.recv().await {
+            let (partner, command, payload) = if frame.command == race::CMD_RELAY {
+                let mut inner = bytes::BytesMut::from(&frame.payload[2..]);
+                let inner = Frame::decode(&mut inner).unwrap().unwrap();
+                (true, inner.command, inner.payload)
+            } else {
+                (false, frame.command, frame.payload)
+            };
+
+            log.push((partner, command, payload.to_vec()));
+
+            let response: Vec<u8> = match command {
+                race::CMD_RELAY_DESTINATIONS => vec![0x05, 0x06],
+                nvkey::READ => {
+                    let data: &[u8] = match u16::from_le_bytes([payload[0], payload[1]]) {
+                        NVKEY_GROUPS => &groups,
+                        NVKEY_AUDIO_PATH => &[0x02, 0x00, 0x00, 0x00, 0x02, 0xe4, 0x01, 0x00, 0x03, 0xe4],
+                        _ => &[],
+                    };
+                    let mut r = (data.len() as u16).to_le_bytes().to_vec();
+                    r.extend_from_slice(data);
+                    r
+                },
+                nvkey::RECLAIM => vec![0x01],
+                nvkey::WRITE | CMD_SAVE_STATUS => vec![0x00],
+                CMD_SET_GROUP => {
+                    selected = payload[2];
+                    vec![0x00, 0x00, 0x00]
+                },
+                CMD_GET_GROUP => vec![0x00, 0x00, 0x00, selected],
+                c => panic!("unexpected command 0x{c:04x}"),
+            };
+
+            if partner {
+                let mut inner = bytes::BytesMut::new();
+                Frame::new(FrameKind::Response, command, response).encode(&mut inner);
+                let mut outer = vec![0x05, 0x06];
+                outer.extend_from_slice(&inner);
+                port.incoming.send(Frame::new(FrameKind::Response, race::CMD_RELAY, vec![0x00])).unwrap();
+                port.incoming.send(Frame::new(FrameKind::Indication, race::CMD_RELAY, outer)).unwrap();
+            } else {
+                port.incoming.send(Frame::new(FrameKind::Response, command, response)).unwrap();
+            }
+
+            if command == CMD_GET_GROUP && selected == group {
+                break;
+            }
+        }
+
+        log
+    }
+
+    #[tokio::test]
+    async fn test_save() {
+        let groups = hex(&[
+            "07000200000010e401002ae402000000",
+            "11e401002be40100000012e401000000",
+            "13e40100000014e40100000015e40100",
+            "00002ce4",
+        ]);
+
+        let stored = Stored {
+            ui_data: Bytes::from(ui_data()),
+            ui_ext: Bytes::from(ui_ext()),
+            rescale: Bytes::from(encode_rescale(0.0)),
+            coefficients: Bytes::from(coefficients()),
+        };
+
+        let (race, port) = race::channel();
+        let device = tokio::spawn(simulate(port, groups.clone(), 7));
+
+        assert_eq!(stored.save(&race).await, Ok(7));
+        let log = device.await.unwrap();
+
+        // Commands without payloads: partner flag, command, and NVKey ID,
+        // length, or other parameters.
+        let le = |v: usize| (v as u16).to_le_bytes().to_vec();
+        let key = |k: u16| k.to_le_bytes().to_vec();
+        let (a, p) = (false, true);
+
+        let expected: Vec<(bool, u16, Vec<u8>)> = vec![
+            (a, nvkey::READ, [key(NVKEY_GROUPS), le(1000)].concat()),
+            (a, race::CMD_RELAY_DESTINATIONS, vec![]),
+            (p, nvkey::RECLAIM, le(185)),
+            (p, nvkey::WRITE, key(NVKEY_UI_DATA)),
+            (a, nvkey::RECLAIM, le(185)),
+            (a, nvkey::WRITE, key(NVKEY_UI_DATA)),
+            (a, race::CMD_RELAY_DESTINATIONS, vec![]),
+            (p, nvkey::RECLAIM, le(185)),
+            (p, nvkey::WRITE, key(NVKEY_UI_EXT)),
+            (a, nvkey::RECLAIM, le(18)),
+            (a, nvkey::WRITE, key(NVKEY_UI_EXT)),
+            (p, nvkey::WRITE, key(NVKEY_RESCALE)),
+            (a, nvkey::WRITE, key(NVKEY_RESCALE)),
+            (a, nvkey::READ, [key(NVKEY_AUDIO_PATH), le(1000)].concat()),
+            (a, nvkey::READ, [key(NVKEY_GROUPS), le(1000)].concat()),
+            (a, race::CMD_RELAY_DESTINATIONS, vec![]),
+            (p, nvkey::RECLAIM, le(444)),
+            (p, nvkey::WRITE, key(NVKEY_COEFFICIENTS)),
+            (a, nvkey::RECLAIM, le(444)),
+            (a, nvkey::WRITE, key(NVKEY_COEFFICIENTS)),
+            (p, nvkey::RECLAIM, le(52)),
+            (p, nvkey::WRITE, key(NVKEY_GROUPS)),
+            (p, nvkey::RECLAIM, le(10)),
+            (a, nvkey::RECLAIM, le(52)),
+            (a, nvkey::WRITE, key(NVKEY_GROUPS)),
+            (a, nvkey::RECLAIM, le(10)),
+            (p, CMD_SAVE_STATUS, vec![0x00, 0x2c, 0xe4]),
+            (a, CMD_SAVE_STATUS, vec![0x00, 0x2c, 0xe4]),
+            (a, nvkey::READ, [key(NVKEY_AUDIO_PATH), le(1000)].concat()),
+            (a, nvkey::READ, [key(NVKEY_GROUPS), le(1000)].concat()),
+            (a, CMD_SET_GROUP, vec![0x00, 0x00, 0x07]),
+            (a, CMD_GET_GROUP, vec![0x00, 0x00]),
+        ];
+
+        let summary: Vec<(bool, u16, Vec<u8>)> = log.iter()
+            .map(|(p, c, payload)| {
+                let short = if *c == nvkey::WRITE { payload[..2].to_vec() } else { payload.clone() };
+                (*p, *c, short)
+            })
+            .collect();
+        assert_eq!(summary, expected);
+
+        // Written data.
+        let written = |k: u16| {
+            log.iter()
+                .filter(|(_, c, p)| *c == nvkey::WRITE && p[..2] == key(k))
+                .map(|(_, _, p)| p[2..].to_vec())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(written(NVKEY_UI_DATA), [ui_data(), ui_data()]);
+        assert_eq!(written(NVKEY_UI_EXT), [ui_ext(), ui_ext()]);
+        assert_eq!(written(NVKEY_RESCALE), [vec![0; 8], vec![0; 8]]);
+        assert_eq!(written(NVKEY_COEFFICIENTS), [coefficients(), coefficients()]);
+        assert_eq!(written(NVKEY_GROUPS), [groups.clone(), groups]);
+    }
+
+    #[tokio::test]
+    async fn test_save_missing_group() {
+        // Group table without the coefficients: nothing is written.
+        let groups = hex(&["01000100000010e4"]);
+
+        let stored = Stored {
+            ui_data: Bytes::from(ui_data()),
+            ui_ext: Bytes::from(ui_ext()),
+            rescale: Bytes::from(encode_rescale(0.0)),
+            coefficients: Bytes::from(coefficients()),
+        };
+
+        let (race, mut port) = race::channel();
+        let device = tokio::spawn(async move {
+            let read = port.outgoing.recv().await.unwrap();
+            assert_eq!(read.command, nvkey::READ);
+            let mut r = (groups.len() as u16).to_le_bytes().to_vec();
+            r.extend_from_slice(&groups);
+            port.incoming.send(race::Frame::new(race::FrameKind::Response, nvkey::READ, r)).unwrap();
+            port
+        });
+
+        assert_eq!(stored.save(&race).await, Err(Error::MissingGroup));
+        let mut port = device.await.unwrap();
+        assert!(port.outgoing.try_recv().is_err());
     }
 
     #[test]

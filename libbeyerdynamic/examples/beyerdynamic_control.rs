@@ -12,11 +12,19 @@
 //!   eq <band> <gain>                    set the gain of a custom EQ band in dB (AVENTHO 300)
 //!   eq-preview <gain>...                apply gains for all custom EQ bands in dB without
 //!                                       storing them (AMIRON 300, custom EQ must be selected)
+//!   eq-save <gain>...                   store gains for all custom EQ bands in dB on both buds
+//!                                       and select the custom EQ (AMIRON 300)
+//!   eq-backup <file>                    save the stored custom EQ of both buds to a file
+//!                                       (AMIRON 300)
+//!   eq-restore <file>                   store a custom EQ saved with eq-backup on both buds
+//!                                       (AMIRON 300)
 
 mod common;
 
 use anyhow::{Context, Result, bail};
 
+use airoha::peq::Stored;
+use airoha::race::Target;
 use beyerdynamic::Service;
 use beyerdynamic::controls::{Action, Gesture, MediaControl, Side, Slot, VoicePrompts};
 
@@ -34,21 +42,21 @@ async fn run() -> Result<()> {
     }
 
     let (mut client, race) = common::connect(&args[0]).await?;
-    let service = Service::new(client.handle()).with_race(race);
+    let service = Service::new(client.handle()).with_race(race.clone());
 
     tokio::select! {
         res = client.run() => {
             res?;
             bail!("client terminated unexpectedly");
         },
-        res = command(&service, &args[1], &args[2..]) => res?,
+        res = command(&service, &race, &args[1], &args[2..]) => res?,
     }
 
     client.terminate().await?;
     Ok(())
 }
 
-async fn command(service: &Service, command: &str, args: &[String]) -> Result<()> {
+async fn command(service: &Service, race: &airoha::race::Handle, command: &str, args: &[String]) -> Result<()> {
     match (command, args) {
         ("name", [name]) => {
             println!("Renaming to '{name}'");
@@ -126,10 +134,89 @@ async fn command(service: &Service, command: &str, args: &[String]) -> Result<()
             service.preview_custom_eq(&gains).await?;
             println!("Applied {gains:?}");
         },
+        ("eq-save", gains) if !gains.is_empty() => {
+            let gains = gains.iter()
+                .map(|g| g.parse::<f32>().context("invalid gain"))
+                .collect::<Result<Vec<_>>>()?;
+
+            service.save_custom_eq(&gains).await?;
+            println!("Stored {gains:?}");
+        },
+        ("eq-backup", [file]) => {
+            let partner = race.partner().await?.context("partner bud not connected")?;
+
+            let mut out = String::new();
+            for (name, target) in [("agent", Target::Agent), ("partner", Target::Relay(partner))] {
+                let stored = Stored::read(race, target).await?;
+                for (key, data) in stored_entries(&stored) {
+                    out.push_str(&format!("{name} {key} {}\n", hex(data)));
+                }
+            }
+
+            std::fs::write(file, &out)?;
+            print!("{out}");
+        },
+        ("eq-restore", [file]) => {
+            let text = std::fs::read_to_string(file)?;
+
+            let mut entries = std::collections::HashMap::new();
+            for line in text.lines() {
+                let [name, key, data] = line.split(' ').collect::<Vec<_>>()[..] else {
+                    bail!("invalid line '{line}'");
+                };
+                entries.insert((name.to_string(), key.to_string()), unhex(data)?);
+            }
+
+            let get = |name: &str, key: &str| {
+                entries.get(&(name.to_string(), key.to_string()))
+                    .cloned()
+                    .with_context(|| format!("missing {name} {key}"))
+            };
+            let stored = |name: &str| -> Result<Stored> {
+                Ok(Stored {
+                    ui_data: get(name, "ui_data")?.into(),
+                    ui_ext: get(name, "ui_ext")?.into(),
+                    rescale: get(name, "rescale")?.into(),
+                    coefficients: get(name, "coefficients")?.into(),
+                })
+            };
+
+            let stored_agent = stored("agent")?;
+            if stored_agent != stored("partner")? {
+                bail!("backup holds different curves for both buds");
+            }
+
+            service.set(beyerdynamic::settings::SettingValue::EqPreset(beyerdynamic::types::EqPreset::Custom)).await?;
+            let group = stored_agent.save(race).await?;
+            println!("Restored, group {group}");
+        },
         _ => bail!("invalid command or arguments"),
     }
 
     Ok(())
+}
+
+fn stored_entries(stored: &Stored) -> [(&'static str, &[u8]); 4] {
+    [
+        ("ui_data", &stored.ui_data),
+        ("ui_ext", &stored.ui_ext),
+        ("rescale", &stored.rescale),
+        ("coefficients", &stored.coefficients),
+    ]
+}
+
+fn hex(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Result<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        bail!("invalid hex data");
+    }
+
+    (0..s.len()).step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).context("invalid hex data"))
+        .collect()
 }
 
 fn parse<T: Copy>(s: &str, values: &[T], name: fn(&T) -> &'static str) -> Result<T> {

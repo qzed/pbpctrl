@@ -14,7 +14,7 @@ use tokio::time::Instant;
 
 use crate::controls::{MediaControl, PlayStatus, TouchControls, VoicePrompts};
 use crate::settings::{InvalidValue, SettingId, SettingValue};
-use crate::types::{Battery, Color, FirmwareVersion, InvalidPayload, Model, RemainingTime};
+use crate::types::{Battery, Color, EqPreset, FirmwareVersion, InvalidPayload, Model, RemainingTime};
 use crate::{eq, FEATURE, VENDOR};
 
 
@@ -413,10 +413,60 @@ impl Service {
     /// which has been verified for curves with at least one gain of 0 dB or
     /// more.
     pub async fn preview_custom_eq(&self, gains: &[f32]) -> Result<(), Error> {
+        self.require_model(Model::Amiron300).await?;
+
+        let curve = self.airoha_curve(gains).await?;
+        self.apply_airoha_curve(&curve).await
+    }
+
+    /// Store the given gains of the custom EQ, in dB, see
+    /// [`eq::GAIN_RANGE`], and select the custom EQ. Only supported by the
+    /// AMIRON 300, which requires a RACE channel (see
+    /// [`Service::with_race`]) and both buds to be connected.
+    ///
+    /// Takes one gain for each band of [`Service::custom_eq`], and keeps
+    /// their other parameters. At least one gain must be 0 dB or more, see
+    /// [`Service::preview_custom_eq`].
+    ///
+    /// Follows the sequence of the beyerdynamic app, which writes the curve
+    /// to both buds. If this fails midway, the buds may hold different or
+    /// incomplete curves until the next successful call.
+    ///
+    /// Selecting an EQ preset again (including the custom one) makes the buds
+    /// play a flat curve instead of the stored one, until this is called
+    /// again. The beyerdynamic app does the same whenever a custom preset is
+    /// chosen.
+    pub async fn save_custom_eq(&self, gains: &[f32]) -> Result<(), Error> {
+        use airoha::peq::{self, Stored};
+
+        self.require_model(Model::Amiron300).await?;
+        let race = self.race()?;
+
+        if !gains.iter().any(|g| *g >= 0.0) {
+            return Err(Error::Unsupported);
+        }
+
+        let curve = self.airoha_curve(gains).await?;
+
+        // Selecting the preset selects the flat group, so do it first.
+        self.set(SettingValue::EqPreset(EqPreset::Custom)).await?;
+        self.apply_airoha_curve(&curve).await?;
+
+        let stored = Stored {
+            ui_data: curve.ui.encode().into(),
+            ui_ext: curve.ui_ext,
+            rescale: peq::encode_rescale(curve.rescale).into(),
+            coefficients: peq::encode_table(&curve.sets).into(),
+        };
+
+        stored.save(race).await?;
+        Ok(())
+    }
+
+    async fn airoha_curve(&self, gains: &[f32]) -> Result<AirohaCurve, Error> {
         use airoha::peq::{self, Coefficients, SampleRate, UiBand, UiExt};
         use airoha::nvkey;
 
-        self.require_model(Model::Amiron300).await?;
         let race = self.race()?;
 
         if gains.iter().any(|g| !eq::GAIN_RANGE.contains(g)) {
@@ -424,7 +474,8 @@ impl Service {
         }
 
         let mut ui = self.peq_ui_data().await?;
-        let ext = UiExt::decode(&nvkey::read(race, peq::NVKEY_UI_EXT).await?)?;
+        let ui_ext = nvkey::read(race, peq::NVKEY_UI_EXT).await?;
+        let ext = UiExt::decode(&ui_ext)?;
 
         // The app reads the master gain from the device, but its effect on
         // the coefficients has not been verified. It is zero in practice.
@@ -437,6 +488,8 @@ impl Service {
             return Err(Error::InvalidValue);
         }
 
+        // Unlike the app, which uses only 44.1 and 48 kHz while LDAC is off,
+        // keep the sample rates configured on the device.
         let filters: Vec<_> = ui.enabled().map(UiBand::filter).collect();
         let sets = ext.sample_rates().into_iter()
             .map(|rate| Coefficients::generate(&filters, rate))
@@ -445,12 +498,21 @@ impl Service {
         let Some(reference) = sets.iter().find(|s| s.rate == SampleRate::R44_1) else {
             return Err(Error::Peq(peq::Error::InvalidData));
         };
+        let rescale = reference.rescale();
+
+        Ok(AirohaCurve { ui, ui_ext, sets, rescale })
+    }
+
+    async fn apply_airoha_curve(&self, curve: &AirohaCurve) -> Result<(), Error> {
+        use airoha::peq;
+
+        let race = self.race()?;
 
         // Like the app: UI data first (not answered), then the coefficients.
-        race.send(peq::CMD_REALTIME_UI, peq::realtime_ui_payload(&ui, reference.rescale()))?;
+        race.send(peq::CMD_REALTIME_UI, peq::realtime_ui_payload(&curve.ui, curve.rescale))?;
 
         let command = peq::CMD_REALTIME_COEFFICIENTS;
-        let payload = peq::realtime_coefficients_payload(peq::PATH_A2DP, &sets);
+        let payload = peq::realtime_coefficients_payload(peq::PATH_A2DP, &curve.sets);
         let response = race.call(command, payload).await?;
 
         match response[..] {
@@ -609,6 +671,15 @@ fn single_byte(payload: &[u8]) -> Result<u8, InvalidPayload> {
         [value] => Ok(value),
         _ => Err(InvalidPayload),
     }
+}
+
+
+/// Custom EQ curve of the AMIRON 300, see [`airoha::peq`].
+struct AirohaCurve {
+    ui: airoha::peq::UiData,
+    ui_ext: Bytes,
+    sets: Vec<airoha::peq::Coefficients>,
+    rescale: f64,
 }
 
 
