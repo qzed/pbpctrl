@@ -3,7 +3,6 @@ mod output;
 
 use std::future::Future;
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -15,8 +14,8 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use headphones::{
-    known, ActionId, Battery, CancellationToken, Change, Connection, Description, Device, Driver, Error, FieldInfo,
-    Found, GroupId, Model, MonitorId, PropertyId, PropertyInfo, Record, Registry, Value, ValueKind,
+    known, ActionId, Battery, CancellationToken, Connection, Description, Device, Driver, Error, FieldInfo,
+    Found, GroupId, Model, MonitorId, PropertyId, PropertyInfo, Record, Registry, Store, Value, ValueKind,
 };
 
 use cli::{Args, Command, SourceCommand, TestCommand};
@@ -851,7 +850,6 @@ async fn cmd_source_show(ctx: &Ctx, device: &Device) -> Result<()> {
 
 /// Which values "monitor settings", "monitor status", and "monitor changes"
 /// print.
-#[derive(Default)]
 struct Watch {
     /// Settings or states, or both if not set.
     kind: Option<Kind>,
@@ -893,33 +891,48 @@ impl Watch {
 /// Print the values that the device reports changes of, followed by the
 /// changes, reconnecting when the connection is lost.
 async fn cmd_monitor_changes(ctx: &Ctx, watch: Watch) -> Result<()> {
-    let mut state = State { watch, ..State::default() };
-    let mut connection = Some(connect(&ctx.found).await?);
+    let (device, mut driver) = connect(&ctx.found).await?;
+    let store = drive(&mut driver, async { Ok(Store::for_device(&device).await?) }).await?;
+
+    let description = store.description().clone();
+    anyhow::ensure!(description.features.changes, "the device does not report changes");
+
+    let group = parse_group(&description, watch.group.as_deref())?;
+    let mut printed = Printed {
+        values: store.properties()
+            .filter(|p| watch.includes(p, &group))
+            .map(|p| (p.clone(), None))
+            .collect(),
+        battery: watch.battery(&description).then_some(None),
+        first: true,
+    };
+    anyhow::ensure!(!printed.values.is_empty() || printed.battery.is_some(), "the device reports no changes of these");
 
     eprintln!("Waiting for changes, press Ctrl-C to stop...");
 
+    tokio::select! {
+        res = print_changes(ctx, &store, &mut printed) => res,
+        res = sync(ctx, &store, (device, driver)) => res,
+        _ = ctx.stop.cancelled() => Ok(()),
+    }
+}
+
+/// Keep the store in sync with the device, reconnecting when the connection
+/// is lost.
+async fn sync(ctx: &Ctx, store: &Store, connection: Connection) -> Result<()> {
+    let mut connection = Some(connection);
+
     loop {
-        let reconnected = connection.is_none();
         let (device, mut driver) = match connection.take() {
             Some(connection) => connection,
-            None => tokio::select! {
-                res = reconnect(&ctx.found) => res?,
-                _ = ctx.stop.cancelled() => return Ok(()),
+            None => {
+                let connection = reconnect(&ctx.found).await?;
+                eprintln!("Reconnected.");
+                connection
             },
         };
 
-        if reconnected {
-            eprintln!("Reconnected.");
-        }
-
-        let task = async {
-            tokio::select! {
-                res = monitor_changes(ctx, &device, &mut state) => res,
-                _ = ctx.stop.cancelled() => Ok(()),
-            }
-        };
-
-        match drive(&mut driver, task).await {
+        match drive(&mut driver, async { Err::<(), _>(store.sync(&device).await.into()) }).await {
             Err(err) if is_connection_lost(&err) => {
                 tracing::debug!("connection lost: {err:#}");
                 eprintln!("Connection lost, reconnecting...");
@@ -929,18 +942,76 @@ async fn cmd_monitor_changes(ctx: &Ctx, watch: Watch) -> Result<()> {
     }
 }
 
-/// Last known values, kept across reconnects.
-#[derive(Default)]
-struct State {
-    watch: Watch,
-    description: Option<Arc<Description>>,
+/// Print the values of the store once connected, and then their changes.
+async fn print_changes(ctx: &Ctx, store: &Store, printed: &mut Printed) -> Result<()> {
+    let mut changes = store.changes();
+    let mut connected = store.watch_connected();
+
+    loop {
+        // Values read while connecting are printed once all are known.
+        if *connected.borrow_and_update() {
+            printed.update(ctx, store)?;
+        }
+
+        tokio::select! {
+            _ = changes.next() => {},
+            res = connected.changed() => res?,
+        }
+    }
+}
+
+/// Values printed last, to only print what has changed.
+struct Printed {
+    values: Vec<(PropertyInfo, Option<Value>)>,
 
     /// Battery levels, if watched.
     battery: Option<Option<Battery>>,
-    values: Vec<(PropertyInfo, Option<Value>)>,
+
+    /// Whether nothing has been printed yet.
+    first: bool,
 }
 
-impl State {
+impl Printed {
+    /// Print what has changed in the store.
+    fn update(&mut self, ctx: &Ctx, store: &Store) -> Result<()> {
+        let first = std::mem::replace(&mut self.first, false);
+
+        let battery = match &mut self.battery {
+            Some(old) if *old != store.battery() || first => {
+                *old = store.battery();
+                old.clone()
+            },
+            _ => None,
+        };
+
+        let mut changed = Vec::new();
+        for (property, old) in &mut self.values {
+            let value = store.get(&property.id);
+            if *old != value || first {
+                old.clone_from(&value);
+                changed.push((&*property, value));
+            }
+        }
+
+        if battery.is_none() && changed.is_empty() && !first {
+            return Ok(());
+        }
+
+        if ctx.json {
+            return print_line(self.json());
+        }
+
+        if let Some(battery) = battery {
+            print_line(format!("battery: {}", output::battery_line(&battery)))?;
+        }
+        for (property, value) in changed {
+            let value = value.map(|v| property.format(&v)).unwrap_or_else(|| "unknown".into());
+            print_line(format!("{}: {value}", property.id))?;
+        }
+
+        Ok(())
+    }
+
     fn json(&self) -> Json {
         let values = self.values.iter()
             .map(|(p, v)| (p.id.to_string(), v.as_ref().map(|v| output::value(&p.kind, v)).unwrap_or(Json::Null)))
@@ -953,124 +1024,8 @@ impl State {
         json.insert("values".into(), Json::Object(values));
         Json::Object(json)
     }
-
-    /// Update a value. Returns whether it is known and has changed.
-    fn update(&mut self, id: &PropertyId, value: Option<Value>) -> bool {
-        match self.values.iter_mut().find(|(p, _)| p.id == *id) {
-            Some((_, old)) if *old != value => {
-                *old = value;
-                true
-            },
-            _ => false,
-        }
-    }
-
-    /// Update the battery levels. Returns whether they have changed.
-    fn update_battery(&mut self, battery: Battery) -> bool {
-        match &mut self.battery {
-            Some(old) if old.as_ref() != Some(&battery) => {
-                *old = Some(battery);
-                true
-            },
-            _ => false,
-        }
-    }
-
-    fn print_value(&self, id: &PropertyId) -> Result<()> {
-        let Some((property, value)) = self.values.iter().find(|(p, _)| p.id == *id) else {
-            return Ok(());
-        };
-
-        let value = value.as_ref().map(|v| property.format(v)).unwrap_or_else(|| "unknown".into());
-        print_line(format!("{id}: {value}"))
-    }
-
-    fn print_battery(&self) -> Result<()> {
-        match &self.battery {
-            Some(Some(battery)) => print_line(format!("battery: {}", output::battery_line(battery))),
-            _ => Ok(()),
-        }
-    }
 }
 
-async fn monitor_changes(ctx: &Ctx, device: &Device, state: &mut State) -> Result<()> {
-    let description = device.describe().await?;
-    anyhow::ensure!(description.features.changes, "the device does not report changes");
-
-    let first = state.description.is_none();
-    if first {
-        let group = parse_group(&description, state.watch.group.as_deref())?;
-
-        state.values = description.properties.iter()
-            .filter(|p| state.watch.includes(p, &group))
-            .map(|p| (p.clone(), None))
-            .collect();
-        state.battery = state.watch.battery(&description).then_some(None);
-        state.description = Some(description.clone());
-
-        anyhow::ensure!(!state.values.is_empty() || state.battery.is_some(), "the device reports no changes of these");
-    }
-
-    // Subscribe first, so that no change is missed.
-    let mut changes = device.changes().await?;
-
-    // Current values. After reconnecting, only print those that changed.
-    let readable: Vec<_> = state.values.iter()
-        .filter(|(p, _)| p.access.read)
-        .map(|(p, _)| p.id.clone())
-        .collect();
-
-    let values = device.get_many(&readable).await?;
-
-    let mut changed = Vec::new();
-    for (id, value) in readable.iter().zip(values) {
-        if state.update(id, value.ok()) || first {
-            changed.push(id.clone());
-        }
-    }
-
-    let battery_changed = state.battery.is_some() && state.update_battery(device.battery().await?);
-
-    if ctx.json {
-        print_line(state.json())?;
-    } else {
-        if battery_changed {
-            state.print_battery()?;
-        }
-        for id in changed {
-            state.print_value(&id)?;
-        }
-    }
-
-    while let Some(change) = changes.next().await {
-        match change? {
-            Change::Property { id, value } => {
-                if !state.update(&id, value) {
-                    continue;
-                }
-                if !ctx.json {
-                    state.print_value(&id)?;
-                }
-            },
-            Change::Battery(battery) => {
-                if !state.update_battery(battery) {
-                    continue;
-                }
-                if !ctx.json {
-                    state.print_battery()?;
-                }
-            },
-            #[allow(unreachable_patterns)]
-            _ => continue,
-        }
-
-        if ctx.json {
-            print_line(state.json())?;
-        }
-    }
-
-    Err(Error::ConnectionLost(None).into())
-}
 
 /// Print the records of a monitor, reconnecting when the connection is lost.
 async fn cmd_monitor(ctx: &Ctx, id: &str, params: &[String]) -> Result<()> {
