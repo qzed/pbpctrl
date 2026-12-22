@@ -1,9 +1,12 @@
 //! Settings that can be read and changed.
 //!
 //! Each setting has a read command and a write command, the latter having the
-//! ID of the former plus one. Only settings whose values are known are
-//! included here. Others can be accessed via [`Service::read_raw`] and
-//! [`Service::write_raw`].
+//! ID of the former plus one. Some commands hold multiple settings as a list
+//! of entries, each one byte `(type << 2) | status`, e.g. the functions of the
+//! wearing detection. These are written one entry at a time.
+//!
+//! Only settings whose values are known are included here. Others can be
+//! accessed via [`Service::read_raw`] and [`Service::write_raw`].
 //!
 //! [`Service::read_raw`]: crate::Service::read_raw
 //! [`Service::write_raw`]: crate::Service::write_raw
@@ -11,9 +14,9 @@
 use std::fmt;
 use std::str::FromStr;
 
-use num_enum::FromPrimitive;
+use num_enum::{FromPrimitive, IntoPrimitive};
 
-use crate::types::{AncMode, EqPreset, InvalidPayload};
+use crate::types::{AncMode, EqPreset, InvalidPayload, Model};
 
 
 /// Error returned when a setting value cannot be written.
@@ -53,15 +56,51 @@ pub enum SettingId {
     /// Time after which the device turns off when not in use.
     AutoOff,
 
+    /// Voice assistant of the connected phone.
+    VoiceAssistant,
+
+    /// Voice prompts, e.g. when changing the ANC mode.
+    VoicePrompts,
+
+    /// Wearing detection: Pause and resume playback.
+    WearingPlayPause,
+
+    /// Wearing detection: Accept and end calls.
+    WearingCalls,
+
+    /// Wearing detection: Turn off the touch controls.
+    WearingTouchControls,
+
     /// Low latency (gaming) mode.
     LowLatency,
+
+    /// LED brightness.
+    LedBrightness,
+
+    /// Sidetone, i.e. hearing your own voice during calls.
+    Sidetone,
+
+    /// Volume of the sidetone.
+    SidetoneLevel,
+
+    /// Dolby Atmos (stereo virtualizer).
+    DolbyAtmos,
+
+    /// Dolby head tracking.
+    HeadTracking,
 
     /// Use of the LDAC codec. The device restarts after changing this.
     Ldac,
 }
 
+/// Wearing detection.
+const WEARING: u8 = 0x64;
+
+/// Dolby features.
+const DOLBY: u8 = 0x7c;
+
 impl SettingId {
-    pub const ALL: [SettingId; 9] = [
+    pub const ALL: [SettingId; 19] = [
         SettingId::AncMode,
         SettingId::AncLevel,
         SettingId::TransparencyLevel,
@@ -69,9 +108,66 @@ impl SettingId {
         SettingId::AdaptiveAnc,
         SettingId::EqPreset,
         SettingId::AutoOff,
+        SettingId::VoiceAssistant,
+        SettingId::VoicePrompts,
+        SettingId::WearingPlayPause,
+        SettingId::WearingCalls,
+        SettingId::WearingTouchControls,
         SettingId::LowLatency,
+        SettingId::LedBrightness,
+        SettingId::Sidetone,
+        SettingId::SidetoneLevel,
+        SettingId::DolbyAtmos,
+        SettingId::HeadTracking,
         SettingId::Ldac,
     ];
+
+    /// Settings supported by the given model, according to the app. Devices
+    /// do not necessarily reject other settings, and the AMIRON 300 does not
+    /// respond at all to unsupported commands.
+    pub fn supported(model: Model) -> &'static [SettingId] {
+        const AMIRON_300: &[SettingId] = &[
+            SettingId::AncMode,
+            SettingId::AncLevel,
+            SettingId::TransparencyLevel,
+            SettingId::WindNoiseReduction,
+            SettingId::AdaptiveAnc,
+            SettingId::EqPreset,
+            SettingId::AutoOff,
+            SettingId::VoiceAssistant,
+            SettingId::VoicePrompts,
+            SettingId::WearingPlayPause,
+            SettingId::WearingCalls,
+            SettingId::WearingTouchControls,
+            SettingId::LowLatency,
+            SettingId::Sidetone,
+            SettingId::Ldac,
+        ];
+
+        const AVENTHO_300: &[SettingId] = &[
+            SettingId::AncMode,
+            SettingId::AncLevel,
+            SettingId::TransparencyLevel,
+            SettingId::EqPreset,
+            SettingId::AutoOff,
+            SettingId::VoiceAssistant,
+            SettingId::VoicePrompts,
+            SettingId::WearingPlayPause,
+            SettingId::WearingCalls,
+            SettingId::WearingTouchControls,
+            SettingId::LedBrightness,
+            SettingId::Sidetone,
+            SettingId::SidetoneLevel,
+            SettingId::DolbyAtmos,
+            SettingId::HeadTracking,
+        ];
+
+        match model {
+            Model::Amiron300 => AMIRON_300,
+            Model::Aventho300 => AVENTHO_300,
+            Model::Unknown(_) => &Self::ALL,
+        }
+    }
 
     /// ID of the command for reading this setting.
     pub fn read_command(&self) -> u8 {
@@ -82,8 +178,15 @@ impl SettingId {
             Self::AdaptiveAnc => 0x37,
             Self::EqPreset => 0x44,
             Self::AutoOff => 0x4c,
+            Self::VoiceAssistant => 0x4e,
+            Self::VoicePrompts => 0x5e,
             Self::AncMode => 0x60,
             Self::LowLatency => 0x62,
+            Self::WearingPlayPause | Self::WearingCalls | Self::WearingTouchControls => WEARING,
+            Self::LedBrightness => 0x68,
+            Self::Sidetone => 0x70,
+            Self::SidetoneLevel => 0x72,
+            Self::DolbyAtmos | Self::HeadTracking => DOLBY,
             Self::Ldac => 0x7e,
         }
     }
@@ -91,6 +194,19 @@ impl SettingId {
     /// ID of the command for writing this setting.
     pub fn write_command(&self) -> u8 {
         self.read_command() + 1
+    }
+
+    /// Type of the entry holding this setting, for commands with lists of
+    /// entries.
+    fn entry_type(&self) -> Option<u8> {
+        match self {
+            Self::WearingPlayPause => Some(0),
+            Self::WearingCalls => Some(1),
+            Self::WearingTouchControls => Some(2),
+            Self::DolbyAtmos => Some(0),
+            Self::HeadTracking => Some(1),
+            _ => None,
+        }
     }
 
     /// Name of this setting, as used by [`FromStr`].
@@ -103,9 +219,24 @@ impl SettingId {
             Self::AdaptiveAnc => "adaptive-anc",
             Self::EqPreset => "eq-preset",
             Self::AutoOff => "auto-off",
+            Self::VoiceAssistant => "voice-assistant",
+            Self::VoicePrompts => "voice-prompts",
+            Self::WearingPlayPause => "wearing-play-pause",
+            Self::WearingCalls => "wearing-calls",
+            Self::WearingTouchControls => "wearing-touch-controls",
             Self::LowLatency => "low-latency",
+            Self::LedBrightness => "led-brightness",
+            Self::Sidetone => "sidetone",
+            Self::SidetoneLevel => "sidetone-level",
+            Self::DolbyAtmos => "dolby-atmos",
+            Self::HeadTracking => "head-tracking",
             Self::Ldac => "ldac",
         }
+    }
+
+    /// Settings read via the given command.
+    pub fn for_read_command(command: u8) -> impl Iterator<Item = SettingId> {
+        Self::ALL.into_iter().filter(move |id| id.read_command() == command)
     }
 
     /// Decode the value of this setting from a read response or
@@ -126,11 +257,50 @@ impl SettingId {
                 };
                 SettingValue::AutoOff(AutoOff::from_minutes(minutes))
             },
+            Self::VoiceAssistant => SettingValue::VoiceAssistant(!bool(payload)?),
+            Self::VoicePrompts => SettingValue::VoicePrompts(!bool(payload)?),
+            Self::WearingPlayPause => SettingValue::WearingPlayPause(self.wearing(payload)?),
+            Self::WearingCalls => SettingValue::WearingCalls(self.wearing(payload)?),
+            Self::WearingTouchControls => SettingValue::WearingTouchControls(self.wearing(payload)?),
             Self::LowLatency => SettingValue::LowLatency(bool(payload)?),
+            Self::LedBrightness => SettingValue::LedBrightness(LedBrightness::from_primitive(byte(payload)?)),
+            Self::Sidetone => SettingValue::Sidetone(!bool(payload)?),
+            Self::SidetoneLevel => SettingValue::SidetoneLevel(byte(payload)?),
+            Self::DolbyAtmos => SettingValue::DolbyAtmos(self.dolby(payload)?),
+            Self::HeadTracking => SettingValue::HeadTracking(self.dolby(payload)?),
             Self::Ldac => SettingValue::Ldac(bool(payload)?),
         };
 
         Ok(value)
+    }
+
+    /// Find the status of this setting in a list of entries.
+    fn entry(&self, payload: &[u8]) -> Result<u8, InvalidPayload> {
+        let ty = self.entry_type().ok_or(InvalidPayload)?;
+
+        payload.iter()
+            .find(|entry| *entry >> 2 == ty)
+            .map(|entry| entry & 0x03)
+            .ok_or(InvalidPayload)
+    }
+
+    /// Wearing detection functions: 0 on, 1 off.
+    fn wearing(&self, payload: &[u8]) -> Result<bool, InvalidPayload> {
+        match self.entry(payload)? {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err(InvalidPayload),
+        }
+    }
+
+    /// Dolby features: 0 off, 1 on, 2 on with Dolby decoding on the phone
+    /// (only written by the app if the phone has Dolby decoders).
+    fn dolby(&self, payload: &[u8]) -> Result<bool, InvalidPayload> {
+        match self.entry(payload)? {
+            0 => Ok(false),
+            1 | 2 => Ok(true),
+            _ => Err(InvalidPayload),
+        }
     }
 }
 
@@ -181,7 +351,20 @@ pub enum SettingValue {
     AdaptiveAnc(bool),
     EqPreset(EqPreset),
     AutoOff(AutoOff),
+    VoiceAssistant(bool),
+    VoicePrompts(bool),
+    WearingPlayPause(bool),
+    WearingCalls(bool),
+    WearingTouchControls(bool),
     LowLatency(bool),
+    LedBrightness(LedBrightness),
+    Sidetone(bool),
+
+    /// 1 to 5.
+    SidetoneLevel(u8),
+
+    DolbyAtmos(bool),
+    HeadTracking(bool),
     Ldac(bool),
 }
 
@@ -195,7 +378,17 @@ impl SettingValue {
             Self::AdaptiveAnc(_) => SettingId::AdaptiveAnc,
             Self::EqPreset(_) => SettingId::EqPreset,
             Self::AutoOff(_) => SettingId::AutoOff,
+            Self::VoiceAssistant(_) => SettingId::VoiceAssistant,
+            Self::VoicePrompts(_) => SettingId::VoicePrompts,
+            Self::WearingPlayPause(_) => SettingId::WearingPlayPause,
+            Self::WearingCalls(_) => SettingId::WearingCalls,
+            Self::WearingTouchControls(_) => SettingId::WearingTouchControls,
             Self::LowLatency(_) => SettingId::LowLatency,
+            Self::LedBrightness(_) => SettingId::LedBrightness,
+            Self::Sidetone(_) => SettingId::Sidetone,
+            Self::SidetoneLevel(_) => SettingId::SidetoneLevel,
+            Self::DolbyAtmos(_) => SettingId::DolbyAtmos,
+            Self::HeadTracking(_) => SettingId::HeadTracking,
             Self::Ldac(_) => SettingId::Ldac,
         }
     }
@@ -203,6 +396,11 @@ impl SettingValue {
     /// Encode this value as payload of the write command. Fails for unknown
     /// or out-of-range values.
     pub fn encode(&self) -> Result<Vec<u8>, InvalidValue> {
+        let id = self.id();
+
+        // Entry of a list, written on its own.
+        let entry = |status: u8| vec![(id.entry_type().unwrap() << 2) | status];
+
         let payload = match *self {
             Self::AncMode(AncMode::Unknown(_)) => return Err(InvalidValue),
             Self::AncMode(mode) => vec![mode.into()],
@@ -213,18 +411,28 @@ impl SettingValue {
             Self::EqPreset(EqPreset::Unknown(_)) => return Err(InvalidValue),
             Self::EqPreset(preset) => vec![preset.into()],
             Self::AutoOff(auto_off) => {
-                // Values above 255 minutes are encoded as 16-bit value
-                // according to PairFree. Untested, as the app only offers
-                // up to 120 minutes.
+                // Values above 255 minutes are encoded as 16-bit value, see
+                // the 360 minutes offered for the AVENTHO 300.
                 match auto_off.minutes() {
                     m @ 0..=255 => vec![m as u8],
                     m => m.to_be_bytes().to_vec(),
                 }
             },
-            Self::WindNoiseReduction(value)
-            | Self::AdaptiveAnc(value)
-            | Self::LowLatency(value)
-            | Self::Ldac(value) => vec![value as u8],
+            Self::LedBrightness(LedBrightness::Unknown(_)) => return Err(InvalidValue),
+            Self::LedBrightness(brightness) => vec![brightness.into()],
+            Self::SidetoneLevel(level @ 1..=5) => vec![level],
+            Self::SidetoneLevel(_) => return Err(InvalidValue),
+            Self::WearingPlayPause(on)
+            | Self::WearingCalls(on)
+            | Self::WearingTouchControls(on) => entry(!on as u8),
+            Self::DolbyAtmos(on) | Self::HeadTracking(on) => entry(on as u8),
+            Self::VoiceAssistant(on)
+            | Self::VoicePrompts(on)
+            | Self::Sidetone(on) => vec![!on as u8],
+            Self::WindNoiseReduction(on)
+            | Self::AdaptiveAnc(on)
+            | Self::LowLatency(on)
+            | Self::Ldac(on) => vec![on as u8],
         };
 
         Ok(payload)
@@ -235,13 +443,24 @@ impl fmt::Display for SettingValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AncMode(mode) => write!(f, "{mode}"),
-            Self::AncLevel(level) | Self::TransparencyLevel(level) => write!(f, "{level}"),
+            Self::AncLevel(level)
+            | Self::TransparencyLevel(level)
+            | Self::SidetoneLevel(level) => write!(f, "{level}"),
             Self::EqPreset(preset) => write!(f, "{preset}"),
             Self::AutoOff(auto_off) => write!(f, "{auto_off}"),
-            Self::WindNoiseReduction(value)
-            | Self::AdaptiveAnc(value)
-            | Self::LowLatency(value)
-            | Self::Ldac(value) => write!(f, "{}", if *value { "on" } else { "off" }),
+            Self::LedBrightness(brightness) => write!(f, "{brightness}"),
+            Self::WindNoiseReduction(on)
+            | Self::AdaptiveAnc(on)
+            | Self::VoiceAssistant(on)
+            | Self::VoicePrompts(on)
+            | Self::WearingPlayPause(on)
+            | Self::WearingCalls(on)
+            | Self::WearingTouchControls(on)
+            | Self::LowLatency(on)
+            | Self::Sidetone(on)
+            | Self::DolbyAtmos(on)
+            | Self::HeadTracking(on)
+            | Self::Ldac(on) => write!(f, "{}", if *on { "on" } else { "off" }),
         }
     }
 }
@@ -253,7 +472,7 @@ pub enum AutoOff {
     Never,
 
     /// Turn off after the given number of minutes. The app offers 15, 30, 60,
-    /// and 120 minutes.
+    /// and 120 minutes, and additionally 360 minutes for the AVENTHO 300.
     After { minutes: u16 },
 }
 
@@ -283,6 +502,39 @@ impl fmt::Display for AutoOff {
 }
 
 
+/// LED brightness.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoPrimitive, FromPrimitive)]
+pub enum LedBrightness {
+    Dark = 0,
+    Moderate = 1,
+    Bright = 2,
+
+    #[num_enum(catch_all)]
+    Unknown(u8),
+}
+
+impl LedBrightness {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Moderate => "moderate",
+            Self::Bright => "bright",
+            Self::Unknown(_) => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for LedBrightness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown(value) => write!(f, "unknown ({value})"),
+            _ => write!(f, "{}", self.as_str()),
+        }
+    }
+}
+
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -292,6 +544,10 @@ mod test {
         assert_eq!(SettingId::AncMode.read_command(), 0x60);
         assert_eq!(SettingId::AncMode.write_command(), 0x61);
         assert_eq!(SettingId::AutoOff.write_command(), 0x4d);
+        assert_eq!(SettingId::HeadTracking.write_command(), 0x7d);
+
+        let wearing: Vec<_> = SettingId::for_read_command(0x64).collect();
+        assert_eq!(wearing, [SettingId::WearingPlayPause, SettingId::WearingCalls, SettingId::WearingTouchControls]);
     }
 
     #[test]
@@ -303,6 +559,16 @@ mod test {
     }
 
     #[test]
+    fn test_supported() {
+        for model in [Model::Amiron300, Model::Aventho300, Model::Unknown(0)] {
+            assert!(SettingId::supported(model).contains(&SettingId::AncMode));
+        }
+
+        assert!(!SettingId::supported(Model::Amiron300).contains(&SettingId::DolbyAtmos));
+        assert!(!SettingId::supported(Model::Aventho300).contains(&SettingId::Ldac));
+    }
+
+    #[test]
     fn test_decode() {
         assert_eq!(SettingId::AncMode.decode(&[0x01]), Ok(SettingValue::AncMode(AncMode::Transparency)));
         assert_eq!(SettingId::AutoOff.decode(&[0x1e]), Ok(SettingValue::AutoOff(AutoOff::After { minutes: 30 })));
@@ -310,6 +576,26 @@ mod test {
         assert_eq!(SettingId::AutoOff.decode(&[0x01, 0x2c]), Ok(SettingValue::AutoOff(AutoOff::After { minutes: 300 })));
         assert_eq!(SettingId::Ldac.decode(&[0x02]), Err(InvalidPayload));
         assert_eq!(SettingId::AncLevel.decode(&[]), Err(InvalidPayload));
+
+        // Inverted values: 0 on, 1 off.
+        assert_eq!(SettingId::VoicePrompts.decode(&[0x00]), Ok(SettingValue::VoicePrompts(true)));
+        assert_eq!(SettingId::Sidetone.decode(&[0x01]), Ok(SettingValue::Sidetone(false)));
+        assert_eq!(SettingId::VoiceAssistant.decode(&[0x00]), Ok(SettingValue::VoiceAssistant(true)));
+
+        // Values read from the AVENTHO 300.
+        let wearing = [0x00, 0x05, 0x08];
+        assert_eq!(SettingId::WearingPlayPause.decode(&wearing), Ok(SettingValue::WearingPlayPause(true)));
+        assert_eq!(SettingId::WearingCalls.decode(&wearing), Ok(SettingValue::WearingCalls(false)));
+        assert_eq!(SettingId::WearingTouchControls.decode(&wearing), Ok(SettingValue::WearingTouchControls(true)));
+
+        let dolby = [0x01, 0x04];
+        assert_eq!(SettingId::DolbyAtmos.decode(&dolby), Ok(SettingValue::DolbyAtmos(true)));
+        assert_eq!(SettingId::HeadTracking.decode(&dolby), Ok(SettingValue::HeadTracking(false)));
+        assert_eq!(SettingId::DolbyAtmos.decode(&[0x02, 0x05]), Ok(SettingValue::DolbyAtmos(true)));
+        assert_eq!(SettingId::HeadTracking.decode(&[0x00]), Err(InvalidPayload));
+
+        assert_eq!(SettingId::LedBrightness.decode(&[0x01]), Ok(SettingValue::LedBrightness(LedBrightness::Moderate)));
+        assert_eq!(SettingId::SidetoneLevel.decode(&[0x03]), Ok(SettingValue::SidetoneLevel(3)));
     }
 
     #[test]
@@ -321,12 +607,20 @@ mod test {
         assert_eq!(SettingValue::AutoOff(AutoOff::After { minutes: 120 }).encode(), Ok(vec![0x78]));
         assert_eq!(SettingValue::AutoOff(AutoOff::Never).encode(), Ok(vec![0x00]));
         assert_eq!(SettingValue::Ldac(true).encode(), Ok(vec![0x01]));
+        assert_eq!(SettingValue::WearingCalls(false).encode(), Ok(vec![0x05]));
+        assert_eq!(SettingValue::VoicePrompts(false).encode(), Ok(vec![0x01]));
 
-        assert_eq!(SettingValue::AutoOff(AutoOff::After { minutes: 300 }).encode(), Ok(vec![0x01, 0x2c]));
+        // Single Dolby entries, verified with the AVENTHO 300.
+        assert_eq!(SettingValue::DolbyAtmos(true).encode(), Ok(vec![0x01]));
+        assert_eq!(SettingValue::HeadTracking(false).encode(), Ok(vec![0x04]));
+
+        assert_eq!(SettingValue::AutoOff(AutoOff::After { minutes: 360 }).encode(), Ok(vec![0x01, 0x68]));
 
         assert_eq!(SettingValue::AncMode(AncMode::Unknown(3)).encode(), Err(InvalidValue));
         assert_eq!(SettingValue::AncLevel(6).encode(), Err(InvalidValue));
         assert_eq!(SettingValue::TransparencyLevel(6).encode(), Err(InvalidValue));
         assert_eq!(SettingValue::EqPreset(EqPreset::Unknown(1)).encode(), Err(InvalidValue));
+        assert_eq!(SettingValue::SidetoneLevel(0).encode(), Err(InvalidValue));
+        assert_eq!(SettingValue::LedBrightness(LedBrightness::Unknown(3)).encode(), Err(InvalidValue));
     }
 }

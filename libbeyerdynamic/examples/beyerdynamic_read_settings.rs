@@ -68,11 +68,18 @@ async fn read(service: &Service) -> Result<()> {
     }
     println!();
 
+    // Only read supported settings, the AMIRON 300 does not respond to
+    // others at all.
+    let model = service.model().await?;
+
     println!("Settings:");
-    for id in SettingId::ALL {
+    for &id in SettingId::supported(model) {
         print(id.name(), service.get(id).await);
     }
-    print("adaptive-anc-level (current)", service.adaptive_anc_level().await);
+
+    if SettingId::supported(model).contains(&SettingId::AdaptiveAnc) {
+        print("adaptive-anc-level (current)", service.adaptive_anc_level().await);
+    }
 
     Ok(())
 }

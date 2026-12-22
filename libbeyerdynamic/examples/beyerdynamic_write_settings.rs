@@ -1,25 +1,35 @@
 //! Change a setting on a beyerdynamic device and read it back.
 //!
 //! Usage:
-//!   cargo run -p beyerdynamic --example beyerdynamic_write_settings -- <bluetooth-device-address> <setting> <value>
+//!   cargo                   run -p beyerdynamic --example beyerdynamic_write_settings -- <bluetooth-device-address> <setting> <value>
 //!
 //! Settings and values:
-//!   anc-mode              off, transparency, anc
-//!   anc-level             0 to 5
-//!   transparency-level    0 to 5
-//!   wind-noise-reduction  on, off
-//!   adaptive-anc          on, off
-//!   eq-preset             off, custom, bass, smooth, loudness, neutral, speech
-//!   auto-off              never, or minutes
-//!   low-latency           on, off
-//!   ldac                  on, off (restarts the device)
+//!   anc-mode                off, transparency, anc
+//!   anc-level               0 to 5
+//!   transparency-level      0 to 5
+//!   wind-noise-reduction    on, off
+//!   adaptive-anc            on, off
+//!   eq-preset               off, custom, bass, smooth, loudness, neutral, speech
+//!   auto-off                never, or minutes
+//!   voice-assistant         on, off
+//!   voice-prompts           on, off
+//!   wearing-play-pause      on, off
+//!   wearing-calls           on, off
+//!   wearing-touch-controls  on, off
+//!   low-latency             on, off
+//!   led-brightness          dark, moderate, bright
+//!   sidetone                on, off
+//!   sidetone-level          1 to 5
+//!   dolby-atmos             on, off
+//!   head-tracking           on, off
+//!   ldac                    on, off (restarts the device)
 
 mod common;
 
 use anyhow::{Context, Result, bail};
 
 use beyerdynamic::Service;
-use beyerdynamic::settings::{AutoOff, SettingId, SettingValue};
+use beyerdynamic::settings::{AutoOff, LedBrightness, SettingId, SettingValue};
 use beyerdynamic::types::{AncMode, EqPreset};
 
 
@@ -94,7 +104,20 @@ fn parse_value(id: SettingId, s: &str) -> Result<SettingValue> {
             "never" => SettingValue::AutoOff(AutoOff::Never),
             s => SettingValue::AutoOff(AutoOff::from_minutes(s.parse()?)),
         },
+        SettingId::VoiceAssistant => SettingValue::VoiceAssistant(parse_bool(s)?),
+        SettingId::VoicePrompts => SettingValue::VoicePrompts(parse_bool(s)?),
+        SettingId::WearingPlayPause => SettingValue::WearingPlayPause(parse_bool(s)?),
+        SettingId::WearingCalls => SettingValue::WearingCalls(parse_bool(s)?),
+        SettingId::WearingTouchControls => SettingValue::WearingTouchControls(parse_bool(s)?),
         SettingId::LowLatency => SettingValue::LowLatency(parse_bool(s)?),
+        SettingId::LedBrightness => {
+            let values = [LedBrightness::Dark, LedBrightness::Moderate, LedBrightness::Bright];
+            SettingValue::LedBrightness(parse_enum(s, &values, LedBrightness::as_str)?)
+        },
+        SettingId::Sidetone => SettingValue::Sidetone(parse_bool(s)?),
+        SettingId::SidetoneLevel => SettingValue::SidetoneLevel(s.parse()?),
+        SettingId::DolbyAtmos => SettingValue::DolbyAtmos(parse_bool(s)?),
+        SettingId::HeadTracking => SettingValue::HeadTracking(parse_bool(s)?),
         SettingId::Ldac => SettingValue::Ldac(parse_bool(s)?),
     };
 
