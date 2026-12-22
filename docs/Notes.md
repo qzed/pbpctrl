@@ -248,6 +248,7 @@ The response to the write is the mode the buds are in afterwards, i.e. the writt
 They do not switch while a bud is not worn (out of the ear, but not in the case), even though the write is acknowledged, while switching via touch controls still works then.
 The app shows the mode of the response, so that it stays in the previous one.
 Taking a bud out does not change the mode, and command `15` still reports both buds as connected.
+Other settings, e.g. the transparency level and wind noise reduction, are still applied then.
 
 ### ANC and Transparency Levels
 
