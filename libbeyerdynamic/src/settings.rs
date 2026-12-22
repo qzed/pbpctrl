@@ -12,6 +12,7 @@
 //! [`Service::write_raw`]: crate::Service::write_raw
 
 use std::fmt;
+use std::ops::RangeInclusive;
 use std::str::FromStr;
 
 use num_enum::{FromPrimitive, IntoPrimitive};
@@ -174,6 +175,91 @@ impl SettingId {
             Model::Aventho300 => AVENTHO_300,
             Model::Unknown(_) => &Self::ALL,
         }
+    }
+
+    /// Values the beyerdynamic app offers for this setting on the given
+    /// model. Devices may accept others, e.g. ANC level 0 on the AVENTHO 300.
+    pub fn values(&self, model: Model) -> Values {
+        const AUTO_OFF: &[SettingValue] = &[
+            SettingValue::AutoOff(AutoOff::After { minutes: 15 }),
+            SettingValue::AutoOff(AutoOff::After { minutes: 30 }),
+            SettingValue::AutoOff(AutoOff::After { minutes: 60 }),
+            SettingValue::AutoOff(AutoOff::After { minutes: 120 }),
+            SettingValue::AutoOff(AutoOff::Never),
+        ];
+
+        const AUTO_OFF_LONG: &[SettingValue] = &[
+            SettingValue::AutoOff(AutoOff::After { minutes: 15 }),
+            SettingValue::AutoOff(AutoOff::After { minutes: 30 }),
+            SettingValue::AutoOff(AutoOff::After { minutes: 60 }),
+            SettingValue::AutoOff(AutoOff::After { minutes: 120 }),
+            SettingValue::AutoOff(AutoOff::After { minutes: 360 }),
+            SettingValue::AutoOff(AutoOff::Never),
+        ];
+
+        let levels = match model {
+            Model::Aventho300 => 1..=5,
+            _ => 0..=5,
+        };
+
+        match self {
+            Self::AncMode => Values::List(&[
+                SettingValue::AncMode(AncMode::Off),
+                SettingValue::AncMode(AncMode::Anc),
+                SettingValue::AncMode(AncMode::Transparency),
+            ]),
+            Self::AncLevel | Self::TransparencyLevel => Values::Range(levels),
+            Self::EqPreset => Values::List(&[
+                SettingValue::EqPreset(EqPreset::Off),
+                SettingValue::EqPreset(EqPreset::Bass),
+                SettingValue::EqPreset(EqPreset::Smooth),
+                SettingValue::EqPreset(EqPreset::Loudness),
+                SettingValue::EqPreset(EqPreset::Neutral),
+                SettingValue::EqPreset(EqPreset::Speech),
+                SettingValue::EqPreset(EqPreset::Custom),
+            ]),
+            Self::AutoOff => match model {
+                Model::Amiron300 => Values::List(AUTO_OFF),
+                _ => Values::List(AUTO_OFF_LONG),
+            },
+            Self::VoicePromptLanguage => Values::List(&[
+                SettingValue::VoicePromptLanguage(Language::English),
+                SettingValue::VoicePromptLanguage(Language::German),
+            ]),
+            Self::LedBrightness => Values::List(&[
+                SettingValue::LedBrightness(LedBrightness::Dark),
+                SettingValue::LedBrightness(LedBrightness::Moderate),
+                SettingValue::LedBrightness(LedBrightness::Bright),
+            ]),
+            Self::SidetoneLevel => Values::Range(1..=5),
+            Self::WindNoiseReduction
+            | Self::AdaptiveAnc
+            | Self::VoiceAssistant
+            | Self::VoicePrompts
+            | Self::WearingPlayPause
+            | Self::WearingCalls
+            | Self::WearingTouchControls
+            | Self::LowLatency
+            | Self::Sidetone
+            | Self::DolbyAtmos
+            | Self::HeadTracking
+            | Self::Ldac => Values::Bool,
+        }
+    }
+
+    /// Whether the device closes the connection after this setting has been
+    /// changed on the given model, e.g. because it restarts. Connecting again
+    /// may fail for a while.
+    ///
+    /// The AMIRON 300 reconnects a few seconds after changing LDAC. The
+    /// AVENTHO 300 restarts after changing the voice prompt language and is
+    /// not available for about 25 seconds.
+    pub fn disconnects(&self, model: Model) -> bool {
+        matches!(
+            (self, model),
+            (Self::Ldac, Model::Amiron300 | Model::Unknown(_))
+            | (Self::VoicePromptLanguage, Model::Aventho300 | Model::Unknown(_))
+        )
     }
 
     /// ID of the command for reading this setting.
@@ -347,6 +433,37 @@ fn bool(payload: &[u8]) -> Result<bool, InvalidPayload> {
         0 => Ok(false),
         1 => Ok(true),
         _ => Err(InvalidPayload),
+    }
+}
+
+
+/// Values offered for a setting, see [`SettingId::values`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Values {
+    /// On or off.
+    Bool,
+
+    /// Levels in the given range.
+    Range(RangeInclusive<u8>),
+
+    /// One of the given values.
+    List(&'static [SettingValue]),
+}
+
+impl Values {
+    /// Whether the given value is offered. Only checks the value, not the
+    /// setting it belongs to.
+    pub fn contains(&self, value: &SettingValue) -> bool {
+        use SettingValue as V;
+
+        match (self, value) {
+            (Self::List(values), value) => values.contains(value),
+            (Self::Range(range), V::AncLevel(l) | V::TransparencyLevel(l) | V::SidetoneLevel(l)) => {
+                range.contains(l)
+            },
+            (Self::Range(_), _) => false,
+            (Self::Bool, _) => true,
+        }
     }
 }
 
@@ -591,6 +708,37 @@ impl fmt::Display for LedBrightness {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_values() {
+        let level = |l| SettingValue::AncLevel(l);
+        assert!(SettingId::AncLevel.values(Model::Amiron300).contains(&level(0)));
+        assert!(!SettingId::AncLevel.values(Model::Aventho300).contains(&level(0)));
+        assert!(SettingId::AncLevel.values(Model::Aventho300).contains(&level(5)));
+        assert!(!SettingId::AncLevel.values(Model::Aventho300).contains(&level(6)));
+
+        let auto_off = |minutes| SettingValue::AutoOff(AutoOff::After { minutes });
+        assert!(SettingId::AutoOff.values(Model::Aventho300).contains(&auto_off(360)));
+        assert!(!SettingId::AutoOff.values(Model::Amiron300).contains(&auto_off(360)));
+        assert!(!SettingId::AutoOff.values(Model::Aventho300).contains(&auto_off(45)));
+
+        // Every setting has offered values, and offered values can be encoded.
+        for model in [Model::Amiron300, Model::Aventho300] {
+            for id in SettingId::supported(model) {
+                if let Values::List(values) = id.values(model) {
+                    for value in values {
+                        assert_eq!(value.id(), *id);
+                        value.encode().unwrap();
+                    }
+                }
+            }
+        }
+
+        assert!(SettingId::Ldac.disconnects(Model::Amiron300));
+        assert!(!SettingId::VoicePromptLanguage.disconnects(Model::Amiron300));
+        assert!(SettingId::VoicePromptLanguage.disconnects(Model::Aventho300));
+        assert!(!SettingId::AncMode.disconnects(Model::Aventho300));
+    }
 
     #[test]
     fn test_commands() {

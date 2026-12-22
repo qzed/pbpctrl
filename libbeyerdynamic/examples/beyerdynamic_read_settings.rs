@@ -9,7 +9,6 @@ use std::fmt::Display;
 
 use anyhow::{Result, bail};
 
-use beyerdynamic::settings::SettingId;
 use beyerdynamic::controls::VoicePrompts;
 use beyerdynamic::types::{Battery, Model, RemainingTime};
 use beyerdynamic::{Error, Service};
@@ -50,10 +49,7 @@ async fn read(service: &Service) -> Result<()> {
 
     let model = service.model().await?;
 
-    if model == Model::Aventho300 {
-        print("feature version", service.feature_version().await);
-    }
-
+    print("feature version", service.feature_version().await);
     print("color", service.color().await.map(|c| format!("{} ({:?} connected)", c.index, c.connected)));
     print("play status", service.play_status().await);
     println!();
@@ -80,16 +76,12 @@ async fn read(service: &Service) -> Result<()> {
     }
     println!();
 
-    // Only read supported settings, the AMIRON 300 does not respond to
-    // others at all.
     println!("Settings:");
-    for &id in SettingId::supported(model) {
+    for id in service.supported_settings().await? {
         print(id.name(), service.get(id).await);
     }
 
-    if SettingId::supported(model).contains(&SettingId::AdaptiveAnc) {
-        print("adaptive-anc-level (current)", service.adaptive_anc_level().await);
-    }
+    print("adaptive-anc-level (current)", service.adaptive_anc_level().await);
     println!();
 
     println!("Voice prompts:");
@@ -139,6 +131,7 @@ fn percent(level: Option<u8>) -> String {
 fn print<T: Display>(name: &str, value: Result<T, Error>) {
     match value {
         Ok(value) => println!("  {name}: {value}"),
+        Err(Error::Unsupported) => println!("  {name}: not supported"),
         Err(e) => println!("  {name}: error: {e}"),
     }
 }

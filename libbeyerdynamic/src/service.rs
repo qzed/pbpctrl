@@ -304,15 +304,30 @@ impl Service {
     /// to 30).
     ///
     /// The AMIRON 300 restarts right after changing the name and closes the
-    /// connection, usually without responding, so this may fail even though
-    /// the name has been changed.
+    /// connection, usually without responding. So on the AMIRON 300, a closed
+    /// connection or missing response counts as success, and the connection
+    /// must be opened again afterwards, see [`Service::name_disconnects`].
     pub async fn set_name(&self, name: &str) -> Result<(), Error> {
         if name.is_empty() || name.len() > 31 {
             return Err(Error::InvalidValue);
         }
 
-        self.write_raw(cmd::SET_NAME, Bytes::copy_from_slice(name.as_bytes())).await?;
-        Ok(())
+        let disconnects = self.name_disconnects().await?;
+        let result = self.write_raw(cmd::SET_NAME, Bytes::copy_from_slice(name.as_bytes())).await;
+
+        match result {
+            Ok(_) => Ok(()),
+            Err(Error::Gaia(
+                gaia::Error::Disconnected | gaia::Error::Aborted | gaia::Error::Timeout | gaia::Error::Io(_)
+            )) if disconnects => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether the device closes the connection after changing its name,
+    /// which the AMIRON 300 does as it restarts.
+    pub async fn name_disconnects(&self) -> Result<bool, Error> {
+        Ok(self.model().await? == Model::Amiron300)
     }
 
     /// Feature version, which determines the features available on the
@@ -648,7 +663,8 @@ impl Service {
     /// Change a setting.
     ///
     /// The device responds with the new value, which does not necessarily
-    /// mean that it has been applied yet.
+    /// mean that it has been applied yet. Some settings make the device close
+    /// the connection afterwards, see [`SettingId::disconnects`].
     ///
     /// Selecting the custom EQ on the AMIRON 300 also selects the stored
     /// curve if a RACE channel is available (see [`Service::with_race`]), like

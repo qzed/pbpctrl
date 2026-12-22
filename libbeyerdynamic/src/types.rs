@@ -111,8 +111,8 @@ impl RemainingTime {
 /// Color of the device, and which buds are connected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Color {
-    /// Index of the color. Meaning unknown, 0 on both the AMIRON 300 and
-    /// AVENTHO 300.
+    /// Index of the color: 0 on a black AMIRON 300 and AVENTHO 300. The app
+    /// shows a different product image for 1, presumably white.
     pub index: u8,
 
     /// Connected buds. Always both on headphones.
@@ -151,8 +151,9 @@ pub struct FirmwareVersion {
 
 impl FirmwareVersion {
     /// Decode the list of firmware versions. On the AMIRON 300, the first two
-    /// are those of the left and right bud, the meaning of the third one is
-    /// unknown.
+    /// are those of the left and right bud, and the third one is 0.0.0. On the
+    /// AVENTHO 300, the first one is that of the headphones, followed by
+    /// 0.0.0 twice. The meaning of the 0.0.0 entries is unknown.
     pub fn decode_list(payload: &[u8]) -> Result<Vec<Self>, InvalidPayload> {
         let (versions, rest) = payload.as_chunks::<3>();
         if !rest.is_empty() {
