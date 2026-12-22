@@ -480,6 +480,12 @@ async fn cmd_describe(ctx: &Ctx, device: &Device, id: &str) -> Result<()> {
     let action = id.parse::<ActionId>().ok().and_then(|id| description.action(&id).cloned());
     let monitor = id.parse::<MonitorId>().ok().and_then(|id| description.monitor(&id).cloned());
 
+    if property.is_none() && action.is_none() && monitor.is_none()
+        && let Some(monitor) = cli_monitors(&description).find(|m| m.id == id)
+    {
+        return describe_cli_monitor(ctx, monitor);
+    }
+
     if ctx.json {
         let (kind, mut out) = if let Some(property) = &property {
             ("property", serde_json::to_value(property)?)
@@ -730,13 +736,15 @@ async fn cmd_actions(ctx: &Ctx, device: &Device, all: bool) -> Result<()> {
         }));
     }
 
-    if actions.is_empty() && monitors.is_empty() {
+    if actions.is_empty() && monitors.is_empty() && cli_monitors(&description).next().is_none() {
         eprintln!("The device has no actions or monitors.");
         return Ok(());
     }
 
     let actions: Vec<_> = actions.iter().map(|a| (a.id.as_str(), a.label.as_str())).collect();
-    let monitors: Vec<_> = monitors.iter().map(|m| (m.id.as_str(), m.label.as_str())).collect();
+    let monitors: Vec<_> = cli_monitors(&description).map(|m| (m.id, m.label))
+        .chain(monitors.iter().map(|m| (m.id.as_str(), m.label.as_str())))
+        .collect();
 
     let sections = [("Actions", actions), ("Monitors", monitors)];
     let sections: Vec<_> = sections.iter().filter(|(_, entries)| !entries.is_empty()).collect();
@@ -753,6 +761,63 @@ async fn cmd_actions(ctx: &Ctx, device: &Device, all: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Monitor of pbpctrl itself, printing changes of the values, see [`Watch`].
+struct CliMonitor {
+    id: &'static str,
+    label: &'static str,
+    description: &'static str,
+    group_example: &'static str,
+}
+
+const CLI_MONITORS: [CliMonitor; 3] = [
+    CliMonitor {
+        id: "settings",
+        label: "Changes of settings",
+        description: "Print the current settings, like \"settings\", followed by one line for each change.",
+        group_example: "noise-control",
+    },
+    CliMonitor {
+        id: "status",
+        label: "Changes of the status",
+        description: "Print the battery levels and the current status, like \"status\", followed by one line \
+            for each change.",
+        group_example: "hearing",
+    },
+    CliMonitor {
+        id: "changes",
+        label: "Changes of settings and status",
+        description: "Print the battery levels, the current settings, and the current status, followed by one \
+            line for each change.",
+        group_example: "noise-control",
+    },
+];
+
+/// The monitors of pbpctrl itself, if the device reports changes.
+fn cli_monitors(description: &Description) -> impl Iterator<Item = &'static CliMonitor> {
+    CLI_MONITORS.iter().filter(|_| description.features.changes)
+}
+
+/// Describe a monitor of pbpctrl itself.
+fn describe_cli_monitor(ctx: &Ctx, monitor: &CliMonitor) -> Result<()> {
+    if ctx.json {
+        return print_line(json!({
+            "id": monitor.id,
+            "label": monitor.label,
+            "description": monitor.description,
+            "type": "cli-monitor",
+        }));
+    }
+
+    print_line(format!("{}: {}", monitor.id, monitor.label))?;
+    print_line(format!("  {}", monitor.description))?;
+    print_line("")?;
+    print_labelled(&[
+        ("Type".into(), "monitor of pbpctrl".into()),
+        ("Parameter".into(), format!("a group to watch, optional, e.g. {}", monitor.group_example)),
+        ("Note".into(), "runs until stopped via Ctrl-C, --all includes advanced values".into()),
+    ])
 }
 
 /// Parse `<param>=<value>` arguments.
