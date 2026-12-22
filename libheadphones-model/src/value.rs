@@ -16,6 +16,10 @@ pub enum Unit {
     Decibel,
     Seconds,
     Minutes,
+
+    /// Sound dose, i.e. sound pressure squared over time, as used for
+    /// limits of sound exposure.
+    PascalSquaredHours,
 }
 
 impl Unit {
@@ -26,6 +30,7 @@ impl Unit {
             Self::Decibel => " dB",
             Self::Seconds => " s",
             Self::Minutes => " min",
+            Self::PascalSquaredHours => " Pa²h",
         }
     }
 }
@@ -221,13 +226,18 @@ pub(crate) fn on_step(value: f64, base: f64, step: f64) -> bool {
 }
 
 
-/// A number with as many decimals as the step has, or two, without trailing
+/// A number with as many decimals as the step has, or otherwise with two
+/// decimals, or two significant digits if smaller than one, without trailing
 /// zeros.
 fn round(value: f64, step: Option<f64>) -> String {
     let decimals = match step {
         Some(step) => {
             let step = format!("{step}");
             step.split_once('.').map_or(0, |(_, decimals)| decimals.len())
+        },
+        None if value != 0.0 && value.abs() < 1.0 => {
+            let leading = (-value.abs().log10()).ceil() as usize;
+            (leading + 1).clamp(2, 12)
         },
         None => 2,
     };
@@ -358,6 +368,12 @@ mod test {
         let share = ValueKind::Float { min: Some(0.0), max: None, step: None, unit: Some(Unit::Percent) };
         assert_eq!(share.label(&Value::Float(0.180545_f32.into())), "0.18%");
         assert_eq!(share.label(&Value::Float(12.0)), "12%");
+
+        // Small numbers keep two significant digits.
+        let dose = ValueKind::Float { min: Some(0.0), max: None, step: None, unit: Some(Unit::PascalSquaredHours) };
+        assert_eq!(dose.label(&Value::Float(0.0123)), "0.012 Pa²h");
+        assert_eq!(dose.label(&Value::Float(0.000_123_4)), "0.00012 Pa²h");
+        assert_eq!(dose.label(&Value::Float(0.0)), "0 Pa²h");
 
         let mode = ValueKind::Choice(vec![choice(0, "off"), choice(2, "anc")]);
         assert_eq!(mode.parse("anc").unwrap(), Value::Choice(2));
