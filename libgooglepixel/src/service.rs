@@ -243,11 +243,16 @@ impl Service {
         Ok(Box::pin(events))
     }
 
-    /// Settings the buds support, determined by reading each of them once.
-    /// The buds reject settings they do not know. Only read once per service
-    /// and its clones.
+    /// Settings the buds support. Known for verified models, see
+    /// [`SettingId::supported`]. Otherwise, determined by reading each of
+    /// them once, as the buds reject settings they do not know. Only
+    /// determined once per service and its clones.
     pub async fn supported_settings(&self) -> Result<Vec<SettingId>, Error> {
         let supported = self.state.supported.get_or_try_init(|| async {
+            if let Some(supported) = SettingId::supported(self.model().await?) {
+                return Ok(supported.to_vec());
+            }
+
             let mut supported = Vec::new();
             let mut raw_ids: Vec<(raw::SettingId, bool)> = Vec::new();
 

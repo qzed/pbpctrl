@@ -66,6 +66,9 @@ pub enum Event {
 }
 
 /// Whether the buds are in the case.
+///
+/// Only reliable for buds the connected bud can reach. A bud in the closed
+/// case is reported as not in the case, and its battery level as unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Placement {
     pub left_in_case: bool,

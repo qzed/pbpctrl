@@ -133,6 +133,44 @@ impl SettingId {
         SettingId::OobeIsFinished,
     ];
 
+    /// Settings supported by the given model, if known. For other models,
+    /// they need to be determined by reading them, see
+    /// [`Service::supported_settings`](crate::Service::supported_settings).
+    pub fn supported(model: Model) -> Option<&'static [SettingId]> {
+        const PIXEL_BUDS_PRO_2: &[SettingId] = &[
+            SettingId::AncMode,
+            SettingId::AncGestureLoop(AncState::Off),
+            SettingId::AncGestureLoop(AncState::Active),
+            SettingId::AncGestureLoop(AncState::Aware),
+            SettingId::AncGestureLoop(AncState::Adaptive),
+            SettingId::HoldLeft,
+            SettingId::HoldRight,
+            SettingId::Gestures,
+            SettingId::HeadGestures,
+            SettingId::TapToMute,
+            SettingId::WearDetection,
+            SettingId::Multipoint,
+            SettingId::VolumeEq,
+            SettingId::Balance,
+            SettingId::Mono,
+            SettingId::SpeechDetection,
+            SettingId::CaseSounds,
+            SettingId::BudReturnSound,
+            SettingId::VolumeExposureNotifications,
+            SettingId::Diagnostics,
+            SettingId::BedtimeMode,
+            SettingId::BedtimeModeActive,
+            SettingId::LiveTranslateAnc,
+            SettingId::OobeMode,
+            SettingId::OobeIsFinished,
+        ];
+
+        match model {
+            Model::PixelBudsPro2 => Some(PIXEL_BUDS_PRO_2),
+            Model::PixelBudsPro | Model::Unknown(_) => None,
+        }
+    }
+
     /// Name of this setting, as used by [`FromStr`].
     pub fn name(&self) -> &'static str {
         match self {
@@ -729,6 +767,19 @@ mod test {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_supported() {
+        let supported = SettingId::supported(Model::PixelBudsPro2).unwrap();
+        assert!(!supported.contains(&SettingId::AutoOta));
+        assert_eq!(supported.len(), SettingId::ALL.len() - 1);
+
+        // In the order of all settings.
+        let ordered: Vec<_> = SettingId::ALL.into_iter().filter(|id| supported.contains(id)).collect();
+        assert_eq!(ordered, supported);
+
+        assert_eq!(SettingId::supported(Model::PixelBudsPro), None);
     }
 
     #[test]
