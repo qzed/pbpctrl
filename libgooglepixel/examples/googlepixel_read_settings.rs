@@ -73,6 +73,10 @@ async fn read(service: &Service) -> Result<()> {
             Values::Bool => "on, off".to_string(),
             Values::Range(range) => format!("{}..{}", range.start(), range.end()),
             Values::List(values) => values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", "),
+            Values::Flags { values, min } => {
+                let values: Vec<_> = values.iter().map(|v| v.to_string()).collect();
+                format!("at least {min} of: {}", values.join(", "))
+            },
         };
 
         match service.get(*id).await {

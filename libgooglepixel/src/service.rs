@@ -19,7 +19,7 @@ use maestro::service::settings::{self as raw, EqBands};
 use maestro::service::state::{self, StateValue};
 use tokio::sync::OnceCell;
 
-use crate::settings::{self, InvalidValue, SettingId, SettingValue};
+use crate::settings::{InvalidValue, SettingId, SettingValue};
 use crate::types::{Battery, EqBand, Event, Model, Placement, EQ_BANDS, EQ_GAIN_RANGE};
 
 
@@ -303,11 +303,6 @@ impl Service {
         }
 
         match value {
-            SettingValue::AncGestureLoop(mode, on) => {
-                let mut value = self.call_setting(self.maestro().read_setting(raw::id::AncrGestureLoop)).await?;
-                settings::loop_set(&mut value, mode, on)?;
-                self.write_raw(raw::SettingValue::AncrGestureLoop(value)).await
-            },
             SettingValue::HoldLeft(action) => self.set_hold(action, true).await,
             SettingValue::HoldRight(action) => self.set_hold(action, false).await,
             SettingValue::BedtimeModeActive(on) => {

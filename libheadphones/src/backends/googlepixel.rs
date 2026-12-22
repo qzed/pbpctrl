@@ -7,7 +7,7 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
 
-use googlepixel::settings::{SettingId, Values};
+use googlepixel::settings::{SettingId, SettingValue, Values};
 
 use crate::backend::{Connection, DeviceOps};
 use crate::description::{Description, Features, FormFactor, Model};
@@ -265,21 +265,22 @@ fn kind(values: Values) -> ValueKind {
     match values {
         Values::Bool => ValueKind::Bool,
         Values::Range(range) => ValueKind::Int { min: (*range.start()).into(), max: (*range.end()).into(), unit: None },
-        Values::List(values) => {
-            let choices = values.iter()
-                .filter_map(|value| {
-                    Some(Choice {
-                        id: u32::try_from(value.to_number()).ok()?,
-                        name: value.to_string(),
-                        label: value.label(),
-                        description: value.description().map(Into::into),
-                    })
-                })
-                .collect();
-
-            ValueKind::Choice(choices)
-        },
+        Values::List(values) => ValueKind::Choice(choices(values)),
+        Values::Flags { values, min } => ValueKind::Flags { choices: choices(values), min },
     }
+}
+
+fn choices(values: &[SettingValue]) -> Vec<Choice> {
+    values.iter()
+        .filter_map(|value| {
+            Some(Choice {
+                id: u32::try_from(value.to_number()).ok()?,
+                name: value.to_string(),
+                label: value.label(),
+                description: value.description().map(Into::into),
+            })
+        })
+        .collect()
 }
 
 fn error(err: googlepixel::Error) -> Error {
@@ -293,7 +294,6 @@ fn error(err: googlepixel::Error) -> Error {
 
 #[cfg(test)]
 mod test {
-    use googlepixel::settings::SettingValue;
     use googlepixel::maestro::service::settings::AncState;
 
     use super::*;

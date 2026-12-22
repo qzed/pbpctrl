@@ -1,9 +1,8 @@
 //! Settings that can be read and changed.
 //!
 //! Settings that the buds store together are split into separate settings
-//! here, e.g. the action of the hold gesture on each side, and the modes the
-//! ANC gesture cycles through. These are changed by reading and writing the
-//! combined setting. The custom EQ is not a setting here, see
+//! here, e.g. the action of the hold gesture on each side. These are changed
+//! by reading and writing the combined setting. The custom EQ is not a setting here, see
 //! [`Service::custom_eq`](crate::Service::custom_eq).
 
 use std::fmt;
@@ -35,9 +34,9 @@ pub enum SettingId {
     /// Noise control mode.
     AncMode,
 
-    /// Whether the ANC gesture cycles through the given mode. At least two
+    /// Noise control modes the ANC gesture switches between. At least two
     /// modes must be enabled.
-    AncGestureLoop(AncState),
+    AncGestureLoop,
 
     /// Action of the hold gesture on the left bud.
     HoldLeft,
@@ -104,12 +103,9 @@ pub enum SettingId {
 }
 
 impl SettingId {
-    pub const ALL: [SettingId; 26] = [
+    pub const ALL: [SettingId; 23] = [
         SettingId::AncMode,
-        SettingId::AncGestureLoop(AncState::Off),
-        SettingId::AncGestureLoop(AncState::Active),
-        SettingId::AncGestureLoop(AncState::Aware),
-        SettingId::AncGestureLoop(AncState::Adaptive),
+        SettingId::AncGestureLoop,
         SettingId::HoldLeft,
         SettingId::HoldRight,
         SettingId::Gestures,
@@ -139,10 +135,7 @@ impl SettingId {
     pub fn supported(model: Model) -> Option<&'static [SettingId]> {
         const PIXEL_BUDS_PRO_2: &[SettingId] = &[
             SettingId::AncMode,
-            SettingId::AncGestureLoop(AncState::Off),
-            SettingId::AncGestureLoop(AncState::Active),
-            SettingId::AncGestureLoop(AncState::Aware),
-            SettingId::AncGestureLoop(AncState::Adaptive),
+            SettingId::AncGestureLoop,
             SettingId::HoldLeft,
             SettingId::HoldRight,
             SettingId::Gestures,
@@ -175,11 +168,7 @@ impl SettingId {
     pub fn name(&self) -> &'static str {
         match self {
             Self::AncMode => "anc-mode",
-            Self::AncGestureLoop(AncState::Off) => "anc-gesture-loop-off",
-            Self::AncGestureLoop(AncState::Active) => "anc-gesture-loop-active",
-            Self::AncGestureLoop(AncState::Aware) => "anc-gesture-loop-aware",
-            Self::AncGestureLoop(AncState::Adaptive) => "anc-gesture-loop-adaptive",
-            Self::AncGestureLoop(AncState::Unknown(_)) => "anc-gesture-loop-unknown",
+            Self::AncGestureLoop => "anc-gesture-loop",
             Self::HoldLeft => "hold-left",
             Self::HoldRight => "hold-right",
             Self::Gestures => "gestures",
@@ -214,7 +203,7 @@ impl SettingId {
     pub(crate) fn raw(&self) -> Option<raw::SettingId> {
         let id = match self {
             Self::AncMode => raw::SettingId::CurrentAncrState,
-            Self::AncGestureLoop(_) => raw::SettingId::AncrGestureLoop,
+            Self::AncGestureLoop => raw::SettingId::AncrGestureLoop,
             Self::HoldLeft | Self::HoldRight => raw::SettingId::GestureControl,
             Self::Gestures => raw::SettingId::GestureEnable,
             Self::HeadGestures => raw::SettingId::HeadGestures,
@@ -250,13 +239,16 @@ impl SettingId {
     /// Only the Pixel Buds Pro 2 have been verified. For other models, the
     /// values of the Pixel Buds Pro 2 are assumed.
     pub fn values(&self, _model: Model) -> Values {
+        const ANC_MODES: &[SettingValue] = &[
+            SettingValue::AncMode(AncState::Off),
+            SettingValue::AncMode(AncState::Active),
+            SettingValue::AncMode(AncState::Aware),
+            SettingValue::AncMode(AncState::Adaptive),
+        ];
+
         match self {
-            Self::AncMode => Values::List(&[
-                SettingValue::AncMode(AncState::Off),
-                SettingValue::AncMode(AncState::Active),
-                SettingValue::AncMode(AncState::Aware),
-                SettingValue::AncMode(AncState::Adaptive),
-            ]),
+            Self::AncMode => Values::List(ANC_MODES),
+            Self::AncGestureLoop => Values::Flags { values: ANC_MODES, min: 2 },
             Self::HoldLeft => Values::List(&[
                 SettingValue::HoldLeft(RegularActionTarget::AncControl),
                 SettingValue::HoldLeft(RegularActionTarget::AssistantQuery),
@@ -276,9 +268,7 @@ impl SettingId {
 
         let value = match (self, value) {
             (Self::AncMode, R::CurrentAncrState(x)) => SettingValue::AncMode(*x),
-            (Self::AncGestureLoop(mode), R::AncrGestureLoop(x)) => {
-                SettingValue::AncGestureLoop(*mode, loop_get(x, *mode)?)
-            },
+            (Self::AncGestureLoop, R::AncrGestureLoop(x)) => SettingValue::AncGestureLoop(*x),
             (Self::HoldLeft, R::GestureControl(x)) => SettingValue::HoldLeft(x.left),
             (Self::HoldRight, R::GestureControl(x)) => SettingValue::HoldRight(x.right),
             (Self::Gestures, R::GestureEnable(x)) => SettingValue::Gestures(*x),
@@ -312,10 +302,20 @@ impl SettingId {
     }
 
     /// Parse a value of this setting: `on`/`off` (or `true`/`false`) for
-    /// switches, a number for ranges, and the value names otherwise.
+    /// switches, a number for ranges, value names separated by commas for
+    /// sets of values, and the value names otherwise.
     pub fn parse_value(&self, s: &str) -> Result<SettingValue, InvalidValue> {
         let value = match self {
             Self::AncMode => SettingValue::AncMode(parse_anc_state(s)?),
+            Self::AncGestureLoop => {
+                let mut modes = raw::AncrGestureLoop { active: false, off: false, aware: false, adaptive: false };
+
+                for mode in s.split(',').filter(|s| !s.is_empty()) {
+                    *loop_mode(&mut modes, parse_anc_state(mode.trim())?).ok_or(InvalidValue)? = true;
+                }
+
+                SettingValue::AncGestureLoop(modes)
+            },
             Self::HoldLeft => SettingValue::HoldLeft(parse_action(s)?),
             Self::HoldRight => SettingValue::HoldRight(parse_action(s)?),
             Self::Balance => SettingValue::Balance(s.parse().map_err(|_| InvalidValue)?),
@@ -328,7 +328,6 @@ impl SettingId {
     /// Value for switches.
     fn with_bool(&self, on: bool) -> Option<SettingValue> {
         let value = match self {
-            Self::AncGestureLoop(mode) => SettingValue::AncGestureLoop(*mode, on),
             Self::Gestures => SettingValue::Gestures(on),
             Self::HeadGestures => SettingValue::HeadGestures(on),
             Self::TapToMute => SettingValue::TapToMute(on),
@@ -347,7 +346,7 @@ impl SettingId {
             Self::LiveTranslateAnc => SettingValue::LiveTranslateAnc(on),
             Self::OobeMode => SettingValue::OobeMode(on),
             Self::OobeIsFinished => SettingValue::OobeIsFinished(on),
-            Self::AncMode | Self::HoldLeft | Self::HoldRight | Self::Balance => return None,
+            Self::AncMode | Self::AncGestureLoop | Self::HoldLeft | Self::HoldRight | Self::Balance => return None,
         };
 
         Some(value)
@@ -359,11 +358,7 @@ impl SettingId {
     pub fn label(&self) -> &'static str {
         match self {
             Self::AncMode => "Noise control",
-            Self::AncGestureLoop(AncState::Off) => "Noise control gesture: off",
-            Self::AncGestureLoop(AncState::Active) => "Noise control gesture: active noise cancellation",
-            Self::AncGestureLoop(AncState::Aware) => "Noise control gesture: transparency",
-            Self::AncGestureLoop(AncState::Adaptive) => "Noise control gesture: adaptive",
-            Self::AncGestureLoop(AncState::Unknown(_)) => "Noise control gesture: unknown",
+            Self::AncGestureLoop => "Noise control gesture",
             Self::HoldLeft => "Touch and hold: left",
             Self::HoldRight => "Touch and hold: right",
             Self::Gestures => "Touch controls",
@@ -392,7 +387,7 @@ impl SettingId {
     pub fn description(&self) -> &'static str {
         match self {
             Self::AncMode => "Active noise cancellation, transparency, adaptive, or neither.",
-            Self::AncGestureLoop(_) => "Whether the noise control gesture includes this mode. At least two modes must be included.",
+            Self::AncGestureLoop => "Modes the noise control gesture switches between. At least two modes must be included.",
             Self::HoldLeft => "Action when touching and holding the left bud.",
             Self::HoldRight => "Action when touching and holding the right bud.",
             Self::Gestures => "Control playback and noise control by touching the buds.",
@@ -424,6 +419,15 @@ impl SettingId {
 
         let value = match self {
             Self::AncMode => SettingValue::AncMode(AncState::from_primitive(raw()?)),
+            Self::AncGestureLoop => {
+                let mut modes = raw::AncrGestureLoop { active: false, off: false, aware: false, adaptive: false };
+
+                for bit in (0..63).filter(|bit| value & (1 << bit) != 0) {
+                    *loop_mode(&mut modes, AncState::from_primitive(bit)).ok_or(InvalidValue)? = true;
+                }
+
+                SettingValue::AncGestureLoop(modes)
+            },
             Self::HoldLeft => SettingValue::HoldLeft(RegularActionTarget::from_primitive(raw()?)),
             Self::HoldRight => SettingValue::HoldRight(RegularActionTarget::from_primitive(raw()?)),
             Self::Balance => SettingValue::Balance(raw()?),
@@ -454,32 +458,27 @@ impl FromStr for SettingId {
     }
 }
 
-fn loop_get(value: &raw::AncrGestureLoop, mode: AncState) -> Option<bool> {
+/// The flag of the given mode in the ANC gesture loop.
+fn loop_mode(value: &mut raw::AncrGestureLoop, mode: AncState) -> Option<&mut bool> {
     match mode {
-        AncState::Off => Some(value.off),
-        AncState::Active => Some(value.active),
-        AncState::Aware => Some(value.aware),
-        AncState::Adaptive => Some(value.adaptive),
+        AncState::Off => Some(&mut value.off),
+        AncState::Active => Some(&mut value.active),
+        AncState::Aware => Some(&mut value.aware),
+        AncState::Adaptive => Some(&mut value.adaptive),
         AncState::Unknown(_) => None,
     }
 }
 
-/// Change a mode of the ANC gesture loop. Fails if fewer than two modes
-/// would remain enabled.
-pub(crate) fn loop_set(value: &mut raw::AncrGestureLoop, mode: AncState, on: bool) -> Result<(), InvalidValue> {
-    match mode {
-        AncState::Off => value.off = on,
-        AncState::Active => value.active = on,
-        AncState::Aware => value.aware = on,
-        AncState::Adaptive => value.adaptive = on,
-        AncState::Unknown(_) => return Err(InvalidValue),
-    }
+/// Modes enabled in the ANC gesture loop, in the order of their numbers.
+fn loop_modes(value: &raw::AncrGestureLoop) -> impl Iterator<Item = AncState> + use<> {
+    let modes = [
+        (AncState::Off, value.off),
+        (AncState::Active, value.active),
+        (AncState::Aware, value.aware),
+        (AncState::Adaptive, value.adaptive),
+    ];
 
-    if !value.is_valid() {
-        return Err(InvalidValue);
-    }
-
-    Ok(())
+    modes.into_iter().filter(|(_, on)| *on).map(|(mode, _)| mode)
 }
 
 fn parse_bool(s: &str) -> Result<bool, InvalidValue> {
@@ -518,6 +517,11 @@ pub enum Values {
 
     /// One of the given values.
     List(&'static [SettingValue]),
+
+    /// Any combination of the given values, with at least `min` of them, as
+    /// one value of the setting. Its number form is a bit mask with the bit
+    /// of the number form of each value set.
+    Flags { values: &'static [SettingValue], min: usize },
 }
 
 impl Values {
@@ -526,6 +530,8 @@ impl Values {
     pub fn contains(&self, value: &SettingValue) -> bool {
         match (self, value) {
             (Self::List(values), value) => values.contains(value),
+            (Self::Flags { min, .. }, SettingValue::AncGestureLoop(x)) => loop_modes(x).count() >= *min,
+            (Self::Flags { .. }, _) => false,
             (Self::Range(range), SettingValue::Balance(x)) => range.contains(x),
             (Self::Range(_), _) => false,
             (Self::Bool, _) => true,
@@ -538,7 +544,7 @@ impl Values {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingValue {
     AncMode(AncState),
-    AncGestureLoop(AncState, bool),
+    AncGestureLoop(raw::AncrGestureLoop),
     HoldLeft(RegularActionTarget),
     HoldRight(RegularActionTarget),
     Gestures(bool),
@@ -569,7 +575,7 @@ impl SettingValue {
     pub fn id(&self) -> SettingId {
         match self {
             Self::AncMode(_) => SettingId::AncMode,
-            Self::AncGestureLoop(mode, _) => SettingId::AncGestureLoop(*mode),
+            Self::AncGestureLoop(_) => SettingId::AncGestureLoop,
             Self::HoldLeft(_) => SettingId::HoldLeft,
             Self::HoldRight(_) => SettingId::HoldRight,
             Self::Gestures(_) => SettingId::Gestures,
@@ -607,6 +613,7 @@ impl SettingValue {
             Self::WearDetection(x) => R::OhdEnable(x),
             Self::Multipoint(x) => R::MultipointEnable(x),
             Self::VolumeEq(x) => R::VolumeEqEnable(x),
+            Self::AncGestureLoop(x) if x.is_valid() => R::AncrGestureLoop(x),
             Self::Balance(x @ -100..=100) => R::VolumeAsymmetry(raw::VolumeAsymmetry::from_normalized(x)),
             Self::Mono(x) => R::SumToMono(x),
             Self::SpeechDetection(x) => R::SpeechDetection(x),
@@ -620,7 +627,7 @@ impl SettingValue {
             Self::OobeMode(x) => R::OobeMode(x),
             Self::OobeIsFinished(x) => R::OobeIsFinished(x),
             Self::Balance(_)
-            | Self::AncGestureLoop(..)
+            | Self::AncGestureLoop(_)
             | Self::HoldLeft(_)
             | Self::HoldRight(_)
             | Self::BedtimeModeActive(_) => return None,
@@ -631,15 +638,16 @@ impl SettingValue {
 }
 
 impl SettingValue {
-    /// The value as number: 0 or 1 for switches, the balance, and the value
-    /// sent to the buds otherwise. Inverse of [`SettingId::from_number`].
+    /// The value as number: 0 or 1 for switches, the balance, a bit mask of
+    /// the numbers of the modes for the ANC gesture loop, and the value sent
+    /// to the buds otherwise. Inverse of [`SettingId::from_number`].
     pub fn to_number(&self) -> i64 {
         match *self {
             Self::AncMode(state) => i32::from(state).into(),
+            Self::AncGestureLoop(x) => loop_modes(&x).map(|mode| 1 << i32::from(mode)).sum(),
             Self::HoldLeft(action) | Self::HoldRight(action) => i32::from(action).into(),
             Self::Balance(value) => value.into(),
-            Self::AncGestureLoop(_, on)
-            | Self::Gestures(on)
+            Self::Gestures(on)
             | Self::HeadGestures(on)
             | Self::TapToMute(on)
             | Self::WearDetection(on)
@@ -678,6 +686,10 @@ impl SettingValue {
                 A::AssistantQuery => "Assistant",
                 A::Unknown(_) => return self.to_string(),
             },
+            Self::AncGestureLoop(x) => {
+                let labels: Vec<_> = loop_modes(x).map(|mode| SettingValue::AncMode(mode).label()).collect();
+                return labels.join(", ");
+            },
             _ => return self.to_string(),
         };
 
@@ -709,8 +721,11 @@ impl fmt::Display for SettingValue {
             Self::AncMode(x) => write!(f, "{x}"),
             Self::HoldLeft(x) | Self::HoldRight(x) => write!(f, "{x}"),
             Self::Balance(x) => write!(f, "{x}"),
-            Self::AncGestureLoop(_, on)
-            | Self::Gestures(on)
+            Self::AncGestureLoop(x) => {
+                let names: Vec<_> = loop_modes(x).map(|mode| mode.as_str()).collect();
+                write!(f, "{}", names.join(","))
+            },
+            Self::Gestures(on)
             | Self::HeadGestures(on)
             | Self::TapToMute(on)
             | Self::WearDetection(on)
@@ -752,9 +767,12 @@ mod test {
         assert_eq!(id.parse_value("aware"), Ok(SettingValue::AncMode(AncState::Aware)));
         assert_eq!(id.parse_value("on"), Err(InvalidValue));
 
-        let id = SettingId::AncGestureLoop(AncState::Off);
-        assert_eq!(id.parse_value("on"), Ok(SettingValue::AncGestureLoop(AncState::Off, true)));
-        assert_eq!(id.parse_value("false"), Ok(SettingValue::AncGestureLoop(AncState::Off, false)));
+        let modes = raw::AncrGestureLoop { active: true, off: true, aware: false, adaptive: false };
+        let id = SettingId::AncGestureLoop;
+        assert_eq!(id.parse_value("off,active"), Ok(SettingValue::AncGestureLoop(modes)));
+        assert_eq!(id.parse_value("active, off"), Ok(SettingValue::AncGestureLoop(modes)));
+        assert_eq!(id.parse_value("on"), Err(InvalidValue));
+        assert_eq!(SettingValue::AncGestureLoop(modes).to_string(), "off,active");
 
         assert_eq!(SettingId::Balance.parse_value("-20"), Ok(SettingValue::Balance(-20)));
         assert_eq!(SettingId::HoldLeft.parse_value("assistant"), Ok(SettingValue::HoldLeft(RegularActionTarget::AssistantQuery)));
@@ -789,6 +807,7 @@ mod test {
                 Values::Bool => vec![id.from_number(0).unwrap(), id.from_number(1).unwrap()],
                 Values::Range(range) => vec![id.from_number((*range.start()).into()).unwrap()],
                 Values::List(values) => values.to_vec(),
+                Values::Flags { .. } => vec![id.parse_value("off,adaptive").unwrap()],
             };
 
             for value in values {
@@ -799,6 +818,11 @@ mod test {
 
         assert_eq!(SettingId::Mono.from_number(2), Err(InvalidValue));
         assert_eq!(SettingId::AncMode.from_number(2), Ok(SettingValue::AncMode(AncState::Active)));
+
+        // Bits 1 (off) and 3 (aware), bit 5 is not a mode.
+        let modes = raw::AncrGestureLoop { active: false, off: true, aware: true, adaptive: false };
+        assert_eq!(SettingId::AncGestureLoop.from_number(0b1010), Ok(SettingValue::AncGestureLoop(modes)));
+        assert_eq!(SettingId::AncGestureLoop.from_number(0b100010), Err(InvalidValue));
     }
 
     #[test]
@@ -814,14 +838,17 @@ mod test {
 
     #[test]
     fn test_gesture_loop() {
-        let mut value = raw::AncrGestureLoop { active: true, off: false, aware: true, adaptive: false };
+        let values = SettingId::AncGestureLoop.values(Model::PixelBudsPro2);
 
-        assert_eq!(loop_set(&mut value, AncState::Off, true), Ok(()));
-        assert_eq!(loop_get(&value, AncState::Off), Some(true));
+        // At least two modes must be enabled.
+        let two = raw::AncrGestureLoop { active: true, off: false, aware: true, adaptive: false };
+        let one = raw::AncrGestureLoop { aware: false, ..two };
 
-        // At least two modes must remain enabled.
-        assert_eq!(loop_set(&mut value, AncState::Active, false), Ok(()));
-        assert_eq!(loop_set(&mut value, AncState::Aware, false), Err(InvalidValue));
+        assert!(values.contains(&SettingValue::AncGestureLoop(two)));
+        assert!(!values.contains(&SettingValue::AncGestureLoop(one)));
+        assert!(SettingValue::AncGestureLoop(two).to_raw().is_some());
+        assert_eq!(SettingValue::AncGestureLoop(one).to_raw(), None);
+        assert_eq!(SettingValue::AncGestureLoop(two).label(), "Active noise cancellation, Transparency");
     }
 
     #[test]
