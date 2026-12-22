@@ -183,31 +183,39 @@ Commands used by the app and verified with the buds (read / write):
 |---|---|---|---|
 | `00` | | Device type | Model ID, `02` for the AMIRON 300 (not used by the app) |
 | `02` | | Serial numbers | Two strings (left, right), each prefixed by its length and terminated by NUL |
-| `06` | | Battery | Left, right, and case level in percent |
+| `06` | | Battery | Left, right, and case level in percent, `ff` if not available (e.g. while restarting) |
 | `14` | | Firmware versions | `03 02 01 03 02 01 00 00 00`: 3.2.1 for both buds, the last entry is unknown |
-| `15` | | Earbud color (according to PairFree) | `00 03` |
+| `15` | | Color and connected buds | Color index (meaning unknown, `00` here) and connected buds (1: left, 2: right, 3: both) |
 | `30` | `31` | ANC level, if not adaptive | 0 to 5 |
 | `32` | `33` | Transparency level | 0 to 5 (no adaptive variant) |
 | `34` | `35` | Wind noise reduction | 0 or 1 |
 | `36` | | Adaptive ANC level | Read-only, also sent as notification (seen: 1, 2) |
 | `37` | `38` | Adaptive ANC | 1: on, 0: off |
-| `41` | | Remaining battery time | Hours and minutes for left and right bud, e.g. `09 1e 09 00` for 9:30 h and 9:00 h |
+| `41` | | Remaining battery time | Hours and minutes for left and right bud, e.g. `09 1e 09 00` for 9:30 h and 9:00 h, `ff ff` if not available |
+| | `48` | Media control | 0: play/pause, 1: previous, 2: next track |
 | `44` | `45` | EQ preset | 0: off, 5: custom ("My EQ"), 6, 8, 9, 10: presets (according to PairFree bass, loudness, neutral, speech) |
-| `49` | | Play status (according to PairFree) | `01` |
-| `4a` | | Device name | UTF-8 string without terminator |
+| `49` | | Play status | 0: playing, 1: paused according to the app, but does not follow the actual playback state (read `01` while playing) |
+| `4a` | `4b` | Device name | UTF-8 string without terminator, 1 to 31 bytes (the app allows up to 30). The buds restart right after a write and close the connection, usually without responding. |
 | `4c` | `4d` | Auto-off timer | Minutes: 15, 30, 60, 120, or 0 for never |
 | `4e` | `4f` | Voice assistant | 0: default assistant of the phone, 1: none (according to the app) |
-| `59` | `5a` | Touch controls | Ten pairs of slot and action, slots `00` to `04` for the left and `20` to `24` for the right bud, actions 0 to 7; always written as a whole |
-| `5b` | `5c` | Voice prompt language | E.g. 2, 3 |
+| `59` | `5a` | Touch controls | Pairs of slot `(side << 5) \| gesture` and action, always written as a whole (see below) |
+| `5b` | `5c` | Voice prompt language | 1: Chinese, 2: English, 3: German (the app offers English and German), applied right away |
 | `5e` | `5f` | Voice prompts | 0: on, 1: off |
 | `60` | `61` | ANC mode | 0: off, 1: transparency, 2: ANC (see below) |
 | `62` | `63` | Low latency mode | 1: on, 0: off |
 | `64` | `65` | Wearing detection | List of entries `(function << 2) \| state`, state 0: on, 1: off, functions (according to the app) 0: pause and resume playback, 1: accept and end calls, 2: turn off touch controls. Written one entry at a time. |
-| `66` | `67` | Voice prompt types | Read with payload `00`, write `00 <(type << 2) \| off>` with types 0 to 13 |
+| `66` | `67` | Voice prompt types | Read with payload `00`, response `<index> <(type << 2) \| off>...`, write `00 <(type << 2) \| off>` for a single type (see below). The meaning of the index is unknown, it changed from 0 to 2 after a write. |
 | `70` | `71` | Sidetone | 0: on, 1: off (according to the app) |
 | `7e` | `7f` | LDAC | 1: on, 0: off. The buds disconnect about one second after a write and reconnect a few seconds later. |
 
 The app does not use commands `01` (notification subscription according to PairFree), `03` (feature version), `46` / `47` (custom EQ), and `72` / `73` (sidetone level), and the buds do not respond to `03`, `46`, and `72`.
+
+Touch control slots consist of the side (0: left, 1: right) and the gesture (0: single tap, 1: double tap, 2: triple tap, 3: long press, 4: single tap followed by long press, 5: double tap followed by long press, 6: four taps), the AMIRON 300 has gestures 0 to 4 on both sides.
+Actions are 0: none, 1: play/pause, 2: next track, 3: previous track, 4: voice assistant, 5: volume up, 6: volume down, 7: switch ANC mode, 8: switch transparency, 9: switch audio source.
+The app offers none and play/pause for single taps, none, volume up, and volume down for long presses, and none, play/pause, next and previous track, voice assistant, and switch ANC mode for the others.
+
+Voice prompt types are 0: power off, 1: power on, 2: battery low, 3: ANC on, 4: transparency, 5: ANC off, 6: pairing, 7: connected, 8: maximum volume, 9: minimum volume, 10: ringtone, 11: single tap, 12: double tap, 13: triple tap (according to the app, which offers all but the ringtone).
+Disabling a single type, e.g. ANC on, only silences that prompt.
 
 The battery levels differ from the ones reported via GFPS, e.g., 95% and 90% for the buds here versus 90% and 88% via GFPS at the same time.
 The app shows the values from command `06`.
@@ -260,7 +268,12 @@ The headphones do not advertise Qualcomm's standard GAIA UUID.
 - The serial number (`02`) is a single plain string without length prefix and terminator.
 - Battery (`06`) is a single level, remaining time (`41`) a single pair of hours and minutes.
 - The auto-off timer (`4c`) is read as 16-bit value, e.g. `00 1e` for 30 minutes. The app writes one byte for values up to 255 minutes, and offers 15, 30, 60, 120, and 360 minutes, or 0 for never.
-- Command `19` returns the Bluetooth address of the headphones.
+- Command `19` returns the Bluetooth address of the headphones, command `03` the feature version (`03`).
+- Changing the voice prompt language (`5c`) restarts the headphones: The response to the write arrives, but afterwards, the connection stops working and new connections fail for about 25 seconds.
+  Reading the language right after the write returns it with the top bit set (e.g. `83` for German).
+- Renaming (`4b`) does not cause a restart.
+- Touch controls (`59`) are not available.
+- Media control (`48`) works, the play status (`49`) did not follow the playback state either (read `00` while playing and paused).
 - Wind noise reduction (`34`), adaptive ANC (`36`, `37`), custom EQ gains (`46`), and LDAC (`7e`) are rejected.
   Low latency mode (`62`) is accepted, but not used by the app.
 
