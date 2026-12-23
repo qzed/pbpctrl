@@ -63,6 +63,23 @@ impl Battery {
     pub fn get(&self, part: Part) -> Option<&BatteryLevel> {
         self.levels.iter().find(|l| l.part == part)
     }
+
+    /// Whether the given part can be reached right now, i.e. its battery
+    /// level is known. A bud in the closed case cannot be reached, nor can
+    /// one that is out of range or empty. A bud in the open case can, and
+    /// may not be told apart from a worn one.
+    ///
+    /// Use this e.g. to show either both buds, or one, together with the
+    /// case. For the case, it means that its level is known, which some
+    /// devices only report while it is open.
+    pub fn is_available(&self, part: Part) -> bool {
+        self.get(part).is_some_and(|l| l.percent.is_some())
+    }
+
+    /// The parts that can be reached right now, see [`Self::is_available`].
+    pub fn available(&self) -> impl Iterator<Item = Part> + '_ {
+        self.levels.iter().filter(|l| l.percent.is_some()).map(|l| l.part)
+    }
 }
 
 /// Battery level of a part of a device.
@@ -127,5 +144,26 @@ mod seconds {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Duration>, D::Error> {
         Ok(Option::<u64>::deserialize(deserializer)?.map(Duration::from_secs))
+    }
+}
+
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_available() {
+        let level = |part, percent| BatteryLevel { part, percent, charging: None, remaining: None };
+
+        // The left bud is in the closed case.
+        let battery = Battery {
+            levels: vec![level(Part::Left, None), level(Part::Right, Some(80)), level(Part::Case, Some(50))],
+        };
+
+        assert!(!battery.is_available(Part::Left));
+        assert!(battery.is_available(Part::Right));
+        assert!(!battery.is_available(Part::Device));
+        assert_eq!(battery.available().collect::<Vec<_>>(), [Part::Right, Part::Case]);
     }
 }
