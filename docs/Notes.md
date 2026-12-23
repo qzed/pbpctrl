@@ -34,6 +34,13 @@ The protocol not only allows for changing settings or getting hardware/firmware 
 The protocol is implemented using the [pigweed RPC library](https://pigweed.dev/pw_rpc/), which is similar to [gRPC](https://grpc.io/) and relies on [protocol buffers](https://developers.google.com/protocol-buffers) for message encoding.
 In addition, the RPC messages are wrapped in High-Level Data Link Control (HDLC) U-frames (an example for this is given [here](https://pigweed.dev/pw_hdlc/rpc_example/#module-pw-hdlc-rpc-example)).
 
+### Noise Control While Not Worn
+
+While no bud is worn, the Pixel Buds Pro 2 report the noise control mode (`current_ancr_state`) as 0, which is not one of the modes (1 to 4), and refuse to change it with the status `FailedPrecondition` (9).
+With one bud worn, all modes can be set again, and with both worn, the previous mode is restored.
+This depends on in-ear detection (`ohd`): With it turned off, the buds keep their mode while not worn, and it can be changed.
+Taking both buds out or putting them back in closes the connection, after which the new mode can be read.
+
 
 ## Spatial Audio and Head Tracking
 
@@ -248,6 +255,8 @@ The response to the write is the mode the buds are in afterwards, i.e. the writt
 They do not switch while a bud is not worn (out of the ear, but not in the case), even though the write is acknowledged, while switching via touch controls still works then.
 The app shows the mode of the response, so that it stays in the previous one.
 Taking a bud out does not change the mode, and command `15` still reports both buds as connected.
+Taking a bud out or putting it back in does not cause a notification either, apart from what seems to be an early battery and remaining time notification with unchanged values, after which the 60-second interval restarts.
+There is no known way to tell whether the buds are worn.
 Other settings, e.g. the transparency level and wind noise reduction, are still applied then.
 
 ### ANC and Transparency Levels
