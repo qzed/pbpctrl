@@ -825,7 +825,7 @@ async fn cmd_actions(ctx: &Ctx, device: &Device, all: bool) -> Result<()> {
     Ok(())
 }
 
-/// Monitor of pbpctrl itself, printing changes of the values, see [`Watch`].
+/// Monitor of hpctl itself, printing changes of the values, see [`Watch`].
 struct CliMonitor {
     id: &'static str,
     label: &'static str,
@@ -856,12 +856,12 @@ const CLI_MONITORS: [CliMonitor; 3] = [
     },
 ];
 
-/// The monitors of pbpctrl itself, if the device reports changes.
+/// The monitors of hpctl itself, if the device reports changes.
 fn cli_monitors(description: &Description) -> impl Iterator<Item = &'static CliMonitor> {
     CLI_MONITORS.iter().filter(|_| description.features.changes)
 }
 
-/// Describe a monitor of pbpctrl itself.
+/// Describe a monitor of hpctl itself.
 fn describe_cli_monitor(ctx: &Ctx, monitor: &CliMonitor) -> Result<()> {
     if ctx.json {
         return print_line(json!({
@@ -876,7 +876,7 @@ fn describe_cli_monitor(ctx: &Ctx, monitor: &CliMonitor) -> Result<()> {
     print_line(format!("  {}", monitor.description))?;
     print_line("")?;
     print_labelled(&[
-        ("Type".into(), "monitor of pbpctrl".into()),
+        ("Type".into(), "monitor of hpctl".into()),
         ("Parameter".into(), format!("a group to watch, optional, e.g. {}", monitor.group_example)),
         ("Note".into(), "runs until stopped via Ctrl-C, --all includes advanced values".into()),
     ])

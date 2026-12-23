@@ -103,7 +103,7 @@ Below, messages are given as group and command in hexadecimal.
 
 ### Touch and Hold
 
-This needs to be set to the assistant (`pbpctrl set gesture-control`), and the host needs to open a session first (see [here][gsound-prism] for the messages).
+This needs to be set to the assistant (`hpctl set gesture-control`), and the host needs to open a session first (see [here][gsound-prism] for the messages).
 - When touching the bud, it sends `0109` with gesture 3 on the control channel and immediately starts streaming audio.
 - After about 0.6 s, it sends `0109` with gesture 1, directly followed by gesture 33.
   The host accepts this via `0811`, after which the buds play a chime.

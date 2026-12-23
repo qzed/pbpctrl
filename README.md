@@ -1,6 +1,7 @@
-# `pbpctrl`
+# `hpctl`
 
 Control headphones and earbuds from the command line on Linux and macOS.
+Formerly named `pbpctrl`, as it started out with the Pixel Buds Pro only.
 
 Supported devices:
 - Google Pixel Buds Pro and Pixel Buds Pro 2. Might or might not work on other Pixel Buds.
@@ -31,7 +32,7 @@ You will need to install the following dependencies:
 
 To build install the binary via cargo, run
 ```sh
-cargo install pbpctrl --git https://github.com/qzed/pbpctrl/
+cargo install hpctl --git https://github.com/qzed/pbpctrl/
 ```
 Building with sound support (used for the eartip seal test of the Pixel Buds) requires ALSA on Linux.
 Use the `--no-default-features` option to build without it.
@@ -41,31 +42,31 @@ Use the `--tag` option if you want to install a specific tag instead of the late
 ## Instructions
 
 Pair and connect your device before use.
-Run `pbpctrl help` for more information.
+Run `hpctl help` for more information.
 
-On macOS, the terminal app you run `pbpctrl` from needs permission to use Bluetooth.
+On macOS, the terminal app you run `hpctl` from needs permission to use Bluetooth.
 macOS asks for this when you first run it.
 You can change this later in System Settings under Privacy & Security → Bluetooth.
 
-By default, `pbpctrl` uses the first connected supported device.
-Use `pbpctrl devices` to list the paired supported devices, and `--device <address>` to choose one.
+By default, `hpctl` uses the first connected supported device.
+Use `hpctl devices` to list the paired supported devices, and `--device <address>` to choose one.
 
 Settings, values, actions, and monitors are named by IDs, which differ between devices:
 ```sh
-$ pbpctrl settings              # settings with their values and the values offered
-$ pbpctrl status                # battery levels and values reported by the device
-$ pbpctrl actions               # actions and monitors
-$ pbpctrl describe anc-mode     # what a setting is and the values it takes
+$ hpctl settings              # settings with their values and the values offered
+$ hpctl status                # battery levels and values reported by the device
+$ hpctl actions               # actions and monitors
+$ hpctl describe anc-mode     # what a setting is and the values it takes
 ```
 
 Read and change settings:
 ```sh
-$ pbpctrl get anc-mode
+$ hpctl get anc-mode
 active
-$ pbpctrl set anc-mode aware
-$ pbpctrl cycle anc-mode        # switch to the next mode, e.g. for key bindings
-$ pbpctrl eq                    # gains of the custom EQ
-$ pbpctrl eq -- -2 0 0 1 3      # set the gains, one for each band
+$ hpctl set anc-mode aware
+$ hpctl cycle anc-mode        # switch to the next mode, e.g. for key bindings
+$ hpctl eq                    # gains of the custom EQ
+$ hpctl eq -- -2 0 0 1 3      # set the gains, one for each band
 ```
 Values are named like the vendor names them, e.g. `aware` on the Pixel Buds and `transparency` on beyerdynamic devices.
 Settings only take the values offered by the vendor.
@@ -73,8 +74,8 @@ Use `set --force` to send other values, at your own risk.
 
 Run actions, e.g. to skip to the next track, or the eartip seal test of the Pixel Buds:
 ```sh
-$ pbpctrl run next-track
-$ pbpctrl test eartip-seal
+$ hpctl run next-track
+$ hpctl test eartip-seal
 ```
 
 
@@ -82,9 +83,9 @@ $ pbpctrl test eartip-seal
 
 Use the `--json` option to get machine-readable output for any command:
 ```sh
-$ pbpctrl --json get anc-mode
+$ hpctl --json get anc-mode
 {"anc-mode":"active"}
-$ pbpctrl --json battery
+$ hpctl --json battery
 {"case":{"charging":null,"percent":null,"remaining":null},"left":{"charging":"not-charging","percent":64,"remaining":null},"right":{"charging":"not-charging","percent":55,"remaining":null}}
 ```
 Values that are unknown or not available are `null`.
@@ -92,12 +93,12 @@ If a command fails, an object with an `error` field is printed instead and the e
 For errors of the device, a `kind` field tells what went wrong, e.g. `unsupported` or `connection-lost`.
 Commands without any output, such as `set`, do not print anything if successful.
 
-`pbpctrl monitor settings` and `pbpctrl monitor status` print the current values, like `pbpctrl settings` and `pbpctrl status`, followed by one line for each change, e.g. of the noise control mode, the battery levels, or whether the buds are in the case.
-`pbpctrl monitor changes` does both at once.
-Like `settings` and `status`, they take a group, e.g. `pbpctrl monitor settings noise-control`.
+`hpctl monitor settings` and `hpctl monitor status` print the current values, like `hpctl settings` and `hpctl status`, followed by one line for each change, e.g. of the noise control mode, the battery levels, or whether the buds are in the case.
+`hpctl monitor changes` does both at once.
+Like `settings` and `status`, they take a group, e.g. `hpctl monitor settings noise-control`.
 With `--json`, each line contains the full state, with values being `null` until they are known:
 ```sh
-$ pbpctrl --json monitor changes
+$ hpctl --json monitor changes
 {"battery":{"case":{...},"left":{...},"right":{...}},"values":{"anc-mode":"active","left-in-case":false,"low-latency":false,"right-in-case":false,...}}
 ```
 The connection is kept open and reestablished if it is lost.
@@ -107,9 +108,9 @@ The connection is kept open and reestablished if it is lost.
 
 On Pixel phones, tapping a bud during a call mutes the microphone.
 The buds only report the tap, muting has to be done by the connected device.
-Use `pbpctrl monitor mic-mute` during a call to get these reports, for example to mute the default microphone via PulseAudio or PipeWire:
+Use `hpctl monitor mic-mute` during a call to get these reports, for example to mute the default microphone via PulseAudio or PipeWire:
 ```sh
-pbpctrl monitor mic-mute | while read -r state; do
+hpctl monitor mic-mute | while read -r state; do
     case "$state" in
         muted=yes) pactl set-source-mute @DEFAULT_SOURCE@ 1 ;;
         muted=no) pactl set-source-mute @DEFAULT_SOURCE@ 0 ;;
@@ -117,7 +118,7 @@ pbpctrl monitor mic-mute | while read -r state; do
 done
 ```
 Note that call apps may still show you as unmuted, and that the microphone stays muted if you stop this while muted.
-This requires the `tap-to-mute` setting to be enabled (`pbpctrl set tap-to-mute on`).
+This requires the `tap-to-mute` setting to be enabled (`hpctl set tap-to-mute on`).
 
 
 ## Notes on Battery Information
@@ -132,8 +133,8 @@ or by starting BlueZ with the `--experimental` flag.
 After this, battery status should be provided via UPower.
 
 Note that this, however, will only provide a single battery meter for both buds combined, and none for the case.
-For more detailed information, use `pbpctrl battery`.
-Use `pbpctrl monitor status` to continuously print changes, including whether the buds are in the case.
+For more detailed information, use `hpctl battery`.
+Use `hpctl monitor status` to continuously print changes, including whether the buds are in the case.
 This also allows reading of the case battery as long as one bud is placed in the case (note that the case does not have a Bluetooth receiver itself).
 
 
