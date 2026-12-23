@@ -257,7 +257,7 @@ impl Device {
         for i in 1.. {
             match link::open(self.address, channel).await {
                 Err(Error::Timeout) if i < MAX_TRIES => {
-                    tracing::warn!("opening channel timed out, trying again ({i}/{MAX_TRIES})");
+                    tracing::debug!("opening channel timed out, trying again ({i}/{MAX_TRIES})");
                     tokio::time::sleep(RETRY_DELAY).await;
                 }
                 result => return result,

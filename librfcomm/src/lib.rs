@@ -135,7 +135,7 @@ impl Session {
 pub struct Device(platform::Device);
 
 /// Information about a [`Device`], as currently known to the system.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DeviceInfo {
     /// Name of the device.

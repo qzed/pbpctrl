@@ -3,7 +3,13 @@ resolver = "2"
 
 members = [
     "cli",
+    "libairoha",
+    "libbeyerdynamic",
+    "libgaia",
     "libgfps",
+    "libgooglepixel",
+    "libheadphones",
+    "libheadphones-model",
     "libmaestro",
     "librfcomm",
 ]

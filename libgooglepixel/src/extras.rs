@@ -1,0 +1,777 @@
+//! Commands and monitoring beyond settings and states: switching audio to
+//! this device, the eartip seal test, head gestures, and tapping to mute
+//! during calls.
+//!
+//! Long-running operations are stopped with a [`CancellationToken`], after
+//! which they restore the normal operation of the buds before they finish.
+
+use std::fmt;
+use std::time::Duration;
+
+use futures::{Stream, StreamExt};
+use maestro::protocol::addr::Peer;
+use maestro::protocol::types::{
+    settings_rsp, DosimeterLiveDbMsg, EartipFitTestResult, HeadGestureResult, HeadGestureType, SettingsRsp,
+};
+use maestro::pwrpc::client::StreamResponse;
+use maestro::service::settings::SettingValue as RawSettingValue;
+use maestro::service::state::{self, MicMuteReason, MicMuteState, StateValue as TransientState};
+use maestro::service::{EartipFitTestService, HeadGestureService, MultipointService};
+use tokio_util::sync::CancellationToken;
+
+use crate::service::{Error, Service};
+use crate::settings::Group;
+use crate::shared::Subscription;
+use crate::sound;
+use crate::types::Model;
+
+
+/// Time limit for restoring the normal operation of the buds.
+const END_TIMEOUT: Duration = Duration::from_secs(2);
+
+
+/// ID of a command the buds run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionId {
+    /// Switch audio to this device, see [`Service::take_audio`].
+    TakeAudio,
+
+    /// Test the seal of the eartips, see [`Service::test_eartip_seal`].
+    EartipSealTest,
+
+    /// End an eartip seal test that has not completed, see [`Service::end_eartip_seal_test`].
+    EartipSealTestEnd,
+}
+
+impl ActionId {
+    pub const ALL: [ActionId; 3] = [ActionId::TakeAudio, ActionId::EartipSealTest, ActionId::EartipSealTestEnd];
+
+    /// Actions supported by the given model. The eartip seal test is only
+    /// known to be supported by the Pixel Buds Pro 2.
+    pub fn supported(model: Model) -> &'static [ActionId] {
+        match model {
+            Model::PixelBudsPro2 => &Self::ALL,
+            Model::PixelBudsPro | Model::Unknown(_) => &[ActionId::TakeAudio],
+        }
+    }
+
+    /// Name of this action, in kebab case.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::TakeAudio => "take-audio",
+            Self::EartipSealTest => "eartip-seal-test",
+            Self::EartipSealTestEnd => "eartip-seal-test-end",
+        }
+    }
+
+    /// Short human-readable name of this action.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::TakeAudio => "Switch audio to this device",
+            Self::EartipSealTest => "Eartip seal test",
+            Self::EartipSealTestEnd => "End eartip seal test",
+        }
+    }
+
+    /// Human-readable description of this action, including what the user
+    /// needs to do.
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::TakeAudio => {
+                "Switch audio to this device if another connected device is playing. The other device may pause its playback, and can take over again later on."
+            },
+            Self::EartipSealTest => {
+                "Check the seal of the eartips, which takes up to 40 seconds. Put in both buds, make sure that they are the current audio output, set the volume to around 50%, pause any other audio, and stay still in a quiet environment while the test is running. This plays a bass-heavy sound for the duration of the test. If no sound is played, play steady music with a lot of bass instead."
+            },
+            Self::EartipSealTestEnd => {
+                "Switch the buds back to their normal mode after an eartip seal test that has not completed, e.g. because the connection has been lost."
+            },
+        }
+    }
+
+    /// Group this action belongs to.
+    pub fn group(&self) -> Group {
+        match self {
+            Self::TakeAudio => Group::Connection,
+            Self::EartipSealTest | Self::EartipSealTestEnd => Group::Device,
+        }
+    }
+
+    /// Action restoring the normal operation of the buds if this one has not
+    /// completed, e.g. because the connection has been lost.
+    pub fn recovery(&self) -> Option<ActionId> {
+        match self {
+            Self::EartipSealTest => Some(Self::EartipSealTestEnd),
+            Self::TakeAudio | Self::EartipSealTestEnd => None,
+        }
+    }
+
+    /// Whether this action is only needed in exceptional cases.
+    pub fn is_internal(&self) -> bool {
+        matches!(self, Self::EartipSealTestEnd)
+    }
+}
+
+impl fmt::Display for ActionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.name())
+    }
+}
+
+impl std::str::FromStr for ActionId {
+    type Err = crate::settings::InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL.into_iter().find(|id| id.name() == s).ok_or(crate::settings::InvalidValue)
+    }
+}
+
+
+/// ID of something to monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorId {
+    /// Head gestures, see [`Service::head_gestures`].
+    HeadGestures,
+
+    /// Tapping to mute during calls, see [`Service::mic_mute`].
+    MicMute,
+
+    /// Current volume, see [`Service::volume`].
+    Volume,
+}
+
+impl MonitorId {
+    pub const ALL: [MonitorId; 3] = [MonitorId::HeadGestures, MonitorId::MicMute, MonitorId::Volume];
+
+    /// Monitors supported by the given model. Head gestures and the volume
+    /// are only known to be supported by the Pixel Buds Pro 2.
+    pub fn supported(model: Model) -> &'static [MonitorId] {
+        match model {
+            Model::PixelBudsPro2 => &Self::ALL,
+            Model::PixelBudsPro | Model::Unknown(_) => &[MonitorId::MicMute],
+        }
+    }
+
+    /// Name of this monitor, in kebab case.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::HeadGestures => "head-gestures",
+            Self::MicMute => "mic-mute",
+            Self::Volume => "volume",
+        }
+    }
+
+    /// Short human-readable name of this monitor.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::HeadGestures => "Head gestures",
+            Self::MicMute => "Microphone mute",
+            Self::Volume => "Volume",
+        }
+    }
+
+    /// Human-readable description of this monitor, including what the user
+    /// needs to do.
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::HeadGestures => {
+                "Nodding and shaking the head, as detected by the buds. Put in both buds and nod or shake your head. This does not require an incoming call or notification."
+            },
+            Self::MicMute => {
+                "Whether the microphone is muted by tapping a bud during a call. Requires the tap-to-mute setting. The buds only report taps and do not mute the microphone by themselves. Only use this during calls."
+            },
+            Self::Volume => {
+                "Current volume of the audio played, as measured by the buds for the sound exposure. Not available while nothing is played."
+            },
+        }
+    }
+
+    /// Group this monitor belongs to.
+    pub fn group(&self) -> Group {
+        match self {
+            Self::HeadGestures => Group::Controls,
+            Self::MicMute => Group::Calls,
+            Self::Volume => Group::Hearing,
+        }
+    }
+}
+
+impl fmt::Display for MonitorId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.name())
+    }
+}
+
+impl std::str::FromStr for MonitorId {
+    type Err = crate::settings::InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL.into_iter().find(|id| id.name() == s).ok_or(crate::settings::InvalidValue)
+    }
+}
+
+
+/// Verdict of the eartip seal test for a bud.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealVerdict {
+    Good,
+    NeedsAdjustment,
+    TooNoisy,
+
+    /// The bud measured no valid values.
+    Invalid,
+
+    /// The bud did not provide a result, e.g. because it is not worn.
+    NoResult,
+}
+
+impl SealVerdict {
+    pub const ALL: [SealVerdict; 5] = [
+        SealVerdict::Good,
+        SealVerdict::NeedsAdjustment,
+        SealVerdict::TooNoisy,
+        SealVerdict::Invalid,
+        SealVerdict::NoResult,
+    ];
+
+    /// Name of this verdict, in kebab case.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Good => "good",
+            Self::NeedsAdjustment => "needs-adjustment",
+            Self::TooNoisy => "too-noisy",
+            Self::Invalid => "invalid",
+            Self::NoResult => "no-result",
+        }
+    }
+
+    /// Short human-readable name of this verdict.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Good => "Good",
+            Self::NeedsAdjustment => "Needs adjustment",
+            Self::TooNoisy => "Too noisy",
+            Self::Invalid => "No valid result",
+            Self::NoResult => "No result",
+        }
+    }
+
+    /// What to do about this verdict.
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::Good => "The eartip seals well.",
+            Self::NeedsAdjustment => "Try reseating the bud or a different eartip.",
+            Self::TooNoisy => "Try reseating the bud or a quieter environment, and run the test again.",
+            Self::Invalid => "Run the test again.",
+            Self::NoResult => "The bud did not respond. Make sure that it is worn, and run the test again.",
+        }
+    }
+}
+
+impl fmt::Display for SealVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.name())
+    }
+}
+
+
+/// Result of the eartip seal test for a bud.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BudSeal {
+    pub verdict: SealVerdict,
+
+    /// Fit score, good if above 80 and at most 200.
+    pub fit: Option<f32>,
+
+    /// Noise score, good if at most 40.
+    pub noise: Option<f32>,
+}
+
+impl BudSeal {
+    /// Default values used by the official app for the Pixel Buds Pro 2.
+    const FIT_MIN: f32 = 80.0;
+    const FIT_MAX: f32 = 200.0;
+    const NOISE_MAX: f32 = 40.0;
+    const INVALID: f32 = 255.0;
+
+    fn from_result(result: Option<&EartipFitTestResult>) -> Self {
+        let Some(result) = result else {
+            return Self { verdict: SealVerdict::NoResult, fit: None, noise: None };
+        };
+
+        let (fit, noise) = (result.fit_score, result.noise_score);
+
+        let verdict = if fit >= Self::INVALID || noise >= Self::INVALID {
+            SealVerdict::Invalid
+        } else if noise > Self::NOISE_MAX {
+            SealVerdict::TooNoisy
+        } else if fit > Self::FIT_MIN && fit <= Self::FIT_MAX {
+            SealVerdict::Good
+        } else {
+            SealVerdict::NeedsAdjustment
+        };
+
+        Self { verdict, fit: Some(fit), noise: Some(noise) }
+    }
+}
+
+
+/// Result of the eartip seal test, see [`Service::test_eartip_seal`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SealTest {
+    pub left: BudSeal,
+    pub right: BudSeal,
+}
+
+
+/// Head gesture, see [`Service::head_gestures`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadGesture {
+    pub kind: HeadGestureKind,
+
+    /// Number of consecutive movements, where a full nod or shake (e.g.,
+    /// down and up) counts as two. Not reported by all models.
+    pub count: Option<u32>,
+}
+
+/// Type of head gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadGestureKind {
+    Nod,
+    Shake,
+    Unknown(i32),
+}
+
+impl HeadGestureKind {
+    /// Known gestures.
+    pub const ALL: [HeadGestureKind; 2] = [HeadGestureKind::Nod, HeadGestureKind::Shake];
+
+    /// Name of this gesture, in kebab case.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Nod => "nod",
+            Self::Shake => "shake",
+            Self::Unknown(_) => "unknown",
+        }
+    }
+
+    /// Short human-readable name of this gesture.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Nod => "Nod",
+            Self::Shake => "Shake",
+            Self::Unknown(_) => "Unknown",
+        }
+    }
+
+    /// Number sent by the buds.
+    pub fn to_number(&self) -> i32 {
+        match self {
+            Self::Nod => HeadGestureType::HeadGestureNod as i32,
+            Self::Shake => HeadGestureType::HeadGestureShake as i32,
+            Self::Unknown(x) => *x,
+        }
+    }
+
+    fn from_number(value: i32) -> Self {
+        match HeadGestureType::try_from(value) {
+            Ok(HeadGestureType::HeadGestureNod) => Self::Nod,
+            Ok(HeadGestureType::HeadGestureShake) => Self::Shake,
+            _ => Self::Unknown(value),
+        }
+    }
+}
+
+impl HeadGesture {
+    fn from_result(result: &HeadGestureResult) -> Self {
+        match &result.event {
+            Some(event) => Self { kind: HeadGestureKind::from_number(event.gesture), count: Some(event.count) },
+            None => Self { kind: HeadGestureKind::from_number(result.gesture), count: None },
+        }
+    }
+}
+
+
+impl Service {
+    /// Switch audio to this device, if another connected device is playing.
+    /// The other device may pause its playback. This does not prevent it
+    /// from taking over again later on.
+    pub async fn take_audio(&self, stop: CancellationToken) -> Result<(), Error> {
+        const SWITCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+        let mut service = MultipointService::new(self.handle().clone(), self.channel());
+
+        let switch = async {
+            let mut status = self.subscribe_to_quiet_mode_status()?;
+
+            // This also switches audio to this device.
+            service.clone().set_switching_allowed(false).await?;
+
+            while let Some(event) = status.next().await {
+                if !event?.quiet {
+                    return Ok(());
+                }
+            }
+
+            Err(Error::Rpc(maestro::pwrpc::Error::aborted("the buds stopped reporting changes")))
+        };
+
+        let result = tokio::select! {
+            res = tokio::time::timeout(SWITCH_TIMEOUT, switch) => res.unwrap_or(Err(Error::NoResponse)),
+            _ = stop.cancelled() => Err(Error::Cancelled),
+        };
+
+        // Always allow switching again, but prefer reporting any previous
+        // error.
+        let reset = tokio::time::timeout(END_TIMEOUT, service.set_switching_allowed(true)).await
+            .map_err(|_| Error::NoResponse)
+            .and_then(|res| res.map_err(Error::from));
+
+        result.and(reset)
+    }
+
+    /// Test the seal of the eartips of both buds, which takes up to 40
+    /// seconds. See [`ActionId::EartipSealTest`] for what the user needs to
+    /// do.
+    ///
+    /// If `play_sound` is set, plays a bass-heavy sound on the default audio
+    /// output for the duration of the test, unless built without the `sound`
+    /// feature. If that fails, the test runs anyway and relies on other
+    /// audio being played.
+    ///
+    /// If the test does not complete, e.g. because the connection has been
+    /// lost, the buds may stay in test mode, see [`Service::end_eartip_seal_test`].
+    pub async fn test_eartip_seal(&self, play_sound: bool, stop: CancellationToken) -> Result<SealTest, Error> {
+        const MODE_DELAY: Duration = Duration::from_millis(1600);
+
+        let handle = self.handle().clone();
+        let mut left = EartipFitTestService::new(handle.clone(), self.channel_for(Peer::LeftBtCore)?);
+        let mut right = EartipFitTestService::new(handle, self.channel_for(Peer::RightBtCore)?);
+
+        let sound = if play_sound {
+            sound::TestSound::play()
+                .inspect_err(|err| tracing::warn!("could not play the test sound, play music instead: {err}"))
+                .ok()
+        } else {
+            None
+        };
+
+        let test = async {
+            self.set_test_mode(true).await?;
+            tokio::time::sleep(MODE_DELAY).await;
+
+            Ok::<_, Error>(tokio::join!(run_eartip_test(&mut left), run_eartip_test(&mut right)))
+        };
+
+        let result = tokio::select! {
+            res = test => res,
+            _ = stop.cancelled() => Err(Error::Cancelled),
+        };
+
+        if let Some(sound) = sound {
+            sound.stop().await;
+        }
+
+        // Tests that provided a result have already ended by themselves.
+        // Ending the test may fail if it is not running or if the bud is not
+        // connected, so ignore any errors for that.
+        let (left_done, right_done) = match &result {
+            Ok((left, right)) => (left.is_ok(), right.is_ok()),
+            Err(_) => (false, false),
+        };
+
+        if !left_done {
+            let _ = tokio::time::timeout(END_TIMEOUT, left.end_test()).await;
+        }
+        if !right_done {
+            let _ = tokio::time::timeout(END_TIMEOUT, right.end_test()).await;
+        }
+
+        let end = self.clone().with_timeout(END_TIMEOUT).set_test_mode(false).await;
+        let (left, right) = result?;
+        end?;
+
+        let seal = |result: Result<EartipFitTestResult, Error>| {
+            let result = result.inspect_err(|err| tracing::debug!("eartip test of a bud failed: {err}")).ok();
+            BudSeal::from_result(result.as_ref())
+        };
+
+        Ok(SealTest { left: seal(left), right: seal(right) })
+    }
+
+    /// Switch the buds back to their normal operating mode after an eartip
+    /// seal test that has not completed, e.g. because the connection has been
+    /// lost.
+    pub async fn end_eartip_seal_test(&self) -> Result<(), Error> {
+        self.set_test_mode(false).await
+    }
+
+    async fn set_test_mode(&self, on: bool) -> Result<(), Error> {
+        let mut service = self.maestro();
+        self.call(service.write_setting(RawSettingValue::OttsMode(on.into()))).await
+    }
+
+    /// Detect head gestures, nodding and shaking, until stopped. This does
+    /// not require an incoming call or notification.
+    ///
+    /// The stream ends once detection has been ended after cancelling
+    /// `stop`, or with an error if that failed or the buds stopped
+    /// detecting.
+    pub async fn head_gestures(
+        &self,
+        stop: CancellationToken,
+    ) -> Result<impl Stream<Item = Result<HeadGesture, Error>> + Send + use<>, Error> {
+        let mut service = HeadGestureService::new(self.handle().clone(), self.channel());
+
+        self.call(service.start_detection()).await?;
+        let call = owned(service.subscribe_to_results()?);
+
+        let end = move || async move {
+            tokio::time::timeout(END_TIMEOUT, service.end_detection()).await
+                .map_err(|_| Error::NoResponse)?
+                .map_err(Error::from)
+        };
+
+        Ok(until_stopped(call, stop, end, |result: HeadGestureResult| {
+            tracing::debug!(?result, "received head gesture result");
+            Some(HeadGesture::from_result(&result))
+        }))
+    }
+
+    /// Report the current volume in dB as it changes, until stopped. `None`
+    /// while nothing is played.
+    ///
+    /// The stream ends after cancelling `stop`, or with an error if the buds
+    /// stopped reporting.
+    pub async fn volume(
+        &self,
+        stop: CancellationToken,
+    ) -> Result<impl Stream<Item = Result<Option<f32>, Error>> + Send + use<>, Error> {
+        let call = self.subscribe_to_live_db()?;
+
+        // Nothing to end, the subscription is closed when dropped.
+        let end = || async { Ok(()) };
+
+        // Only report changes.
+        let mut last = None;
+        Ok(until_stopped(call, stop, end, move |live: DosimeterLiveDbMsg| {
+            let volume = live.volume_db();
+
+            (last != Some(volume)).then(|| {
+                last = Some(volume);
+                volume
+            })
+        }))
+    }
+
+    /// Report whether the microphone is muted by tapping a bud during a
+    /// call, until stopped. Requires the tap-to-mute setting.
+    ///
+    /// The buds only report taps if they know that the call can be muted,
+    /// and do not mute the microphone by themselves. Starts with the
+    /// current state, which the buds keep while the connection is lost, or
+    /// `muted` if they do not know it. Pass the last reported state when
+    /// starting again after the connection has been lost, so that the
+    /// microphone is not unmuted unexpectedly.
+    ///
+    /// The stream ends once the buds no longer consider the call mutable
+    /// after cancelling `stop`, or with an error if that failed or the buds
+    /// stopped reporting.
+    pub async fn mic_mute(
+        &self,
+        muted: bool,
+        stop: CancellationToken,
+    ) -> Result<impl Stream<Item = Result<bool, Error>> + Send + use<>, Error> {
+        let mut service = self.maestro();
+        let call = self.subscribe_to_settings_changes()?;
+
+        let current = self.call(service.read_state(state::id::MicMute)).await?;
+        let initial = if current.call_controllable { current.muted } else { muted };
+
+        if !current.call_controllable {
+            self.call(service.write_state(mic_mute_state(true, muted))).await?;
+        }
+
+        let end = {
+            let mut service = service.clone();
+            move || async move {
+                tokio::time::timeout(END_TIMEOUT, service.write_state(mic_mute_state(false, false))).await
+                    .map_err(|_| Error::NoResponse)?
+                    .map_err(Error::from)
+            }
+        };
+
+        // Changes made by another device, e.g. because a call on a connected
+        // phone has ended, are overridden to keep reporting taps.
+        let mut last = initial;
+        let changes = until_stopped(call, stop, end, move |rsp: SettingsRsp| {
+            let Some(settings_rsp::ValueOneof::TransientState(event)) = rsp.value_oneof else {
+                return None;
+            };
+
+            let Some(TransientState::MicMute(event)) = event.value_oneof.map(Into::into) else {
+                return None;
+            };
+
+            tracing::debug!(?event, "received microphone mute state");
+
+            if !event.call_controllable {
+                let mut service = service.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = service.write_state(mic_mute_state(true, last)).await {
+                        tracing::warn!("failed to restore the microphone mute state: {err}");
+                    }
+                });
+
+                return None;
+            }
+
+            (event.muted != last).then(|| {
+                last = event.muted;
+                event.muted
+            })
+        });
+
+        Ok(futures::stream::once(std::future::ready(Ok(initial))).chain(changes))
+    }
+}
+
+fn mic_mute_state(call_controllable: bool, muted: bool) -> TransientState {
+    TransientState::MicMute(MicMuteState { call_controllable, muted, reason: MicMuteReason::App })
+}
+
+async fn run_eartip_test(service: &mut EartipFitTestService) -> Result<EartipFitTestResult, Error> {
+    const START_TIMEOUT: Duration = Duration::from_secs(10);
+    const RESULT_TIMEOUT: Duration = Duration::from_secs(40);
+
+    tokio::time::timeout(START_TIMEOUT, service.start_test()).await
+        .map_err(|_| Error::NoResponse)??;
+
+    let mut call = service.subscribe_to_results()?;
+
+    // The stream is closed once the test is complete. The last result is the
+    // final one.
+    let wait_for_result = async {
+        let mut stream = call.stream();
+        let mut last = None;
+
+        while let Some(result) = stream.next().await {
+            let result = result?;
+            tracing::debug!(?result, "received eartip test result");
+            last = Some(result);
+        }
+
+        last.ok_or(Error::NoData)
+    };
+
+    tokio::time::timeout(RESULT_TIMEOUT, wait_for_result).await
+        .map_err(|_| Error::NoResponse)?
+}
+
+/// Items of a subscription, mapped and filtered, until `stop` is cancelled
+/// or the subscription ends. Then runs `end` and ends the stream, with an
+/// error if `end` fails or the subscription ended by itself.
+/// Items of a subscription that is not shared.
+fn owned<T>(call: StreamResponse<T>) -> Subscription<T>
+where
+    T: prost::Message + Default + Send + 'static,
+{
+    Box::pin(futures::stream::unfold(call, |mut call| async move {
+        let item = call.stream().next().await?;
+        Some((item.map_err(Error::from), call))
+    }))
+}
+
+fn until_stopped<T, U, F, E, Fut>(
+    call: Subscription<T>,
+    stop: CancellationToken,
+    end: E,
+    map: F,
+) -> impl Stream<Item = Result<U, Error>> + Send
+where
+    T: Send + 'static,
+    U: Send + 'static,
+    F: FnMut(T) -> Option<U> + Send + 'static,
+    E: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), Error>> + Send,
+{
+    let state = Some((call, stop, end, map));
+
+    futures::stream::unfold(state, |state| {
+        async {
+            let (mut call, stop, end, mut map) = state?;
+
+            let error = loop {
+                let next = tokio::select! {
+                    item = call.next() => item,
+                    _ = stop.cancelled() => None,
+                };
+
+                // Stopped, or the subscription ended by itself.
+                let next = match next {
+                    None if stop.is_cancelled() => break None,
+                    next => next,
+                };
+
+                match next {
+                    Some(Ok(item)) => match map(item) {
+                        Some(item) => return Some((Ok(item), Some((call, stop, end, map)))),
+                        None => continue,
+                    },
+                    Some(Err(err)) => break Some(err),
+                    None => break Some(Error::Rpc(maestro::pwrpc::Error::aborted("the buds stopped reporting"))),
+                }
+            };
+
+            // Always clean up, but prefer reporting any previous error.
+            let result = end().await;
+
+            match (error, result) {
+                (Some(err), _) | (None, Err(err)) => Some((Err(err), None)),
+                (None, Ok(())) => None,
+            }
+        }
+    })
+}
+
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_names() {
+        for id in ActionId::ALL {
+            assert_eq!(id.name().parse::<ActionId>(), Ok(id));
+        }
+        for id in MonitorId::ALL {
+            assert_eq!(id.name().parse::<MonitorId>(), Ok(id));
+        }
+    }
+
+    #[test]
+    fn test_seal_verdict() {
+        let result = |fit, noise| EartipFitTestResult { fit_score: fit, noise_score: noise };
+        let verdict = |fit, noise| BudSeal::from_result(Some(&result(fit, noise))).verdict;
+
+        assert_eq!(verdict(120.0, 10.0), SealVerdict::Good);
+        assert_eq!(verdict(60.0, 10.0), SealVerdict::NeedsAdjustment);
+        assert_eq!(verdict(120.0, 50.0), SealVerdict::TooNoisy);
+        assert_eq!(verdict(255.0, 10.0), SealVerdict::Invalid);
+        assert_eq!(BudSeal::from_result(None).verdict, SealVerdict::NoResult);
+    }
+
+    #[test]
+    fn test_head_gesture() {
+        use maestro::protocol::types::HeadGestureEvent;
+
+        let result = HeadGestureResult {
+            gesture: 0,
+            event: Some(HeadGestureEvent { gesture: HeadGestureType::HeadGestureNod as i32, count: 2 }),
+        };
+        assert_eq!(HeadGesture::from_result(&result), HeadGesture { kind: HeadGestureKind::Nod, count: Some(2) });
+
+        let result = HeadGestureResult { gesture: 2, event: None };
+        assert_eq!(HeadGesture::from_result(&result), HeadGesture { kind: HeadGestureKind::Shake, count: None });
+    }
+}

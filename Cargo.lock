@@ -12,6 +12,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "airoha"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "alsa"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -109,6 +118,25 @@ name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
+
+[[package]]
+name = "beyerdynamic"
+version = "0.1.0"
+dependencies = [
+ "airoha",
+ "anyhow",
+ "bytes",
+ "futures",
+ "gaia",
+ "headphones-model",
+ "num_enum",
+ "rfcomm",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
 
 [[package]]
 name = "bitflags"
@@ -531,6 +559,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "gaia"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "futures",
+ "rfcomm",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -543,7 +586,7 @@ dependencies = [
 
 [[package]]
 name = "gfps"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -554,6 +597,25 @@ dependencies = [
  "smallvec",
  "tokio",
  "tokio-util",
+ "uuid",
+]
+
+[[package]]
+name = "googlepixel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cpal",
+ "futures",
+ "headphones-model",
+ "maestro",
+ "num_enum",
+ "prost",
+ "rfcomm",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -573,6 +635,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
+name = "headphones"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "beyerdynamic",
+ "futures",
+ "googlepixel",
+ "headphones-model",
+ "rfcomm",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "headphones-model"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -583,6 +670,22 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
+name = "hpctl"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "clap_complete",
+ "futures",
+ "headphones",
+ "rfcomm",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "ident_case"
@@ -736,7 +839,7 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
 name = "maestro"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "arrayvec",
@@ -991,23 +1094,6 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
-
-[[package]]
-name = "pbpctrl"
-version = "0.1.9"
-dependencies = [
- "anyhow",
- "clap",
- "clap_complete",
- "cpal",
- "futures",
- "maestro",
- "rfcomm",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
 
 [[package]]
 name = "petgraph"

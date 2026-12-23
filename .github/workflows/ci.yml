@@ -75,7 +75,7 @@ jobs:
     - name: Build
       run: |
         cargo build --all --all-features
-        cargo build -p pbpctrl --no-default-features
+        cargo build -p hpctl --no-default-features
         cargo build --all --all-features --examples
 
     - name: Test

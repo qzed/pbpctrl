@@ -15,7 +15,7 @@ fn main() {
 
     let mut cmd = Args::command();
 
-    clap_complete::generate_to(shells::Bash, &mut cmd, "pbpctrl", &outdir).unwrap();
-    clap_complete::generate_to(shells::Zsh, &mut cmd, "pbpctrl", &outdir).unwrap();
-    clap_complete::generate_to(shells::Fish, &mut cmd, "pbpctrl", &outdir).unwrap();
+    clap_complete::generate_to(shells::Bash, &mut cmd, "hpctl", &outdir).unwrap();
+    clap_complete::generate_to(shells::Zsh, &mut cmd, "hpctl", &outdir).unwrap();
+    clap_complete::generate_to(shells::Fish, &mut cmd, "hpctl", &outdir).unwrap();
 }

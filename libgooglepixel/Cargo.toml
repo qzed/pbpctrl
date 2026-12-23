@@ -1,0 +1,32 @@
+[package]
+name = "googlepixel"
+authors = ["Maximilian Luz <m@mxnluz.io>"]
+version = "0.1.0"
+edition = "2024"
+license = "MIT/Apache-2.0"
+description = "Access to Google Pixel Buds via the Maestro protocol"
+repository = "https://github.com/qzed/pbpctrl"
+
+[features]
+default = ["sound"]
+
+# Play a sound for the eartip seal test. Requires ALSA on Linux.
+sound = ["dep:cpal"]
+
+[dependencies]
+cpal = { version = "0.18.2", optional = true }
+futures = "0.3.31"
+headphones-model = { path = "../libheadphones-model" }
+maestro = { path = "../libmaestro" }
+num_enum = "0.7.3"
+prost = "0.14.1"
+rfcomm = { path = "../librfcomm" }
+tokio = { version = "1.44.2", features = ["macros", "rt", "sync", "time"] }
+tokio-util = { version = "0.7.14", features = ["codec"] }
+tracing = "0.1.41"
+uuid = "1.16.0"
+
+[dev-dependencies]
+anyhow = "1.0.98"
+tokio = { version = "1.44.2", features = ["macros", "rt", "signal", "test-util"] }
+tracing-subscriber = "0.3.19"

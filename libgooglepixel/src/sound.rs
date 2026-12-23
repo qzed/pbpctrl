@@ -1,11 +1,10 @@
 //! Generation and playback of the sound for the eartip seal test.
 
 use std::f32::consts::TAU;
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-
-use anyhow::{Context, Result};
 
 use cpal::{Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -82,6 +81,23 @@ impl Generator {
 }
 
 
+/// Error when playing the sound.
+#[derive(Debug)]
+pub struct SoundError(String);
+
+impl fmt::Display for SoundError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for SoundError {}
+
+fn error(err: impl fmt::Display) -> SoundError {
+    SoundError(err.to_string())
+}
+
+
 /// Sound being played in the background on the default audio output.
 ///
 /// Playback is stopped when this is dropped. Use [`TestSound::stop`] to stop it
@@ -93,11 +109,11 @@ pub struct TestSound {
 
 impl TestSound {
     /// Start playing the sound.
-    pub fn play() -> Result<Self> {
+    pub fn play() -> Result<Self, SoundError> {
         let device = cpal::default_host().default_output_device()
-            .context("no audio output available")?;
+            .ok_or_else(|| error("no audio output available"))?;
 
-        let config = device.default_output_config()?;
+        let config = device.default_output_config().map_err(error)?;
         let format = config.sample_format();
         let config = config.config();
 
@@ -107,10 +123,10 @@ impl TestSound {
             SampleFormat::F32 => build_stream::<f32>(&device, config, stop.clone())?,
             SampleFormat::I32 => build_stream::<i32>(&device, config, stop.clone())?,
             SampleFormat::I16 => build_stream::<i16>(&device, config, stop.clone())?,
-            format => anyhow::bail!("unsupported sample format: {format}"),
+            format => return Err(error(format_args!("unsupported sample format: {format}"))),
         };
 
-        stream.play()?;
+        stream.play().map_err(error)?;
 
         Ok(Self { stream, stop })
     }
@@ -127,7 +143,7 @@ impl TestSound {
     }
 }
 
-fn build_stream<T>(device: &Device, config: StreamConfig, stop: Arc<AtomicBool>) -> Result<Stream>
+fn build_stream<T>(device: &Device, config: StreamConfig, stop: Arc<AtomicBool>) -> Result<Stream, SoundError>
 where
     T: SizedSample + FromSample<f32>,
 {
@@ -144,7 +160,7 @@ where
         },
         |err| tracing::warn!("audio playback: {err}"),
         None,
-    )?;
+    ).map_err(error)?;
 
     Ok(stream)
 }

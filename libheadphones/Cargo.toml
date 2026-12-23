@@ -1,0 +1,36 @@
+[package]
+name = "headphones"
+authors = ["Maximilian Luz <m@mxnluz.io>"]
+version = "0.1.0"
+edition = "2024"
+license = "MIT/Apache-2.0"
+description = "Unified access to headphones and earbuds of different vendors"
+repository = "https://github.com/qzed/pbpctrl"
+
+[features]
+default = ["beyerdynamic", "googlepixel", "sound"]
+
+# Serialization of the data model, e.g. to JSON.
+serde = ["headphones-model/serde"]
+
+# Play a sound for tests that need one, e.g. the eartip seal test of the
+# Pixel Buds. Requires ALSA on Linux.
+sound = ["googlepixel?/sound"]
+
+[dependencies]
+beyerdynamic = { path = "../libbeyerdynamic", optional = true }
+futures = "0.3.31"
+headphones-model = { path = "../libheadphones-model" }
+googlepixel = { path = "../libgooglepixel", default-features = false, optional = true }
+rfcomm = { path = "../librfcomm" }
+tokio = { version = "1.44.2", features = ["sync"] }
+tokio-util = "0.7.14"
+tracing = "0.1.41"
+uuid = "1.16.0"
+
+[dev-dependencies]
+anyhow = "1.0.98"
+beyerdynamic = { path = "../libbeyerdynamic" }
+googlepixel = { path = "../libgooglepixel" }
+tokio = { version = "1.44.2", features = ["macros", "rt", "signal", "time"] }
+tracing-subscriber = "0.3.19"
