@@ -25,7 +25,7 @@ use tokio::sync::{broadcast, watch};
 use crate::change::Change;
 use crate::description::Description;
 use crate::device::Device;
-use crate::info::Battery;
+use crate::info::{Battery, Part};
 use crate::property::PropertyInfo;
 use crate::value::Value;
 use crate::{Error, PropertyId};
@@ -48,6 +48,7 @@ struct Inner {
     values: Vec<Slot>,
     battery: watch::Sender<Option<Battery>>,
     connected: watch::Sender<bool>,
+    available: watch::Sender<Vec<Part>>,
     changes: broadcast::Sender<Change>,
 }
 
@@ -73,6 +74,7 @@ impl Store {
             values,
             battery: watch::Sender::new(None),
             connected: watch::Sender::new(false),
+            available: watch::Sender::new(Vec::new()),
             changes: broadcast::Sender::new(CHANGES_CAPACITY),
         };
 
@@ -143,6 +145,19 @@ impl Store {
         self.inner.battery.subscribe()
     }
 
+    /// The parts of the device that can be reached right now, e.g. both buds
+    /// and the case, or one bud and the case while the other is in the closed
+    /// case. Empty while not connected. See [`Battery::is_available`].
+    pub fn available(&self) -> Vec<Part> {
+        self.inner.available.borrow().clone()
+    }
+
+    /// Watch the parts that can be reached right now, starting with the
+    /// current ones, see [`Self::available`].
+    pub fn watch_available(&self) -> watch::Receiver<Vec<Part>> {
+        self.inner.available.subscribe()
+    }
+
     /// Whether the store is in sync with the device: the current values have
     /// been read and changes are applied.
     pub fn is_connected(&self) -> bool {
@@ -193,6 +208,7 @@ impl Store {
         };
 
         self.inner.connected.send_replace(false);
+        self.update_available();
         err
     }
 
@@ -230,6 +246,7 @@ impl Store {
         }
 
         self.inner.connected.send_replace(true);
+        self.update_available();
 
         let Some(changes) = &mut changes else {
             // Nothing to keep in sync, wait until the connection is lost.
@@ -310,8 +327,25 @@ impl Store {
         });
 
         if changed {
+            self.update_available();
             let _ = self.inner.changes.send(Change::Battery(battery));
         }
+    }
+
+    /// Update the available parts from the connection and battery levels.
+    fn update_available(&self) {
+        let available = match (self.is_connected(), &*self.inner.battery.borrow()) {
+            (true, Some(battery)) => battery.available().collect(),
+            _ => Vec::new(),
+        };
+
+        self.inner.available.send_if_modified(|old| {
+            let changed = *old != available;
+            if changed {
+                *old = available;
+            }
+            changed
+        });
     }
 }
 
@@ -353,6 +387,7 @@ mod test {
     #[derive(Default)]
     struct Fake {
         on: Mutex<bool>,
+        battery: Option<Battery>,
         changes: Mutex<Option<mpsc::UnboundedReceiver<Result<Change, Error>>>>,
     }
 
@@ -378,7 +413,7 @@ mod test {
                 vendor: "test".into(),
                 model: Model::Known("test".into()),
                 form_factor: None,
-                features: Features { changes: true, ..Default::default() },
+                features: Features { changes: true, battery: self.battery.is_some(), ..Default::default() },
                 properties: vec![
                     property("on", Access::SETTING.notify(true)),
                     property("broken", Access::SETTING),
@@ -414,6 +449,11 @@ mod test {
         fn set<'a>(&'a self, _property: &'a PropertyInfo, value: Value) -> BoxFuture<'a, Result<(), Error>> {
             *self.on.lock().unwrap() = value == Value::Bool(true);
             Box::pin(async { Ok(()) })
+        }
+
+        fn battery(&self) -> BoxFuture<'_, Result<Battery, Error>> {
+            let battery = self.battery.clone().ok_or(Error::Unsupported);
+            Box::pin(async { battery })
         }
 
         fn changes(&self, _description: Arc<Description>) -> BoxFuture<'_, Result<ChangeStream, Error>> {
@@ -533,5 +573,42 @@ mod test {
         assert!(blocked.has_changed().unwrap());
         assert_eq!(*blocked.borrow_and_update(), None);
         store.set(&device, &id("level"), Value::Bool(true)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_available() {
+        use crate::info::BatteryLevel;
+
+        let level = |part, percent| BatteryLevel { part, percent, charging: None, remaining: None };
+        let battery = |left| Battery { levels: vec![level(Part::Left, left), level(Part::Right, Some(80)), level(Part::Case, Some(50))] };
+
+        let fake = Arc::new(Fake { battery: Some(battery(Some(90))), ..Default::default() });
+        let device = Device::new("test", fake.clone());
+        let store = Store::for_device(&device).await.unwrap();
+
+        // Nothing is available until connected.
+        let mut available = store.watch_available();
+        assert!(store.available().is_empty());
+
+        let sender = connect(&fake);
+        let sync = tokio::spawn({
+            let (store, device) = (store.clone(), device.clone());
+            async move { store.sync(&device).await }
+        });
+
+        available.wait_for(|a| !a.is_empty()).await.unwrap();
+        assert_eq!(store.available(), [Part::Left, Part::Right, Part::Case]);
+
+        // The left bud has been put into the closed case.
+        sender.unbounded_send(Ok(Change::Battery(battery(None)))).unwrap();
+        available.wait_for(|a| a.len() == 2).await.unwrap();
+        assert_eq!(store.available(), [Part::Right, Part::Case]);
+
+        // Nothing is available once the connection is lost, although the
+        // battery levels are kept.
+        drop(sender);
+        sync.await.unwrap();
+        assert!(store.available().is_empty());
+        assert!(store.battery().is_some());
     }
 }
