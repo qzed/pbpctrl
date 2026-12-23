@@ -257,6 +257,10 @@ The app shows the mode of the response, so that it stays in the previous one.
 Taking a bud out does not change the mode, and command `15` still reports both buds as connected.
 Taking a bud out or putting it back in does not cause a notification either, apart from what seems to be an early battery and remaining time notification with unchanged values, after which the 60-second interval restarts.
 There is no known way to tell whether the buds are worn.
+
+A bud in the case with the lid open cannot be told apart from a worn one either: Its battery level is reported as usual, without charging state, and command `15` still reports both buds as connected.
+Once the lid is closed, the other bud cannot reach it anymore, and reports its battery level and remaining time as unknown (`ff`), right away as notifications, together with a RACE indication `0d00 00 00` (no relay destination).
+Opening the lid again reports its battery level and remaining time, and the indication `0d00 05 06` (partner reachable).
 Other settings, e.g. the transparency level and wind noise reduction, are still applied then.
 
 ### ANC and Transparency Levels
