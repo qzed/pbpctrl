@@ -85,12 +85,12 @@ impl Decoder for Codec {
             match src.iter().position(|b| *b == SOF) {
                 Some(0) => {},
                 Some(n) => {
-                    tracing::warn!("dropping {n} bytes before start of frame");
+                    tracing::warn!(bytes = ?&src[..n], "dropping {n} bytes before start of frame");
                     src.advance(n);
                 },
                 None => {
                     if !src.is_empty() {
-                        tracing::warn!("dropping {} bytes without start of frame", src.len());
+                        tracing::warn!(bytes = ?&src[..], "dropping {} bytes without start of frame", src.len());
                         src.clear();
                     }
                     return Ok(None);
