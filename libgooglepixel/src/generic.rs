@@ -225,14 +225,15 @@ impl SettingId {
         let choices = |values: &[SettingValue]| values.iter().filter_map(choice).collect();
 
         // While no bud is worn, the buds report a mode of their own, and
-        // refuse to change it.
+        // refuse to change it. Without in-ear detection, they take buds as
+        // worn.
         if let (Self::AncMode, Values::List(values)) = (self, self.values(model)) {
             let mut choices: Vec<_> = choices(values);
             choices.push(Choice {
                 number: ANC_INACTIVE,
                 name: ChoiceName::from_static("inactive"),
                 label: "Inactive".into(),
-                description: Some("No bud is worn.".into()),
+                description: Some("No bud is worn, as detected with in-ear detection (wear-detection) on.".into()),
                 read_only: true,
             });
             return ValueKind::Choice(choices);
