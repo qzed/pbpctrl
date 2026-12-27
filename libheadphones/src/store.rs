@@ -201,15 +201,18 @@ impl Store {
     ///
     /// The device must be the one the description is from. Only sync with one
     /// connection at a time.
+    ///
+    /// Can be aborted by dropping the future. As this updates
+    /// [`Self::watch_connected`], do not hold a borrowed value of that while
+    /// doing so, including the one returned by [`watch::Receiver::wait_for`].
     pub async fn sync(&self, device: &Device) -> Error {
-        let err = match self.sync_inner(device).await {
+        // Also when aborted, e.g. because the driver has completed first.
+        let _guard = DisconnectGuard(self);
+
+        match self.sync_inner(device).await {
             Ok(()) => Error::ConnectionLost(None),
             Err(err) => err,
-        };
-
-        self.inner.connected.send_replace(false);
-        self.update_available();
-        err
+        }
     }
 
     async fn sync_inner(&self, device: &Device) -> Result<(), Error> {
@@ -346,6 +349,16 @@ impl Store {
             }
             changed
         });
+    }
+}
+
+/// Marks the store as not connected on drop.
+struct DisconnectGuard<'a>(&'a Store);
+
+impl Drop for DisconnectGuard<'_> {
+    fn drop(&mut self) {
+        self.0.inner.connected.send_replace(false);
+        self.0.update_available();
     }
 }
 
@@ -537,6 +550,24 @@ mod test {
 
         sender.unbounded_send(Err(Error::NoResponse)).unwrap();
         assert!(matches!(sync.await.unwrap(), Error::NoResponse));
+        assert!(!store.is_connected());
+    }
+
+    /// Not connected any more if syncing is aborted.
+    #[tokio::test]
+    async fn test_sync_aborted() {
+        let fake = Arc::new(Fake::default());
+        let device = Device::new("test", fake.clone());
+        let store = Store::for_device(&device).await.unwrap();
+        let _sender = connect(&fake);
+
+        let mut connected = store.watch_connected();
+        tokio::select! {
+            _ = store.sync(&device) => panic!("completed"),
+            // Do not hold on to the value, see `Store::sync`.
+            _ = async { connected.wait_for(|c| *c).await.map(drop) } => {},
+        }
+
         assert!(!store.is_connected());
     }
 
