@@ -22,7 +22,7 @@ pub use bluer::rfcomm::Stream;
 
 /// Connections and profiles are removed in the background after dropping them. So
 /// try again for a short time if they are in use, before reporting this.
-const BUSY_TIMEOUT: Duration = Duration::from_millis(50);
+const BUSY_DELAY: Duration = Duration::from_millis(50);
 const BUSY_MAX_TRIES: u32 = 20;
 
 
@@ -368,7 +368,7 @@ impl Device {
         for _ in 0..BUSY_MAX_TRIES {
             match Stream::connect(address).await {
                 Err(err) if err.kind() == std::io::ErrorKind::ResourceBusy => {
-                    tokio::time::sleep(BUSY_TIMEOUT).await;
+                    tokio::time::sleep(BUSY_DELAY).await;
                 }
                 result => return result.map_err(|err| Error::Other(err.into())),
             }
@@ -396,12 +396,12 @@ impl Device {
     }
 
     async fn connect_profile(&self, uuid: Uuid) -> Result<()> {
-        const RETRY_TIMEOUT: Duration = Duration::from_secs(1);
-        const MAX_TRIES: u32 = 3;
+        const RETRY_DELAY: Duration = Duration::from_secs(1);
+        const MAX_TRIES: u32 = 4;
 
         const PROFILE_UNAVAILABLE: &str = "org.bluez.Error.BREDR.ProfileUnavailable";
 
-        let mut i = 0;
+        let mut i = 1;
         while let Err(err) = self.device.connect_profile(&uuid).await {
             if i >= MAX_TRIES {
                 return Err(match &err.kind {
@@ -412,11 +412,11 @@ impl Device {
                     _ => error(err),
                 });
             }
+
+            tracing::debug!(error=?err, "connecting to profile failed, trying again ({i}/{MAX_TRIES})");
             i += 1;
 
-            tracing::debug!(error=?err, "connecting to profile failed, trying again ({}/{})", i, MAX_TRIES);
-
-            tokio::time::sleep(RETRY_TIMEOUT).await;
+            tokio::time::sleep(RETRY_DELAY).await;
         }
 
         tracing::debug!(address=%self.address(), %uuid, "profile connected");
@@ -453,7 +453,7 @@ async fn register_profile(session: bluer::Session, uuid: Uuid) -> Result<Profile
     for _ in 0..BUSY_MAX_TRIES {
         match session.register_profile(profile.clone()).await {
             // This means that the UUID is already registered by us.
-            Err(err) if err.kind == ErrorKind::NotPermitted => tokio::time::sleep(BUSY_TIMEOUT).await,
+            Err(err) if err.kind == ErrorKind::NotPermitted => tokio::time::sleep(BUSY_DELAY).await,
             result => return result.map_err(error),
         }
     }
@@ -462,8 +462,12 @@ async fn register_profile(session: bluer::Session, uuid: Uuid) -> Result<Profile
 }
 
 fn error(err: bluer::Error) -> Error {
-    match err.kind {
+    // Reported by the message bus if its policy does not allow to use BlueZ.
+    const ACCESS_DENIED: &str = "org.freedesktop.DBus.Error.AccessDenied";
+
+    match &err.kind {
         ErrorKind::NotReady => Error::PoweredOff,
+        ErrorKind::Internal(InternalErrorKind::DBus(name)) if name == ACCESS_DENIED => Error::PermissionDenied,
         _ => Error::Other(err.into()),
     }
 }
