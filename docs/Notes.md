@@ -263,6 +263,11 @@ Once the lid is closed, the other bud cannot reach it anymore, and reports its b
 Opening the lid again reports its battery level and remaining time, and the indication `0d00 05 06` (partner reachable).
 Other settings, e.g. the transparency level and wind noise reduction, are still applied then.
 
+The app refuses to connect while only one bud is out of the case, with the message "Only one earbud connected".
+If one disconnects while the app is connected, it leaves the settings page with the message "Warning - One earbud has disconnected and the app will exit this page".
+This is up to the app: Existing connections keep working then, see above, and the buds also accept new ones (verified by reading the battery levels with only the right bud reachable).
+The battery level of the other bud is unknown in that case, but its remaining time may still be reported (seen: the same as the one of the reachable bud).
+
 ### ANC and Transparency Levels
 
 Higher levels are stronger: At ANC level 5, the buds cancel more noise than at 0, with more audible hiss, and at transparency level 5 more ambient sound passes through than at 0.
