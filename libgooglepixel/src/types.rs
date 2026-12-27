@@ -69,6 +69,10 @@ pub enum Event {
     /// A state is not known anymore, e.g. whether a bud is in the case while
     /// the case is closed.
     StateUnknown(StateId),
+
+    /// Changes of settings may have been missed, e.g. because the buds
+    /// stopped reporting them for a while. Read the settings again.
+    Missed,
 }
 
 

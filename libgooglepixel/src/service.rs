@@ -20,9 +20,10 @@ use maestro::protocol::types::DosimeterSummary;
 use maestro::service::settings::{self as raw, EqBands};
 use maestro::service::state::{self, StateValue as TransientState};
 use tokio::sync::OnceCell;
+use tokio::time::Instant;
 
 use crate::settings::{InvalidValue, SettingId, SettingValue};
-use crate::shared::{Shared, Subscription};
+use crate::shared::{Shared, Subscription, Update, Updates};
 use crate::states::{StateId, StateValue};
 use crate::types::{Battery, EqBand, Event, Model, EQ_BANDS, EQ_GAIN_RANGE};
 
@@ -34,6 +35,14 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time limit for requests to the other bud, which does not respond if it is
 /// not connected, e.g. while in the closed case.
 const OTHER_BUD_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Time to wait before subscribing again to changes of settings if the
+/// subscription ends. Doubles each time, up to [`RESUBSCRIBE_DELAY_MAX`].
+const RESUBSCRIBE_DELAY: Duration = Duration::from_secs(1);
+
+/// Longest time to wait before subscribing again. A subscription that lasts
+/// at least this long is considered to work.
+const RESUBSCRIBE_DELAY_MAX: Duration = Duration::from_secs(300);
 
 
 /// Error returned by [`Service`] operations.
@@ -293,13 +302,20 @@ impl Service {
     /// placement, and low latency mode, and then only reports changes. Ends
     /// when the buds stop reporting, usually because the connection has been
     /// lost.
+    ///
+    /// If only the changes of settings end, subscribes to them again and
+    /// reports [`Event::Missed`].
     pub fn events(&self) -> Result<impl Stream<Item = Result<Event, Error>> + Unpin + use<>, Error> {
         let runtime = self.subscribe_to_runtime_info()?;
-        let settings = self.subscribe_to_settings_changes()?;
+
+        let service = self.clone();
+        let settings = SettingsChanges::subscribe(move || {
+            service.state.settings_changes.updates(|| service.maestro().subscribe_to_settings_changes())
+        })?;
 
         let state = Subscriptions {
             runtime,
-            settings: Some(settings),
+            settings,
             state: SubscriptionState::default(),
         };
 
@@ -634,8 +650,94 @@ fn weekly_percent(summary: &DosimeterSummary) -> f32 {
 
 struct Subscriptions {
     runtime: Subscription<RuntimeInfo>,
-    settings: Option<Subscription<SettingsRsp>>,
+    settings: SettingsChanges,
     state: SubscriptionState,
+}
+
+/// Changes of settings, subscribed to again if the subscription ends.
+struct SettingsChanges {
+    subscribe: Box<dyn FnMut() -> Result<Updates<SettingsRsp>, Error> + Send>,
+    state: SettingsState,
+
+    /// Time to wait before subscribing again.
+    delay: Duration,
+}
+
+enum SettingsState {
+    Subscribed { updates: Updates<SettingsRsp>, since: Instant },
+
+    /// Subscribe again at the given time.
+    Ended(Instant),
+
+    /// The buds do not report changes of settings.
+    Unsupported,
+}
+
+impl SettingsChanges {
+    fn subscribe(
+        mut subscribe: impl FnMut() -> Result<Updates<SettingsRsp>, Error> + Send + 'static,
+    ) -> Result<Self, Error> {
+        let updates = subscribe()?;
+
+        Ok(Self {
+            subscribe: Box::new(subscribe),
+            state: SettingsState::Subscribed { updates, since: Instant::now() },
+            delay: RESUBSCRIBE_DELAY,
+        })
+    }
+
+    /// The next change. Never completes if there will not be any. Can be
+    /// aborted without losing any.
+    async fn next(&mut self) -> Update<SettingsRsp> {
+        loop {
+            match &mut self.state {
+                SettingsState::Subscribed { updates, since } => {
+                    let err = match updates.next().await {
+                        Some(Ok(update)) => return update,
+                        Some(Err(err)) => Some(err),
+                        None => None,
+                    };
+
+                    if let Some(Error::Rpc(err)) = &err
+                        && matches!(err.code(), Status::NotFound | Status::Unimplemented)
+                    {
+                        tracing::debug!("the buds do not report changes of settings: {err}");
+                        self.state = SettingsState::Unsupported;
+                        continue;
+                    }
+
+                    // If the connection has been lost, the runtime info
+                    // reports it before subscribing again.
+                    tracing::debug!(?err, "the buds stopped reporting changes of settings");
+                    if since.elapsed() >= RESUBSCRIBE_DELAY_MAX {
+                        self.delay = RESUBSCRIBE_DELAY;
+                    }
+                    self.retry();
+                },
+                SettingsState::Ended(retry) => {
+                    tokio::time::sleep_until(*retry).await;
+
+                    match (self.subscribe)() {
+                        Ok(updates) => {
+                            self.state = SettingsState::Subscribed { updates, since: Instant::now() };
+                            return Update::Missed;
+                        },
+                        Err(err) => {
+                            tracing::debug!("failed to subscribe to changes of settings: {err}");
+                            self.retry();
+                        },
+                    }
+                },
+                SettingsState::Unsupported => std::future::pending().await,
+            }
+        }
+    }
+
+    /// Subscribe again later, waiting longer each time.
+    fn retry(&mut self) {
+        self.state = SettingsState::Ended(Instant::now() + self.delay);
+        self.delay = (self.delay * 2).min(RESUBSCRIBE_DELAY_MAX);
+    }
 }
 
 /// Events not yet returned and the last reported values, to only report
@@ -658,27 +760,14 @@ impl Subscriptions {
                 return Some(Ok(event));
             }
 
-            let settings = async {
-                match &mut self.settings {
-                    Some(settings) => settings.next().await,
-                    None => std::future::pending().await,
-                }
-            };
-
             tokio::select! {
                 info = self.runtime.next() => match info? {
                     Ok(info) => self.state.on_runtime_info(&info),
                     Err(err) => return Some(Err(err)),
                 },
-                rsp = settings => match rsp {
-                    Some(Ok(rsp)) => self.state.on_settings(rsp),
-                    Some(Err(err)) => {
-                        // Not all buds support this. If the connection has
-                        // been lost, the runtime info reports it.
-                        tracing::debug!("stopped receiving setting changes: {err}");
-                        self.settings = None;
-                    },
-                    None => self.settings = None,
+                update = self.settings.next() => match update {
+                    Update::Item(rsp) => self.state.on_settings(rsp),
+                    Update::Missed => self.state.on_missed(),
                 },
             }
         }
@@ -702,6 +791,14 @@ impl SubscriptionState {
             self.on_state(StateId::RightInCase, right.map(StateValue::RightInCase));
             self.on_state(StateId::LowLatency, Some(StateValue::LowLatency(placement.low_latency_mode)));
         }
+    }
+
+    /// Report that changes of settings may have been missed. The last reports
+    /// may be outdated, so do not compare with them any more.
+    fn on_missed(&mut self) {
+        self.settings.clear();
+        self.custom_eq = None;
+        self.pending.push_back(Event::Missed);
     }
 
     /// Report a setting unless it repeats the last report.
@@ -884,5 +981,58 @@ mod test {
             Event::Setting(SettingValue::HoldLeft(raw::RegularActionTarget::AssistantQuery)),
             Event::Setting(SettingValue::HoldRight(raw::RegularActionTarget::AncControl)),
         ]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_resubscribe() {
+        fn failed(status: Status) -> Updates<SettingsRsp> {
+            let err = Error::Rpc(maestro::pwrpc::Error::new(status, String::new()));
+            futures::stream::iter([Err(err)]).boxed()
+        }
+
+        let item = || Ok(Update::Item(SettingsRsp::default()));
+
+        // Taken from the end.
+        let mut subscriptions = vec![
+            Ok(failed(Status::Unimplemented)),
+            Ok(futures::stream::iter([item()]).chain(futures::stream::pending()).boxed()),
+            Err(Error::NoResponse),
+            Ok(failed(Status::Internal)),
+            Ok(futures::stream::iter([item()]).boxed()),
+        ];
+        let mut changes = SettingsChanges::subscribe(move || subscriptions.pop().unwrap()).unwrap();
+        assert!(matches!(changes.next().await, Update::Item(_)));
+
+        // Subscribes again when it ends, waiting longer each time.
+        let start = Instant::now();
+        assert_eq!(changes.next().await, Update::Missed);
+        assert_eq!(start.elapsed(), RESUBSCRIBE_DELAY);
+        assert_eq!(changes.next().await, Update::Missed);
+        assert_eq!(start.elapsed(), RESUBSCRIBE_DELAY * (1 + 2 + 4));
+        assert!(matches!(changes.next().await, Update::Item(_)));
+
+        // Aborting does not lose anything.
+        assert!(tokio::time::timeout(Duration::from_secs(1), changes.next()).await.is_err());
+
+        // Not if the buds do not support it.
+        changes.state = SettingsState::Ended(Instant::now());
+        assert_eq!(changes.next().await, Update::Missed);
+        assert!(tokio::time::timeout(RESUBSCRIBE_DELAY_MAX * 2, changes.next()).await.is_err());
+        assert!(matches!(changes.state, SettingsState::Unsupported));
+    }
+
+    #[test]
+    fn test_missed() {
+        let setting = SettingValue::Mono(true);
+        let mut subs = SubscriptionState::default();
+
+        subs.on_setting(setting);
+        subs.on_setting(setting);
+        assert_eq!(subs.pending.drain(..).collect::<Vec<_>>(), [Event::Setting(setting)]);
+
+        // It may have been changed back and forth in the meantime.
+        subs.on_missed();
+        subs.on_setting(setting);
+        assert_eq!(subs.pending.drain(..).collect::<Vec<_>>(), [Event::Missed, Event::Setting(setting)]);
     }
 }

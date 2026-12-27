@@ -25,6 +25,19 @@ const CAPACITY: usize = 64;
 pub type Subscription<T> = Pin<Box<dyn Stream<Item = Result<T, Error>> + Send>>;
 
 
+/// Item of a shared subscription, or that some have been missed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Update<T> {
+    Item(T),
+
+    /// Items have been dropped, as they were not received in time.
+    Missed,
+}
+
+/// Like [`Subscription`], but also tells when items have been missed.
+pub type Updates<T> = Pin<Box<dyn Stream<Item = Result<Update<T>, Error>> + Send>>;
+
+
 /// A stream of the buds, subscribed to once while anyone uses it.
 pub struct Shared<T> {
     hub: Mutex<Weak<Hub<T>>>,
@@ -69,6 +82,22 @@ where
         &self,
         open: impl FnOnce() -> Result<StreamResponse<T>, maestro::pwrpc::Error>,
     ) -> Result<Subscription<T>, Error> {
+        let items = self.updates(open)?.filter_map(|update| async {
+            match update {
+                Ok(Update::Item(item)) => Some(Ok(item)),
+                Ok(Update::Missed) => None,
+                Err(err) => Some(Err(err)),
+            }
+        });
+
+        Ok(Box::pin(items))
+    }
+
+    /// Like [`Self::subscribe`], but also tells when items have been missed.
+    pub fn updates(
+        &self,
+        open: impl FnOnce() -> Result<StreamResponse<T>, maestro::pwrpc::Error>,
+    ) -> Result<Updates<T>, Error> {
         let mut current = self.hub.lock().unwrap();
 
         if let Some(hub) = current.upgrade().filter(|hub| !hub.done.is_cancelled()) {
@@ -78,7 +107,7 @@ where
                 let latest = hub.latest.lock().unwrap();
                 (hub.sender.subscribe(), latest.clone().filter(|_| self.replay))
             };
-            return Ok(subscription(hub, receiver, latest));
+            return Ok(updates(hub, receiver, latest));
         }
 
         let call = open()?;
@@ -93,7 +122,7 @@ where
         let hub = Arc::new(Hub { sender, latest, done, _stop: stop.drop_guard() });
         *current = Arc::downgrade(&hub);
 
-        Ok(subscription(hub, receiver, None))
+        Ok(updates(hub, receiver, None))
     }
 }
 
@@ -139,29 +168,29 @@ async fn forward<T>(
 }
 
 /// Items for one user, starting with `latest` if given.
-fn subscription<T>(hub: Arc<Hub<T>>, receiver: broadcast::Receiver<Item<T>>, latest: Option<T>) -> Subscription<T>
+fn updates<T>(hub: Arc<Hub<T>>, receiver: broadcast::Receiver<Item<T>>, latest: Option<T>) -> Updates<T>
 where
     T: Clone + Send + Sync + 'static,
 {
-    let first = futures::stream::iter(latest.map(Ok));
+    let first = futures::stream::iter(latest.map(|item| Ok(Update::Item(item))));
 
     let rest = futures::stream::unfold(Some((hub, receiver)), |state| async move {
         let (hub, mut receiver) = state?;
 
-        loop {
-            match receiver.recv().await {
-                Ok(Item::Value(value)) => return Some((Ok(value), Some((hub, receiver)))),
-                Ok(Item::Error(code, message)) => {
-                    let err = Error::Rpc(maestro::pwrpc::Error::new(code, message));
-                    return Some((Err(err), None));
-                },
-                Ok(Item::End) | Err(broadcast::error::RecvError::Closed) => return None,
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!("missed {n} items of a subscription");
-                    continue;
-                },
-            }
-        }
+        let update = match receiver.recv().await {
+            Ok(Item::Value(value)) => Update::Item(value),
+            Ok(Item::Error(code, message)) => {
+                let err = Error::Rpc(maestro::pwrpc::Error::new(code, message));
+                return Some((Err(err), None));
+            },
+            Ok(Item::End) | Err(broadcast::error::RecvError::Closed) => return None,
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                tracing::warn!("missed {n} items of a subscription");
+                Update::Missed
+            },
+        };
+
+        Some((Ok(update), Some((hub, receiver))))
     });
 
     Box::pin(first.chain(rest))
@@ -176,5 +205,25 @@ mod test {
     fn test_send() {
         fn check<T: Send + Sync>() {}
         check::<Shared<maestro::protocol::types::RuntimeInfo>>();
+    }
+
+    #[tokio::test]
+    async fn test_missed() {
+        let (sender, receiver) = broadcast::channel(2);
+        let hub = Arc::new(Hub {
+            sender: sender.clone(),
+            latest: Arc::default(),
+            done: Arc::default(),
+            _stop: CancellationToken::new().drop_guard(),
+        });
+
+        for i in 0..3 {
+            let _ = sender.send(Item::Value(i));
+        }
+        let _ = sender.send(Item::End);
+
+        // Continues with what is left.
+        let updates: Vec<_> = updates(hub, receiver, None).map(Result::unwrap).collect().await;
+        assert_eq!(updates, [Update::Missed, Update::Item(2)]);
     }
 }

@@ -663,6 +663,7 @@ impl Event {
             Self::State(value) => property(value.id().id(), Some(value.to_value())),
             Self::StateUnknown(id) => property(id.id(), None),
             Self::Battery(battery) => Change::Battery((*battery).into()),
+            Self::Missed => Change::Missed,
             Self::CustomEq(gains) => return vec![
                 property(Property::CustomEq.id(), Some(Value::Gains(gains.to_vec()))),
                 property(Property::EqPreset.id(), Some(preset_value(gains))),

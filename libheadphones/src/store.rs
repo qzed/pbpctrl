@@ -196,20 +196,20 @@ impl Store {
     /// [`Self::sync`] reads the current values. Values that did not change
     /// are not reported.
     ///
-    /// Changes are dropped if the stream is not read for a long time. Read
-    /// the values again in that case, which is noted in the log.
+    /// Changes are dropped if the stream is not read for a long time, which
+    /// is reported as [`Change::Missed`]. The values held by the store are
+    /// not affected by this.
     pub fn changes(&self) -> impl Stream<Item = Change> + Send + Unpin + use<> {
         let receiver = self.inner.changes.subscribe();
 
         let changes = futures::stream::unfold(receiver, |mut receiver| async move {
-            loop {
-                match receiver.recv().await {
-                    Ok(change) => return Some((change, receiver)),
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!("dropped {n} changes that were not read in time");
-                    },
-                    Err(broadcast::error::RecvError::Closed) => return None,
-                }
+            match receiver.recv().await {
+                Ok(change) => Some((change, receiver)),
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::debug!("dropped {n} changes that were not read in time");
+                    Some((Change::Missed, receiver))
+                },
+                Err(broadcast::error::RecvError::Closed) => None,
             }
         });
 
@@ -261,6 +261,11 @@ impl Store {
             match change? {
                 Change::Property { id, value } => self.update(&id, value),
                 Change::Battery(battery) => self.update_battery(battery),
+                Change::Missed => match self.read_all(device).await {
+                    Err(err) if err.is_connection_lost() => return Err(err),
+                    Err(err) => tracing::warn!("failed to read values after missing changes: {err}"),
+                    Ok(()) => {},
+                },
             }
         }
 
@@ -649,7 +654,7 @@ mod test {
         let store = Store::for_device(&device).await.unwrap();
 
         let mut connected = store.watch_connected();
-        let _sender = connect(&fake);
+        let sender = connect(&fake);
         tokio::spawn({
             let (store, device) = (store.clone(), device.clone());
             async move { store.sync(&device).await }
@@ -663,6 +668,11 @@ mod test {
         store.refresh(&device).await.unwrap();
         assert_eq!(changes.next().await, Some(property("copy", Some(true))));
         assert_eq!(store.get(&id("on")), Some(Value::Bool(false)));
+
+        // Everything is read again if changes have been missed.
+        sender.unbounded_send(Ok(Change::Missed)).unwrap();
+        assert_eq!(changes.next().await, Some(property("on", Some(true))));
+        assert!(store.is_connected());
     }
 
     /// Values read before a setting has been changed do not replace newer
@@ -685,6 +695,20 @@ mod test {
         let (res, ()) = tokio::join!(store.refresh(&device), set);
         res.unwrap();
         assert_eq!(store.get(&id("copy")), Some(Value::Bool(true)));
+    }
+
+    #[tokio::test]
+    async fn test_changes_missed() {
+        let device = Device::new("test", Arc::new(Fake::default()));
+        let store = Store::for_device(&device).await.unwrap();
+        let mut changes = store.changes();
+
+        for i in 0..=CHANGES_CAPACITY {
+            store.update(&id("on"), Some(Value::Bool(i % 2 == 0)));
+        }
+
+        assert_eq!(changes.next().await, Some(Change::Missed));
+        assert_eq!(changes.next().await, Some(property("on", Some(false))));
     }
 
     /// Not connected any more if syncing is aborted.

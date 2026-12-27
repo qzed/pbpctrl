@@ -44,6 +44,7 @@ async fn run() -> Result<()> {
                     println!("{}: {value}", property.info.title());
                 },
                 Change::Battery(battery) => println!("battery: {}", battery_line(&battery)),
+                Change::Missed => println!("missed changes"),
             }
         }
         anyhow::Ok(())
