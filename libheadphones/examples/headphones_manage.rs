@@ -112,8 +112,8 @@ async fn print_device(device: ManagedDevice) {
 fn print_status(name: &str, status: &Status, last: Option<&Status>) {
     let describe = |state: &State| match state {
         State::Disconnected => "disconnected".to_string(),
-        State::Connecting { error: None } => "connecting".into(),
-        State::Connecting { error: Some(err) } => format!("failed to connect: {err}"),
+        State::Connecting { .. } => "connecting".into(),
+        State::Failed { error } => format!("failed to connect: {error}"),
         State::Ready => "ready".into(),
     };
 

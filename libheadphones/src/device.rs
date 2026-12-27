@@ -41,6 +41,11 @@ impl Device {
         Self { inner: Arc::new(inner) }
     }
 
+    /// Whether both access the same connection.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// ID of the backend used for this device, see
     /// [`Backend::id`](crate::Backend::id).
     pub fn backend(&self) -> &'static str {

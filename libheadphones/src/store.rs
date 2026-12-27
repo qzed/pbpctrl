@@ -18,7 +18,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use tokio::sync::watch;
 
 use crate::change::Change;
@@ -148,6 +148,17 @@ pub(crate) type Listener = Box<dyn Fn(&Snapshot) + Send + Sync>;
 struct Versions {
     properties: Vec<u64>,
     battery: u64,
+
+    /// The device this is currently synced with.
+    device: Option<Device>,
+}
+
+impl Versions {
+    /// Whether this is synced with another connection than the one of the
+    /// device by now, so that anything from the latter is outdated.
+    fn is_replaced(&self, device: &Device) -> bool {
+        self.device.as_ref().is_some_and(|current| !current.is_same(device))
+    }
 }
 
 impl Store {
@@ -170,7 +181,7 @@ impl Store {
         let inner = Inner {
             snapshot: watch::Sender::new(Snapshot::new(description.clone())),
             description,
-            versions: Mutex::new(Versions { properties: vec![0; count], battery: 0 }),
+            versions: Mutex::new(Versions { properties: vec![0; count], battery: 0, device: None }),
             setting: (0..count).map(|_| Default::default()).collect(),
             listener,
         };
@@ -205,8 +216,9 @@ impl Store {
 
     /// Keep the values in sync with the device until the connection is lost
     /// or the device stops reporting changes. Returns the error that ended
-    /// syncing, usually [`Error::ConnectionLost`]. The values are kept
-    /// afterwards, to be updated when syncing with the device again after
+    /// syncing, usually [`Error::ConnectionLost`], or [`Error::NoResponse`] if
+    /// the device does not respond when reading the values. The values are
+    /// kept afterwards, to be updated when syncing with the device again after
     /// connecting. Failing to read some of them does not end syncing.
     ///
     /// The device must be the one the description is from. Only sync with one
@@ -222,47 +234,76 @@ impl Store {
     }
 
     async fn sync_inner(&self, device: &Device) -> Result<(), Error> {
-        // These are only reported when they change, which may have happened
-        // since the last connection.
-        self.modify(&mut self.lock(), |snapshot| {
-            for (property, state) in self.inner.description.properties.iter().zip(&mut snapshot.properties) {
-                if !property.access.read {
-                    state.value = None;
+        {
+            let mut versions = self.lock();
+            versions.device = Some(device.clone());
+
+            // These are only reported when they change, which may have happened
+            // since the last connection.
+            self.modify(&mut versions, |snapshot| {
+                for (property, state) in self.inner.description.properties.iter().zip(&mut snapshot.properties) {
+                    if !property.access.read {
+                        state.value = None;
+                    }
                 }
-            }
-        });
+            });
+        }
 
         // Subscribe first, so that no change is missed.
-        let changes = match device.changes().await {
-            Ok(changes) => Some(changes),
-            Err(Error::Unsupported) => None,
+        let mut changes = match device.changes().await {
+            Ok(changes) => changes,
+            // Nothing to keep in sync, wait until the connection is lost.
+            Err(Error::Unsupported) => futures::stream::pending().boxed(),
             Err(err) => return Err(err),
         };
 
-        self.refresh(device).await?;
-        self.modify(&mut self.lock(), |snapshot| snapshot.connected = true);
+        // Apply changes while reading the values, as this may take a while.
+        let mut refresh = Some(self.refresh(device).boxed());
+        let mut missed = false;
 
-        let Some(mut changes) = changes else {
-            // Nothing to keep in sync, wait until the connection is lost.
-            return std::future::pending().await;
-        };
+        loop {
+            let refreshed = async {
+                match &mut refresh {
+                    Some(refresh) => refresh.await,
+                    None => std::future::pending().await,
+                }
+            };
 
-        while let Some(change) = changes.next().await {
-            match change? {
-                Change::Property { id, value } => self.update(&id, value),
-                Change::Battery(battery) => self.update_battery(battery),
-                Change::Missed => self.refresh(device).await?,
+            tokio::select! {
+                // In the order in which the device has sent them.
+                biased;
+
+                change = changes.next() => match change {
+                    Some(Ok(Change::Property { id, value })) => self.update(&id, value),
+                    Some(Ok(Change::Battery(battery))) => self.update_battery(battery),
+                    Some(Ok(Change::Missed)) => missed = true,
+                    Some(Err(err)) => return Err(err),
+                    None => return Ok(()),
+                },
+                result = refreshed => {
+                    result?;
+                    refresh = None;
+
+                    if !missed {
+                        self.modify(&mut self.lock(), |snapshot| snapshot.connected = true);
+                    }
+                },
+            }
+
+            // Not while still reading, as this may have been before the change.
+            if missed && refresh.is_none() {
+                missed = false;
+                refresh = Some(self.refresh(device).boxed());
             }
         }
-
-        Ok(())
     }
 
     /// Read all values and the battery levels again, e.g. as settings may have
     /// been changed via another connected app, which devices do not always
     /// report, see [`Access::notify`](crate::Access::notify). Values that the
     /// device does not send in time stay as they are. Only fails if the
-    /// connection is lost.
+    /// connection is lost, or with [`Error::NoResponse`] if the device does not
+    /// send any of them. It should be connected again in both cases.
     ///
     /// Reads many values, so only do this when they are of interest, e.g.
     /// when a user interface is opened. Settings can be changed meanwhile.
@@ -325,10 +366,29 @@ impl Store {
         id: &PropertyId,
         value: Value,
     ) -> (Result<(), Error>, Vec<PropertyId>) {
+        let Some(index) = index(&self.inner.description, id) else {
+            return (Err(Error::UnknownProperty(id.clone())), Vec::new());
+        };
+
+        let before = self.lock().properties[index];
         let result = device.set_unblocked(id, value.clone()).await;
 
+        let mut versions = self.lock();
+        let mut is_unknown = false;
+
+        // Everything has been read again since.
+        if versions.is_replaced(device) {
+            return (result, Vec::new());
+        }
+
         match &result {
-            Ok(()) => self.update(id, Some(value)),
+            Ok(()) if versions.properties[index] == before => {
+                self.update_value(&mut versions, index, Some(value));
+            },
+
+            // Changed in the meantime, e.g. via the controls of the device. We
+            // cannot tell which one was last, unless it is the same value.
+            Ok(()) => is_unknown = self.inner.snapshot.borrow().properties[index].value != Some(value),
 
             // Nothing has been changed, or everything is read again once
             // connected.
@@ -341,17 +401,15 @@ impl Store {
             ) => return (result, Vec::new()),
 
             // The device may have changed it nevertheless.
-            Err(_) => {},
+            Err(_) => is_unknown = true,
         }
 
         let properties = &self.inner.description.properties;
-        let affects = properties.iter().find(|p| p.id == *id).map(|p| p.affects.as_slice()).unwrap_or_default();
-
-        let mut versions = self.lock();
+        let affects = &properties[index].affects;
         let mut outdated = Vec::new();
 
         for (property, version) in properties.iter().zip(&mut versions.properties) {
-            let is_outdated = affects.contains(&property.id) || (result.is_err() && property.id == *id);
+            let is_outdated = affects.contains(&property.id) || (is_unknown && property.id == *id);
 
             if property.access.read && is_outdated {
                 // What is being read right now may be from before the change.
@@ -366,10 +424,12 @@ impl Store {
     /// Read the given properties and update their values, except for those
     /// that are set or reported in the meantime. Those that the device does
     /// not send in time are kept, others that cannot be read are not known.
-    /// Only fails if the connection is lost.
+    /// Only fails if the connection is lost, or if the device does not send
+    /// any of them in time.
     async fn read(&self, device: &Device, ids: &[PropertyId]) -> Result<(), Error> {
         let before = self.lock().clone();
         let mut values = Vec::with_capacity(ids.len());
+        let mut responded = ids.is_empty();
 
         for (id, value) in ids.iter().zip(device.get_many(ids).await?) {
             let value = match value {
@@ -385,12 +445,22 @@ impl Store {
                 },
             };
 
+            responded = true;
+
             if let Some(index) = index(&self.inner.description, id) {
                 values.push((index, value));
             }
         }
 
+        if !responded {
+            return Err(Error::NoResponse);
+        }
+
         let mut versions = self.lock();
+        if versions.is_replaced(device) {
+            return Ok(());
+        }
+
         values.retain(|(index, _)| versions.properties[*index] == before.properties[*index]);
 
         self.modify(&mut versions, |snapshot| {
@@ -410,7 +480,7 @@ impl Store {
         match device.battery().await {
             Ok(battery) => {
                 let mut versions = self.lock();
-                if versions.battery == before {
+                if versions.battery == before && !versions.is_replaced(device) {
                     self.modify(&mut versions, |snapshot| snapshot.battery = Some(battery));
                 }
             },
@@ -424,17 +494,20 @@ impl Store {
 
     /// Update a value that has been set or reported.
     fn update(&self, id: &PropertyId, value: Option<Value>) {
-        let Some(index) = index(&self.inner.description, id) else { return };
+        if let Some(index) = index(&self.inner.description, id) {
+            self.update_value(&mut self.lock(), index, value);
+        }
+    }
 
+    fn update_value(&self, versions: &mut MutexGuard<'_, Versions>, index: usize, value: Option<Value>) {
         // Otherwise, we would never notice that it has been changed.
         let access = self.inner.description.properties[index].access;
         if !access.read && !access.notify {
             return;
         }
 
-        let mut versions = self.lock();
         versions.properties[index] += 1;
-        self.modify(&mut versions, |snapshot| snapshot.properties[index].value = value);
+        self.modify(versions, |snapshot| snapshot.properties[index].value = value);
     }
 
     /// Update battery levels that have been reported.
@@ -471,7 +544,9 @@ struct DisconnectGuard<'a>(&'a Store);
 
 impl Drop for DisconnectGuard<'_> {
     fn drop(&mut self) {
-        self.0.modify(&mut self.0.lock(), |snapshot| snapshot.connected = false);
+        let mut versions = self.0.lock();
+        versions.device = None;
+        self.0.modify(&mut versions, |snapshot| snapshot.connected = false);
     }
 }
 
@@ -521,6 +596,9 @@ mod test {
         /// Whether the device does not respond when reading `copy` and the
         /// battery levels.
         silent: Mutex<bool>,
+
+        /// Whether the device does not respond at all.
+        dead: Mutex<bool>,
 
         battery: Option<Battery>,
         changes: Mutex<Option<mpsc::UnboundedReceiver<Result<Change, Error>>>>,
@@ -588,6 +666,7 @@ mod test {
                 tokio::time::sleep(delay).await;
 
                 match property.id.as_str() {
+                    _ if *self.dead.lock().unwrap() => Err(Error::NoResponse),
                     "broken" => Err(Error::Unavailable),
                     "copy" if *self.silent.lock().unwrap() => Err(Error::NoResponse),
                     _ => Ok(value),
@@ -789,6 +868,131 @@ mod test {
         store.refresh(&device).await.unwrap();
         assert_eq!(store.snapshot().battery(), Some(&battery));
         assert!(!task.is_finished());
+    }
+
+    /// Syncing ends if the device does not respond any more.
+    #[tokio::test]
+    async fn test_no_response() {
+        let fake = Arc::new(Fake::default());
+        let device = Device::new("test", fake.clone());
+        let store = store(&device).await;
+
+        *fake.dead.lock().unwrap() = true;
+        let _sender = connect(&fake);
+        assert!(matches!(store.sync(&device).await, Error::NoResponse));
+
+        *fake.dead.lock().unwrap() = false;
+        let sender = connect(&fake);
+        let task = sync(&store, &device).await;
+
+        // The values are kept.
+        *fake.dead.lock().unwrap() = true;
+        assert!(matches!(store.refresh(&device).await, Err(Error::NoResponse)));
+        assert_eq!(get(&store, "on"), Some(false));
+        assert!(!task.is_finished());
+
+        sender.unbounded_send(Ok(Change::Missed)).unwrap();
+        assert!(matches!(task.await.unwrap(), Error::NoResponse));
+        assert!(!store.snapshot().is_connected());
+    }
+
+    /// Changes are applied while the values are read.
+    #[tokio::test(start_paused = true)]
+    async fn test_change_while_refreshing() {
+        use tokio::time::sleep;
+
+        let fake = Arc::new(Fake::default());
+        let device = Device::new("test", fake.clone());
+        let store = store(&device).await;
+        let sender = connect(&fake);
+        let _task = sync(&store, &device).await;
+
+        // Reading takes a second for each value.
+        *fake.delay.lock().unwrap() = Duration::from_secs(1);
+        sender.unbounded_send(Ok(Change::Missed)).unwrap();
+        sender.unbounded_send(Ok(property("reported", Some(true)))).unwrap();
+        sender.unbounded_send(Ok(property("on", Some(false)))).unwrap();
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(get(&store, "reported"), Some(true));
+
+        // Not replaced by the change from before, which is not reported again.
+        store.set(&device, &id("on"), Value::Bool(true)).await.unwrap();
+        sleep(Duration::from_secs(60)).await;
+        assert_eq!(get(&store, "on"), Some(true));
+
+        // Everything is read again if something is missed while reading.
+        sender.unbounded_send(Ok(Change::Missed)).unwrap();
+        sleep(Duration::from_millis(3500)).await;
+        *fake.on.lock().unwrap() = false;
+        sender.unbounded_send(Ok(Change::Missed)).unwrap();
+        sleep(Duration::from_secs(60)).await;
+        assert_eq!(get(&store, "on"), Some(false));
+        assert_eq!(get(&store, "copy"), Some(false));
+    }
+
+    /// The value may be changed on the device while it is being set.
+    #[tokio::test(start_paused = true)]
+    async fn test_change_while_setting() {
+        use tokio::time::sleep;
+
+        let fake = Arc::new(Fake::default());
+        let device = Device::new("test", fake.clone());
+        let store = store(&device).await;
+        let sender = connect(&fake);
+        let _task = sync(&store, &device).await;
+
+        *fake.set_delay.lock().unwrap() = Duration::from_secs(2);
+        let on = id("on");
+        let set = store.set(&device, &on, Value::Bool(true));
+        let change = async {
+            sleep(Duration::from_secs(1)).await;
+            *fake.on.lock().unwrap() = false;
+            sender.unbounded_send(Ok(property("on", Some(true)))).unwrap();
+            sender.unbounded_send(Ok(property("on", Some(false)))).unwrap();
+        };
+
+        let (result, ()) = tokio::join!(set, change);
+        result.unwrap();
+        assert_eq!(get(&store, "on"), Some(false));
+    }
+
+    /// Setting a value via a connection that has been replaced meanwhile does
+    /// not affect the values read via the new one.
+    #[tokio::test(start_paused = true)]
+    async fn test_set_via_old_connection() {
+        use tokio::time::sleep;
+
+        let old = Arc::new(Fake::default());
+        let old_device = Device::new("test", old.clone());
+        let store = store(&old_device).await;
+        let sender = connect(&old);
+        let task = sync(&store, &old_device).await;
+
+        *old.set_delay.lock().unwrap() = Duration::from_secs(10);
+        *old.set_fails.lock().unwrap() = true;
+
+        let on = id("on");
+        let set = store.set(&old_device, &on, Value::Bool(true));
+
+        let reconnect = async {
+            sleep(Duration::from_secs(1)).await;
+            drop(sender);
+            assert!(task.await.unwrap().is_connection_lost());
+
+            // Still reading the values when setting fails.
+            let new = Arc::new(Fake::default());
+            *new.on.lock().unwrap() = true;
+            *new.delay.lock().unwrap() = Duration::from_secs(3);
+
+            let device = Device::new("test", new.clone());
+            let _sender = connect(&new);
+            let _task = sync(&store, &device).await;
+            assert_eq!(get(&store, "on"), Some(true));
+            assert_eq!(get(&store, "copy"), Some(true));
+        };
+
+        let (result, ()) = tokio::join!(set, reconnect);
+        assert!(matches!(result, Err(Error::NoResponse)));
     }
 
     /// The store matches the device even if changing a setting is aborted.
