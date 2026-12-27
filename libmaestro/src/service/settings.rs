@@ -303,41 +303,19 @@ impl From<AncrGestureLoop> for types::AncrGestureLoop {
 
 impl std::fmt::Display for AncrGestureLoop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut n = 0;
+        let modes = [
+            (self.active, "active"),
+            (self.off, "off"),
+            (self.aware, "aware"),
+            (self.adaptive, "adaptive"),
+        ];
 
-        write!(f, "[")?;
+        let enabled: Vec<_> = modes.into_iter()
+            .filter(|(enabled, _)| *enabled)
+            .map(|(_, name)| name)
+            .collect();
 
-        if self.active {
-            write!(f, "active")?;
-            n += 1;
-        }
-
-        if self.off {
-            if n > 0 {
-                write!(f, ", ")?;
-            }
-
-            write!(f, "off")?;
-            n += 1;
-        }
-
-        if self.aware {
-            if n > 0 {
-                write!(f, ", ")?;
-            }
-
-            write!(f, "aware")?;
-        }
-
-        if self.adaptive {
-            if n > 0 {
-                write!(f, ", ")?;
-            }
-
-            write!(f, "adaptive")?;
-        }
-
-        write!(f, "]")
+        write!(f, "[{}]", enabled.join(", "))
     }
 }
 
@@ -984,5 +962,14 @@ mod test {
         for i in 0..=200 {
             assert_eq!(VolumeAsymmetry::from_raw(i).raw(), i)
         }
+    }
+
+    #[test]
+    fn test_gesture_loop_display() {
+        let modes = |active, off, aware, adaptive| AncrGestureLoop { active, off, aware, adaptive }.to_string();
+
+        assert_eq!(modes(false, false, false, false), "[]");
+        assert_eq!(modes(false, false, true, true), "[aware, adaptive]");
+        assert_eq!(modes(true, true, true, true), "[active, off, aware, adaptive]");
     }
 }
