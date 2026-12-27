@@ -2,7 +2,7 @@
 //! device reports.
 
 use crate::condition::Requirement;
-use crate::info::Info;
+use crate::info::{Battery, Info};
 use crate::value::{Value, ValueKind};
 use crate::{Error, PropertyId};
 
@@ -33,7 +33,7 @@ pub struct PropertyInfo {
     pub interruption: Option<Interruption>,
 
     /// What is required to change a setting, e.g. for a level that is only
-    /// applied in one mode. It can always be changed if `None`.
+    /// applied in one mode, or a curve that is stored on both buds. It can always be changed if `None`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub writable_when: Option<Requirement>,
 
@@ -73,12 +73,17 @@ impl PropertyInfo {
     }
 
     /// Why this setting cannot be changed right now, given the current values
-    /// of other properties, see [`Self::writable_when`]. `None` if it can be
-    /// changed, or if that depends on values that are not known.
-    pub fn blocked_by(&self, current: &dyn Fn(&PropertyId) -> Option<Value>) -> Option<&str> {
+    /// of other properties and battery levels, see [`Self::writable_when`] and
+    /// [`Condition::holds`](crate::Condition::holds). `None` if it can be
+    /// changed, or if that depends on something that is not known.
+    pub fn blocked_by(
+        &self,
+        current: &dyn Fn(&PropertyId) -> Option<Value>,
+        battery: Option<&Battery>,
+    ) -> Option<&str> {
         let requirement = self.writable_when.as_ref()?;
 
-        match requirement.condition.holds(current) {
+        match requirement.condition.holds(current, battery) {
             Some(false) => Some(&requirement.reason),
             Some(true) | None => None,
         }
@@ -161,11 +166,11 @@ mod test {
             )
         };
 
-        assert_eq!(level.blocked_by(&|_| Some(Value::Choice(2))), None);
-        assert_eq!(level.blocked_by(&|_| Some(Value::Choice(1))), Some("Only applied in noise cancelling mode."));
-        assert_eq!(level.blocked_by(&|_| None), None);
+        assert_eq!(level.blocked_by(&|_| Some(Value::Choice(2)), None), None);
+        assert_eq!(level.blocked_by(&|_| Some(Value::Choice(1)), None), Some("Only applied in noise cancelling mode."));
+        assert_eq!(level.blocked_by(&|_| None, None), None);
 
         let other = PropertyInfo { writable_when: None, ..level };
-        assert_eq!(other.blocked_by(&|_| Some(Value::Choice(1))), None);
+        assert_eq!(other.blocked_by(&|_| Some(Value::Choice(1)), None), None);
     }
 }

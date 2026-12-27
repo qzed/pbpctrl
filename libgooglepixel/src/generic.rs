@@ -980,8 +980,8 @@ mod test {
         assert_eq!(info.format(&SettingValue::AncMode(AncState::Unknown(0)).to_value()), "inactive");
 
         // The mode cannot be changed then.
-        assert_eq!(info.blocked_by(&|_| Some(inactive.clone())), Some("Requires a bud to be worn."));
-        assert_eq!(info.blocked_by(&|_| Some(SettingValue::AncMode(AncState::Aware).to_value())), None);
+        assert_eq!(info.blocked_by(&|_| Some(inactive.clone()), None), Some("Requires a bud to be worn."));
+        assert_eq!(info.blocked_by(&|_| Some(SettingValue::AncMode(AncState::Aware).to_value()), None), None);
 
         // It is not one of the modes the gesture switches between.
         let modes = SettingId::AncGestureLoop.kind(Model::PixelBudsPro2);
@@ -1072,7 +1072,7 @@ mod test {
         let is_relevant = |id: SettingId, gestures, left, right| {
             let values = [SettingValue::Gestures(gestures), SettingValue::HoldLeft(left), SettingValue::HoldRight(right)];
             let current = |id: &PropertyId| values.iter().find(|v| v.id().id() == *id).map(SettingValue::to_value);
-            id.info(Model::PixelBudsPro2).info.is_relevant(&current)
+            id.info(Model::PixelBudsPro2).info.is_relevant(&current, None)
         };
 
         // The modes to switch between matter if either side switches them.

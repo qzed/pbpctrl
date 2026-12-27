@@ -93,11 +93,11 @@ impl Info {
         }
     }
 
-    /// Whether this is of any use for the given current values, see
-    /// [`Self::relevant_when`]. Also if that depends on values that are not
-    /// known.
-    pub fn is_relevant(&self, current: &dyn Fn(&PropertyId) -> Option<Value>) -> bool {
-        self.relevant_when.as_ref().is_none_or(|c| c.holds(current).unwrap_or(true))
+    /// Whether this is of any use for the given current values and battery
+    /// levels, see [`Self::relevant_when`]. Also if that depends on something
+    /// that is not known.
+    pub fn is_relevant(&self, current: &dyn Fn(&PropertyId) -> Option<Value>, battery: Option<&Battery>) -> bool {
+        self.relevant_when.as_ref().is_none_or(|c| c.holds(current, battery).unwrap_or(true))
     }
 }
 
@@ -283,9 +283,9 @@ mod test {
         assert_eq!(Info::new("Name").title(), "Name");
 
         // Shown if not known.
-        assert!(info.is_relevant(&|_| Some(Value::Bool(true))));
-        assert!(!info.is_relevant(&|_| Some(Value::Bool(false))));
-        assert!(info.is_relevant(&|_| None));
+        assert!(info.is_relevant(&|_| Some(Value::Bool(true)), None));
+        assert!(!info.is_relevant(&|_| Some(Value::Bool(false)), None));
+        assert!(info.is_relevant(&|_| None, None));
 
         assert!(Prominence::Main < Prominence::Detail);
     }

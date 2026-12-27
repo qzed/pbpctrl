@@ -82,6 +82,14 @@ fn test_property() {
 }
 
 #[test]
+fn test_conditions() {
+    assert_eq!(
+        roundtrip(&Condition::both_buds()),
+        serde_json::json!({ "all": [{ "available": "left" }, { "available": "right" }] }),
+    );
+}
+
+#[test]
 fn test_bounds() {
     // Missing bounds are left out instead of infinite numbers, which JSON
     // does not have.

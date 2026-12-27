@@ -493,6 +493,11 @@ impl Property {
             },
             Self::CustomEq => PropertyInfo {
                 affects: vec![SettingId::EqPreset.id()],
+                // Each bud stores the curve.
+                writable_when: (model == Model::Amiron300).then(|| Requirement {
+                    condition: Condition::both_buds(),
+                    reason: "Needs both earbuds.".into(),
+                }),
                 ..property(
                     info("Custom EQ", "Gains of the custom EQ. Changing them selects it.", Group::Equalizer)
                         .prominence(Prominence::Main),
@@ -685,12 +690,12 @@ impl From<Error> for generic::Error {
         let class = match &err {
             Error::Unsupported => return Self::Unsupported,
             Error::InvalidValue => return Self::InvalidValue,
-            Error::Peq(airoha::peq::Error::NoPartner) => return Self::Unavailable,
             Error::Gaia(gaia::Error::Disconnected | gaia::Error::Aborted | gaia::Error::Io(_)) => Class::Lost,
             Error::Gaia(gaia::Error::Timeout) => Class::NoResponse,
-            Error::Gaia(gaia::Error::Rejected(_)) | Error::NotApplied { .. } | Error::RequiresMode { .. } => {
-                Class::Rejected
-            },
+            Error::Gaia(gaia::Error::Rejected(_))
+            | Error::NotApplied { .. }
+            | Error::RequiresMode { .. }
+            | Error::Peq(airoha::peq::Error::NoPartner) => Class::Rejected,
             Error::Race(race) | Error::Peq(airoha::peq::Error::Race(race)) => match race {
                 R::Disconnected => Class::Lost,
                 R::Timeout => Class::NoResponse,
@@ -1068,18 +1073,28 @@ mod test {
         let mode = |mode| move |id: &PropertyId| (*id == known::property::ANC_MODE).then(|| SettingValue::AncMode(mode).to_value());
 
         let level = Property::AncLevel.info(Model::Amiron300);
-        assert_eq!(level.blocked_by(&mode(AncMode::Anc)), None);
-        assert_eq!(level.blocked_by(&mode(AncMode::Off)), Some("Only applied in noise cancelling mode."));
-        assert!(level.info.is_relevant(&mode(AncMode::Anc)) && !level.info.is_relevant(&mode(AncMode::Off)));
+        assert_eq!(level.blocked_by(&mode(AncMode::Anc), None), None);
+        assert_eq!(level.blocked_by(&mode(AncMode::Off), None), Some("Only applied in noise cancelling mode."));
+        assert!(level.info.is_relevant(&mode(AncMode::Anc), None) && !level.info.is_relevant(&mode(AncMode::Off), None));
 
         let transparency = SettingId::TransparencyLevel.info(Model::Amiron300);
-        assert_eq!(transparency.blocked_by(&mode(AncMode::Anc)), Some("Only applied in transparency mode."));
+        assert_eq!(transparency.blocked_by(&mode(AncMode::Anc), None), Some("Only applied in transparency mode."));
 
-        // Those of the AVENTHO 300 can always be changed, but only matter in
+        // Its custom EQ is stored on both buds.
+        let battery = |left| {
+            let battery = types::Battery::Earbuds { left, right: Some(100), case: Some(70) };
+            battery_levels(battery, None)
+        };
+        let eq = Property::CustomEq.info(Model::Amiron300);
+        assert_eq!(eq.blocked_by(&|_| None, Some(&battery(None))), Some("Needs both earbuds."));
+        assert_eq!(eq.blocked_by(&|_| None, Some(&battery(Some(80)))), None);
+        assert_eq!(Property::CustomEq.info(Model::Aventho300).writable_when, None);
+
+        // The levels of the AVENTHO 300 can always be changed, but only matter in
         // their mode.
         let level = SettingId::AncLevel.info(Model::Aventho300);
         assert_eq!(level.writable_when, None);
-        assert!(!level.info.is_relevant(&mode(AncMode::Off)));
+        assert!(!level.info.is_relevant(&mode(AncMode::Off), None));
 
         // The AVENTHO 300 only reports the play status.
         let play_status = Property::PlayStatus.info(Model::Aventho300);
@@ -1099,6 +1114,7 @@ mod test {
                     let property = properties.iter().find(|p| p.id == *property).unwrap();
                     assert!(values.iter().all(|v| property.kind.contains(v)), "{}", property.id);
                 },
+                Condition::Available(_) => {},
                 Condition::All(conditions) | Condition::Any(conditions) => {
                     conditions.iter().for_each(|c| check(c, properties));
                 },

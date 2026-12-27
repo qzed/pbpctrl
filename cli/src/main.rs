@@ -382,8 +382,13 @@ async fn cmd_properties(ctx: &Ctx, device: &Device, kind: Kind, group: Option<St
         .map(|p| p.access.read.then(|| values.next().unwrap_or(Err(Error::Unavailable))))
         .collect();
 
-    // Battery levels are part of the state, if not asking for a group.
-    let battery = if kind == Kind::States && group.is_none() && description.features.battery {
+    // Battery levels are part of the state, if not asking for a group. They
+    // also tell whether some settings can be changed.
+    let show_battery = kind == Kind::States && group.is_none();
+    let requires_battery = !ctx.json && properties.iter()
+        .any(|p| p.writable_when.as_ref().is_some_and(|r| r.condition.depends_on_battery()));
+
+    let battery = if description.features.battery && (show_battery || requires_battery) {
         Some(device.battery().await?)
     } else {
         None
@@ -413,7 +418,7 @@ async fn cmd_properties(ctx: &Ctx, device: &Device, kind: Kind, group: Option<St
 
     let mut sections = Vec::new();
 
-    if let Some(battery) = &battery {
+    if show_battery && let Some(battery) = &battery {
         let rows = battery.levels.iter()
             .map(|level| (level.part.label().to_string(), output::battery_level(level), String::new()))
             .collect();
@@ -447,7 +452,7 @@ async fn cmd_properties(ctx: &Ctx, device: &Device, kind: Kind, group: Option<St
                         .and_then(|(_, v)| v.as_ref()?.as_ref().ok().cloned())
                 };
 
-                if let Some(reason) = property.blocked_by(&current) {
+                if let Some(reason) = property.blocked_by(&current, battery.as_ref()) {
                     offered = format!("{offered} (blocked: {reason})");
                 }
 
@@ -653,6 +658,41 @@ async fn cmd_get(ctx: &Ctx, device: &Device, ids: &[String]) -> Result<()> {
     }
 }
 
+/// Refuse to change a setting that cannot be changed right now, e.g. a level
+/// that only applies in another mode.
+async fn check_writable(device: &Device, property: &PropertyInfo) -> Result<()> {
+    let Some(required) = &property.writable_when else {
+        return Ok(());
+    };
+
+    // If something cannot be read, leave it to the device.
+    fn known<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(err) if err.is_connection_lost() => Err(err),
+            Err(_) => Ok(None),
+        }
+    }
+
+    let ids: Vec<_> = required.condition.properties().into_iter().cloned().collect();
+    let values = device.get_many(&ids).await?.into_iter()
+        .map(known)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let battery = if required.condition.depends_on_battery() {
+        known(device.battery().await)?
+    } else {
+        None
+    };
+
+    let current = |id: &PropertyId| ids.iter().zip(&values).find(|(i, _)| *i == id).and_then(|(_, v)| v.clone());
+
+    match property.blocked_by(&current, battery.as_ref()) {
+        Some(reason) => Err(Error::Blocked { id: property.id.clone(), reason: reason.into() }.into()),
+        None => Ok(()),
+    }
+}
+
 async fn cmd_set(device: &Device, id: &str, value: &str, force: bool) -> Result<()> {
     let id: PropertyId = id.parse()?;
     let property = device.property(&id).await?;
@@ -663,28 +703,8 @@ async fn cmd_set(device: &Device, id: &str, value: &str, force: bool) -> Result<
 
     let value = property.kind.parse(value).map_err(|_| invalid())?;
 
-    // Refuse what cannot be changed right now, e.g. a level that only
-    // applies in another mode, unless forced.
-    if let Some(required) = &property.writable_when
-        && !force
-    {
-        // If something cannot be read, leave it to the device.
-        let ids: Vec<_> = required.condition.properties().into_iter().cloned().collect();
-        let values = device.get_many(&ids).await?;
-
-        let mut current = Vec::new();
-        for (id, value) in ids.into_iter().zip(values) {
-            match value {
-                Ok(value) => current.push((id, value)),
-                Err(err) if err.is_connection_lost() => return Err(err.into()),
-                Err(_) => {},
-            }
-        }
-
-        let current = |id: &PropertyId| current.iter().find(|(i, _)| i == id).map(|(_, v)| v.clone());
-        if let Some(reason) = property.blocked_by(&current) {
-            return Err(Error::Blocked { id, reason: reason.into() }.into());
-        }
+    if !force {
+        check_writable(device, &property).await?;
     }
 
     if let Some(interruption) = property.interruption {
@@ -759,6 +779,7 @@ async fn cmd_eq(ctx: &Ctx, device: &Device, gains: &[f32], preview: bool) -> Res
             anyhow::ensure!(property.access.preview, "the device cannot apply gains without storing them");
             device.preview(&property.id, value).await?;
         } else {
+            check_writable(device, property).await?;
             device.set(&property.id, value).await?;
         }
 

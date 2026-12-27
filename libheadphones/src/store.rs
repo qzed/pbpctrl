@@ -28,6 +28,7 @@ use futures::{Stream, StreamExt};
 use tokio::sync::{broadcast, watch};
 
 use crate::change::Change;
+use crate::condition::Condition;
 use crate::description::Description;
 use crate::device::Device;
 use crate::info::{Battery, Info, Part};
@@ -136,18 +137,22 @@ impl Store {
     }
 
     /// Why a setting cannot be changed right now, given the last known
-    /// values, see [`PropertyInfo::writable_when`]. `None` if it can be
-    /// changed, or if the value it depends on is not known.
+    /// values and battery levels, see [`PropertyInfo::writable_when`]. `None`
+    /// if it can be changed, or if what it depends on is not known.
     pub fn blocked(&self, id: &PropertyId) -> Option<String> {
         let property = self.inner.description.property(id)?;
-        property.blocked_by(&|id| self.get(id)).map(Into::into)
+        self.blocked_by(property)
+    }
+
+    fn blocked_by(&self, property: &PropertyInfo) -> Option<String> {
+        property.blocked_by(&|id| self.get(id), self.battery().as_ref()).map(Into::into)
     }
 
     /// Whether something in the description, e.g. a property or action, is of
-    /// use given the last known values, see [`Info::relevant_when`]. Check
-    /// again when a value has changed.
+    /// use given the last known values and battery levels, see
+    /// [`Info::relevant_when`]. Check again when these have changed.
     pub fn is_relevant(&self, info: &Info) -> bool {
-        info.is_relevant(&|id| self.get(id))
+        info.is_relevant(&|id| self.get(id), self.battery().as_ref())
     }
 
     /// Watch why a setting cannot be changed right now, starting with the
@@ -388,12 +393,18 @@ impl Store {
             return;
         }
 
-        // Settings that depend on this value.
+        self.update_blocked(|condition| condition.depends_on(id));
+        let _ = self.inner.changes.send(Change::Property { id: id.clone(), value });
+    }
+
+    /// Update whether settings can be changed, for those with a matching
+    /// condition.
+    fn update_blocked(&self, filter: impl Fn(&Condition) -> bool) {
         let dependent = self.inner.values.iter()
-            .filter(|s| s.info.writable_when.as_ref().is_some_and(|r| r.condition.depends_on(id)));
+            .filter(|s| s.info.writable_when.as_ref().is_some_and(|r| filter(&r.condition)));
 
         for slot in dependent {
-            let blocked = slot.info.blocked_by(&|id| self.get(id)).map(String::from);
+            let blocked = self.blocked_by(&slot.info);
             slot.blocked.send_if_modified(|old| {
                 let changed = *old != blocked;
                 if changed {
@@ -402,8 +413,6 @@ impl Store {
                 changed
             });
         }
-
-        let _ = self.inner.changes.send(Change::Property { id: id.clone(), value });
     }
 
     /// Update the battery levels, and report them if they have changed.
@@ -418,6 +427,7 @@ impl Store {
 
         if changed {
             self.update_available();
+            self.update_blocked(Condition::depends_on_battery);
             let _ = self.inner.changes.send(Change::Battery(battery));
         }
     }
@@ -471,7 +481,7 @@ mod test {
 
     use crate::backend::{ChangeStream, DeviceOps};
     use crate::description::Features;
-    use crate::condition::{Condition, Requirement};
+    use crate::condition::Requirement;
     use crate::property::Access;
     use crate::value::ValueKind;
     use crate::Model;
@@ -526,6 +536,13 @@ mod test {
                             reason: "Only while on.".into(),
                         }),
                         ..property("level", Access { read: false, ..Access::SETTING.notify(true) })
+                    },
+                    PropertyInfo {
+                        writable_when: Some(Requirement {
+                            condition: Condition::both_buds(),
+                            reason: "Needs both earbuds.".into(),
+                        }),
+                        ..property("both", Access { read: false, ..Access::SETTING.notify(true) })
                     },
                 ],
                 actions: Vec::new(),
@@ -589,7 +606,7 @@ mod test {
 
         let store = Store::for_device(&device).await.unwrap();
         let ids: Vec<_> = store.properties().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, ["on", "copy", "broken", "reported", "level"]);
+        assert_eq!(ids, ["on", "copy", "broken", "reported", "level", "both"]);
         assert_eq!(store.get(&id("on")), None);
         assert!(!store.is_connected());
 
@@ -788,10 +805,19 @@ mod test {
         available.wait_for(|a| !a.is_empty()).await.unwrap();
         assert_eq!(store.available(), [Part::Left, Part::Right, Part::Case]);
 
+        let mut blocked = store.watch_blocked(&id("both")).unwrap();
+        assert_eq!(*blocked.borrow_and_update(), None);
+
         // The left bud has been put into the closed case.
         sender.unbounded_send(Ok(Change::Battery(battery(None)))).unwrap();
         available.wait_for(|a| a.len() == 2).await.unwrap();
         assert_eq!(store.available(), [Part::Right, Part::Case]);
+
+        // Settings that need both are blocked.
+        blocked.changed().await.unwrap();
+        assert_eq!(blocked.borrow_and_update().as_deref(), Some("Needs both earbuds."));
+        let err = store.set(&device, &id("both"), Value::Bool(true)).await.unwrap_err();
+        assert!(matches!(err, Error::Blocked { .. }));
 
         // Nothing is available once the connection is lost, although the
         // battery levels are kept.

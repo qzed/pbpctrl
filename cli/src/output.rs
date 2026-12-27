@@ -282,7 +282,7 @@ fn clause(description: &Description, condition: &Condition) -> String {
     let join = |conditions: &[Condition], separator: &str| {
         let clauses: Vec<_> = conditions.iter()
             .map(|condition| match condition {
-                Condition::Is { .. } => clause(description, condition),
+                Condition::Is { .. } | Condition::Available(_) => clause(description, condition),
                 condition => format!("({})", clause(description, condition)),
             })
             .collect();
@@ -295,6 +295,7 @@ fn clause(description: &Description, condition: &Condition) -> String {
             let (values, excluded) = values_or_excluded(description, property, values);
             format!("{property} is {}{values}", if excluded { "not " } else { "" })
         },
+        Condition::Available(part) => format!("the {} can be reached", part.label().to_lowercase()),
         Condition::All(conditions) => join(conditions, " and "),
         Condition::Any(conditions) => join(conditions, " or "),
     }
@@ -476,6 +477,11 @@ mod test {
         let on = |id| Condition::is(PropertyId::from_static(id), Value::Bool(true));
         let nested = Condition::All(vec![when(vec![Value::Choice(1)]), Condition::Any(vec![on("left"), on("right")])]);
         assert_eq!(condition(&description, &nested), "only while anc-mode is anc and (left is on or right is on)");
+
+        assert_eq!(
+            condition(&description, &Condition::both_buds()),
+            "only while the left bud can be reached and the right bud can be reached",
+        );
 
         // Named by what is excluded if that is shorter.
         let mut three = choices();

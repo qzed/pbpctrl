@@ -12,7 +12,7 @@
 //! - [`property`]: Settings and states.
 //! - [`value`]: Generic value model of properties and records.
 //! - [`action`]: Actions and monitors, which produce records.
-//! - [`condition`]: Conditions on the values of properties.
+//! - [`condition`]: Conditions on the state of a device.
 //! - [`info`]: How to show settings and other things, and battery levels.
 //! - [`eq`]: Bands of an EQ.
 //! - [`change`]: Changes reported by a device.
