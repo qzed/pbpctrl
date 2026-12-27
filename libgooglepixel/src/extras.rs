@@ -662,9 +662,6 @@ async fn run_eartip_test(service: &mut EartipFitTestService) -> Result<EartipFit
         .map_err(|_| Error::NoResponse)?
 }
 
-/// Items of a subscription, mapped and filtered, until `stop` is cancelled
-/// or the subscription ends. Then runs `end` and ends the stream, with an
-/// error if `end` fails or the subscription ended by itself.
 /// Items of a subscription that is not shared.
 fn owned<T>(call: StreamResponse<T>) -> Subscription<T>
 where
@@ -676,6 +673,9 @@ where
     }))
 }
 
+/// Items of a subscription, mapped and filtered, until `stop` is cancelled
+/// or the subscription ends. Then runs `end` and ends the stream, with an
+/// error if `end` fails or the subscription ended by itself.
 fn until_stopped<T, U, F, E, Fut>(
     call: Subscription<T>,
     stop: CancellationToken,

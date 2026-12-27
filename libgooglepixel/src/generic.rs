@@ -16,6 +16,7 @@ use maestro::service::settings::{self as raw, AncState, RegularActionTarget};
 use num_enum::FromPrimitive;
 
 use crate::extras::{ActionId, BudSeal, HeadGesture, HeadGestureKind, MonitorId, SealTest, SealVerdict};
+use crate::service::Silence;
 use crate::settings::{loop_mode, loop_modes, Group, InvalidValue, SettingId, SettingValue, Values};
 use crate::states::{StateId, StateValue};
 use crate::types::{self, Battery, ChargingState, EQ_BANDS, EQ_GAIN_RANGE, EQ_PRESETS};
@@ -74,15 +75,17 @@ impl Service {
     /// Read several properties, in the given order. Properties stored
     /// together, e.g. both touch and hold gestures, are read once.
     pub async fn read_properties(&self, properties: &[Property]) -> Vec<Result<Value, Error>> {
+        let mut silence = Silence::default();
+
         let settings: Vec<_> = properties.iter()
             .filter_map(|p| if let Property::Setting(id) = p { Some(*id) } else { None })
             .collect();
-        let mut settings = self.get_many(&settings).await.into_iter();
+        let mut settings = self.get_many_until(&settings, &mut silence).await.into_iter();
 
         let states: Vec<_> = properties.iter()
             .filter_map(|p| if let Property::State(id) = p { Some(*id) } else { None })
             .collect();
-        let mut states = self.states(&states).await.into_iter();
+        let mut states = self.states_until(&states, &mut silence).await.into_iter();
 
         let mut gains: Option<Vec<f32>> = None;
         let mut values = Vec::with_capacity(properties.len());
@@ -94,7 +97,7 @@ impl Service {
                 Property::EqPreset | Property::CustomEq => {
                     let result = match &gains {
                         Some(gains) => Ok(gains.clone()),
-                        None => self.custom_eq().await
+                        None => silence.read(self.custom_eq()).await
                             .map(|bands| bands.into_iter().map(|band| band.gain).collect())
                             .inspect(|read| gains = Some(Clone::clone(read))),
                     };

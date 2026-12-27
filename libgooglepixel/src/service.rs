@@ -378,13 +378,22 @@ impl Service {
     /// Read several states, in the given order. Reads what they share once,
     /// e.g. the sound exposure tracked by a bud. If a bud does not respond,
     /// its other values fail with [`Error::Unavailable`] without asking it
-    /// again.
+    /// again. If the buds do not respond at all any more, the remaining states
+    /// fail without asking for them.
     pub async fn states(&self, ids: &[StateId]) -> Vec<Result<StateValue, Error>> {
+        self.states_until(ids, &mut Silence::default()).await
+    }
+
+    pub(crate) async fn states_until(
+        &self,
+        ids: &[StateId],
+        silence: &mut Silence,
+    ) -> Vec<Result<StateValue, Error>> {
         let mut cache = StateCache::default();
         let mut values = Vec::with_capacity(ids.len());
 
         for id in ids {
-            values.push(self.read_state(*id, &mut cache).await);
+            values.push(silence.read(self.read_state(*id, &mut cache)).await);
         }
 
         values
@@ -487,20 +496,30 @@ impl Service {
     }
 
     /// Read several settings, in the given order. Settings stored together,
-    /// e.g. both touch and hold gestures, are read once.
+    /// e.g. both touch and hold gestures, are read once. If the buds do not
+    /// respond any more, the remaining ones fail without asking for them.
     pub async fn get_many(&self, ids: &[SettingId]) -> Vec<Result<SettingValue, Error>> {
+        self.get_many_until(ids, &mut Silence::default()).await
+    }
+
+    pub(crate) async fn get_many_until(
+        &self,
+        ids: &[SettingId],
+        silence: &mut Silence,
+    ) -> Vec<Result<SettingValue, Error>> {
         let mut read: Vec<(raw::SettingId, raw::SettingValue)> = Vec::new();
         let mut results = Vec::with_capacity(ids.len());
 
         for id in ids {
             let Some(raw_id) = id.raw() else {
-                results.push(self.get(*id).await);
+                results.push(silence.read(self.get(*id)).await);
                 continue;
             };
 
             let value = match read.iter().find(|(r, _)| *r == raw_id) {
                 Some((_, value)) => Ok(value.clone()),
-                None => self.read_raw(raw_id).await.inspect(|value| read.push((raw_id, value.clone()))),
+                None => silence.read(self.read_raw(raw_id)).await
+                    .inspect(|value| read.push((raw_id, value.clone()))),
             };
 
             results.push(value.and_then(|value| id.decode(&value).ok_or(Error::NoData)));
@@ -603,6 +622,37 @@ async fn first<T>(mut subscription: Subscription<T>) -> Result<T, Error> {
         .unwrap_or_else(|| Err(Error::Rpc(maestro::pwrpc::Error::aborted("stream terminated without item"))))
 }
 
+/// Used when reading several values, to not wait for each of them if the
+/// buds do not respond any more.
+#[derive(Debug, Default)]
+pub(crate) struct Silence {
+    /// Number of consecutive reads without response.
+    count: u32,
+}
+
+impl Silence {
+    /// Number of reads without response after which others are not tried.
+    const LIMIT: u32 = 2;
+
+    /// Read something, or fail as if it timed out if the last ones did.
+    pub async fn read<T>(&mut self, read: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+        if self.count >= Self::LIMIT {
+            return Err(Error::NoResponse);
+        }
+
+        let result = read.await;
+
+        match &result {
+            Err(Error::NoResponse) => self.count += 1,
+            // Not necessarily asked.
+            Err(Error::Unsupported | Error::Unavailable | Error::NoChannel(_)) => {},
+            _ => self.count = 0,
+        }
+
+        result
+    }
+}
+
 /// States read once when reading several, see [`Service::states`].
 #[derive(Default)]
 struct StateCache {
@@ -616,7 +666,6 @@ fn to_pa2h(exposure: f32) -> f32 {
     exposure * DosimeterSummary::EXPOSURE_TO_PA2H
 }
 
-/// Exposure in the last 24 hours, in percent of the recommended limit.
 /// Whether the left and right bud are in the case, if known.
 ///
 /// The buds report a bud in the closed case as not in the case, as they
@@ -639,6 +688,7 @@ fn in_case(info: &RuntimeInfo) -> [Option<bool>; 2] {
     ]
 }
 
+/// Exposure in the last 24 hours, in percent of the recommended limit.
 fn daily_percent(summary: &DosimeterSummary) -> f32 {
     summary.daily_exposure() / DosimeterSummary::DAILY_EXPOSURE_LIMIT * 100.0
 }
@@ -898,6 +948,23 @@ mod test {
 
         assert_eq!(merge_hardware_config(None, Some(config("a", "", ""))), Some(config("a", "", "")));
         assert_eq!(merge_hardware_config(None, None), None);
+    }
+
+    #[tokio::test]
+    async fn test_silence() {
+        let mut silence = Silence::default();
+        let respond = async || Ok(());
+        let time_out = async || Err::<(), _>(Error::NoResponse);
+
+        // Only counts consecutive reads.
+        assert!(silence.read(time_out()).await.is_err());
+        assert!(silence.read(respond()).await.is_ok());
+        assert!(silence.read(time_out()).await.is_err());
+        assert!(matches!(silence.read(async { Err::<(), _>(Error::Unavailable) }).await, Err(Error::Unavailable)));
+        assert!(silence.read(time_out()).await.is_err());
+
+        // Not even tried any more.
+        assert!(matches!(silence.read(respond()).await, Err(Error::NoResponse)));
     }
 
     #[test]
