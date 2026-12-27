@@ -23,7 +23,7 @@ futures = "0.3.31"
 headphones-model = { path = "../libheadphones-model" }
 googlepixel = { path = "../libgooglepixel", default-features = false, optional = true }
 rfcomm = { path = "../librfcomm" }
-tokio = { version = "1.44.2", features = ["sync"] }
+tokio = { version = "1.44.2", features = ["macros", "sync", "time"] }
 tokio-util = "0.7.14"
 tracing = "0.1.41"
 uuid = "1.16.0"
@@ -32,5 +32,5 @@ uuid = "1.16.0"
 anyhow = "1.0.98"
 beyerdynamic = { path = "../libbeyerdynamic" }
 googlepixel = { path = "../libgooglepixel" }
-tokio = { version = "1.44.2", features = ["macros", "rt", "signal", "time"] }
+tokio = { version = "1.44.2", features = ["macros", "rt", "signal", "test-util", "time"] }
 tracing-subscriber = "0.3.19"

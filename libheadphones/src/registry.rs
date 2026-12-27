@@ -142,6 +142,15 @@ impl Found {
     pub async fn connect(&self) -> Result<Connection, Error> {
         self.backend.connect(&self.device, &self.info).await
     }
+
+    /// Connect to the device again after the connection has been lost.
+    ///
+    /// Waits until the system reports that the device is connected, and then
+    /// tries until it succeeds. Does not time out. Fails if Bluetooth cannot
+    /// be used any more, but not if it is turned off.
+    pub async fn reconnect(&self) -> Result<Connection, Error> {
+        crate::manager::reconnect(self).await.map_err(Error::bluetooth)
+    }
 }
 
 impl std::fmt::Debug for Found {
