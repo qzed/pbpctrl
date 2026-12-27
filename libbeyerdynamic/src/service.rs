@@ -12,7 +12,7 @@ use gaia::{ClientHandle, CommandId, Packet, PacketKind};
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
-use crate::controls::{Action, MediaControl, PlayStatus, Slot, TouchControls, VoicePrompts};
+use crate::controls::{Action, MediaControl, PlayStatus, Side, Slot, TouchControls, VoicePrompts};
 use crate::settings::{InvalidValue, SettingId, SettingValue};
 use crate::types::{
     AncMode, Battery, ColorInfo, EqPreset, Firmware, InvalidPayload, Model, RemainingTime, SerialNumbers,
@@ -73,6 +73,9 @@ pub enum Error {
     /// The operation is not supported by this model or connection.
     Unsupported,
 
+    /// Not possible while a bud cannot be reached, e.g. in the closed case.
+    Unreachable,
+
     /// The device did not apply the value and kept the given one, e.g. the
     /// AMIRON 300 does not switch the ANC mode while a bud is not worn.
     NotApplied { current: SettingValue },
@@ -106,6 +109,7 @@ impl fmt::Display for Error {
             Self::Race(e) => write!(f, "{e}"),
             Self::Peq(e) => write!(f, "{e}"),
             Self::Unsupported => write!(f, "not supported by this model or connection"),
+            Self::Unreachable => write!(f, "a bud cannot be reached"),
             Self::NotApplied { current } => write!(f, "the device did not apply the value, it is still {current}"),
             Self::RequiresMode { required } => write!(f, "only applied while the ANC mode is {required}"),
         }
@@ -395,13 +399,27 @@ impl Service {
     }
 
     /// Touch control configuration. Only supported by the AMIRON 300.
+    ///
+    /// While a bud cannot be reached, its slots are wrongly reported as
+    /// [`Action::None`], see [`Service::reachable_touch_controls`].
     pub async fn touch_controls(&self) -> Result<TouchControls, Error> {
         self.require_model(Model::Amiron300).await?;
         self.read(cmd::TOUCH_CONTROLS, TouchControls::decode).await
     }
 
+    /// Touch control configuration, without the slots of a bud that cannot be
+    /// reached.
+    pub async fn reachable_touch_controls(&self) -> Result<TouchControls, Error> {
+        let mut controls = self.touch_controls().await?;
+        let battery = self.battery().await?;
+
+        controls.slots.retain(|(slot, _)| battery.is_reachable(slot.side));
+        Ok(controls)
+    }
+
     /// Change the touch control configuration. Should contain all slots, as
-    /// returned by [`Service::touch_controls`].
+    /// returned by [`Service::touch_controls`] while both buds can be
+    /// reached. Prefer [`Service::set_touch_control`], which checks that.
     pub async fn set_touch_controls(&self, controls: &TouchControls) -> Result<(), Error> {
         self.require_model(Model::Amiron300).await?;
         self.write_raw(cmd::SET_TOUCH_CONTROLS, controls.encode()).await?;
@@ -411,12 +429,21 @@ impl Service {
     /// Change the action of a single touch control slot, keeping the others.
     /// Fails with [`Error::Unsupported`] if the device does not have the
     /// slot.
+    ///
+    /// Also fails with [`Error::Unreachable`] if one of the buds cannot be
+    /// reached, no matter which one the slot belongs to: The actions of both
+    /// are written at once, and the ones of that bud are not known.
     pub async fn set_touch_control(&self, slot: Slot, action: Action) -> Result<(), Error> {
         let _lock = self.state.touch_controls.lock().await;
 
         let mut controls = self.touch_controls().await?;
         if !controls.set(slot, action) {
             return Err(Error::Unsupported);
+        }
+
+        let battery = self.battery().await?;
+        if !Side::ALL.into_iter().all(|side| battery.is_reachable(side)) {
+            return Err(Error::Unreachable);
         }
 
         self.set_touch_controls(&controls).await
@@ -1337,6 +1364,45 @@ mod test {
         // Preview is not supported.
         let result = service.preview_custom_eq(&[0.0; 5]).await;
         assert!(matches!(result, Err(Error::Unsupported)));
+    }
+
+    /// The actions of a bud that cannot be reached are reported as none.
+    #[tokio::test]
+    async fn test_touch_controls_unreachable() {
+        use crate::controls::Gesture;
+        use futures::FutureExt;
+
+        let (service, mut device) = setup();
+        let left = Slot::new(Side::Left, Gesture::DoubleTap);
+        let right = Slot::new(Side::Right, Gesture::DoubleTap);
+
+        // The left bud is in the case.
+        let device_side = async {
+            respond(&mut device, 0x00, &[0x02]).await;
+            respond(&mut device, 0x59, &[0x01, 0x00, 0x21, 0x02]).await;
+            respond(&mut device, 0x06, &[0xff, 0x5a, 0x19]).await;
+        };
+        let (controls, ()) = tokio::join!(service.reachable_touch_controls(), device_side);
+        assert_eq!(controls.unwrap().slots, [(right, Action::NextTrack)]);
+
+        // Changing the ones of the other bud would write these as well.
+        let device_side = async {
+            respond(&mut device, 0x59, &[0x01, 0x00, 0x21, 0x02]).await;
+            respond(&mut device, 0x06, &[0xff, 0x5a, 0x19]).await;
+        };
+        let (result, ()) = tokio::join!(service.set_touch_control(right, Action::PlayPause), device_side);
+        assert!(matches!(result, Err(Error::Unreachable)));
+        assert!(device.next().now_or_never().is_none());
+
+        // Both buds can be reached.
+        let device_side = async {
+            respond(&mut device, 0x59, &[0x01, 0x07, 0x21, 0x02]).await;
+            respond(&mut device, 0x06, &[0x5f, 0x5a, 0x19]).await;
+            respond(&mut device, 0x5a, &[]).await
+        };
+        let (result, written) = tokio::join!(service.set_touch_control(left, Action::PlayPause), device_side);
+        result.unwrap();
+        assert_eq!(&written.payload[..], [0x01, 0x01, 0x21, 0x02]);
     }
 
     #[tokio::test]

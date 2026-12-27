@@ -89,15 +89,15 @@ impl Service {
                 },
                 Property::TouchControl(slot) => {
                     if touch_controls.is_none() {
-                        touch_controls = self.touch_controls().await.ok();
+                        touch_controls = self.reachable_touch_controls().await.ok();
                     }
 
                     let action = match &touch_controls {
                         Some(controls) => Ok(controls.get(slot)),
-                        None => self.touch_controls().await.map(|controls| controls.get(slot)),
+                        None => self.reachable_touch_controls().await.map(|controls| controls.get(slot)),
                     };
 
-                    action.and_then(|action| action.ok_or(Error::Unsupported))
+                    action.and_then(|action| action.ok_or(Error::Unreachable))
                         .map(|action| Value::Choice(u8::from(action).into()))
                 },
                 Property::VoicePrompt(ty) => {
@@ -187,11 +187,13 @@ impl Service {
         let events = self.events().await?;
 
         // The remaining times are reported separately from the battery
-        // levels, so start with the current ones.
+        // levels, and whether a bud can be reached is only noticed when these
+        // change, so start with the current ones.
         let mut changes = Changes::new(model);
+        changes.battery = optional(self.battery().await)?;
         changes.remaining = optional(self.remaining_time().await)?;
 
-        Ok(futures::StreamExt::filter_map(events, move |event| std::future::ready(changes.convert(event))))
+        Ok(futures::StreamExt::flat_map(events, move |event| futures::stream::iter(changes.convert(event))))
     }
 
     /// Firmware versions, serial numbers, and color of the device, as far
@@ -282,7 +284,8 @@ pub enum Property {
     /// Name of the device, see [`Service::name`].
     Name,
 
-    /// Action of a touch control slot, see [`Service::touch_controls`].
+    /// Action of a touch control slot, see
+    /// [`Service::reachable_touch_controls`].
     TouchControl(Slot),
 
     /// Whether a voice prompt type is enabled, see [`VoicePrompts`].
@@ -493,10 +496,7 @@ impl Property {
             Self::CustomEq => PropertyInfo {
                 affects: vec![SettingId::EqPreset.id()],
                 // Each bud stores the curve.
-                writable_when: (model == Model::Amiron300).then(|| Requirement {
-                    condition: Condition::both_buds(),
-                    reason: "Needs both earbuds.".into(),
-                }),
+                writable_when: (model == Model::Amiron300).then(both_buds),
                 ..property(
                     info("Custom EQ", "Gains of the custom EQ. Changing them selects it.", Group::Equalizer)
                         .prominence(Prominence::Main),
@@ -533,7 +533,11 @@ impl Property {
                     Side::Unknown(_) => info,
                 };
 
-                property(info, ValueKind::Choice(actions), Access::SETTING)
+                PropertyInfo {
+                    // The actions of both buds are written at once.
+                    writable_when: (model == Model::Amiron300).then(both_buds),
+                    ..property(info, ValueKind::Choice(actions), Access::SETTING)
+                }
             },
             Self::VoicePrompt(ty) => {
                 let label = VoicePrompts::label(model, *ty).map(Into::into).unwrap_or_else(|| format!("Type {ty}"));
@@ -650,6 +654,11 @@ impl MediaControl {
 }
 
 
+/// Requirement for settings that can only be changed on both buds at once.
+fn both_buds() -> Requirement {
+    Requirement { condition: Condition::both_buds(), reason: "Needs both earbuds.".into() }
+}
+
 /// Name of an ANC mode within a sentence, e.g. "noise cancelling".
 fn mode_label(mode: AncMode) -> String {
     SettingValue::AncMode(mode).label().to_lowercase()
@@ -687,6 +696,7 @@ impl From<Error> for generic::Error {
         let class = match &err {
             Error::Unsupported => return Self::Unsupported,
             Error::InvalidValue => return Self::InvalidValue,
+            Error::Unreachable => return Self::Unavailable,
             err if err.is_connection_lost() => Class::Lost,
             Error::Gaia(gaia::Error::Timeout) => Class::NoResponse,
             Error::Gaia(gaia::Error::Rejected(_))
@@ -763,10 +773,17 @@ impl SettingId {
                 Self::VoicePromptLanguage => Interruption::Restart,
                 _ => Interruption::Reconnect,
             }),
-            writable_when: self.required_mode(model).map(|mode| Requirement {
-                condition: while_set(SettingValue::AncMode(mode)),
-                reason: format!("Only applied in {} mode.", mode_label(mode)),
-            }),
+            writable_when: match (self, model) {
+                // The device does not switch while a bud cannot be reached.
+                (Self::AncMode, Model::Amiron300) => Some(both_buds()),
+                // Otherwise, a bud that cannot be reached keeps the previous
+                // one, also once it is back.
+                (Self::EqPreset, Model::Amiron300) => Some(both_buds()),
+                _ => self.required_mode(model).map(|mode| Requirement {
+                    condition: while_set(SettingValue::AncMode(mode)),
+                    reason: format!("Only applied in {} mode.", mode_label(mode)),
+                }),
+            },
             ..PropertyInfo::new(self.id(), info, self.kind(model), access)
         }
     }
@@ -945,8 +962,23 @@ impl Changes {
         Self { model, battery: None, remaining: None }
     }
 
-    /// The change for an event, if any.
-    pub fn convert(&mut self, event: Event) -> Option<Change> {
+    /// The changes for an event, if any.
+    ///
+    /// Some values cannot be read, or are different, while a bud cannot be
+    /// reached. The device does not report them, so everything has to be read
+    /// again when that changes.
+    pub fn convert(&mut self, event: Event) -> Vec<Change> {
+        let reachable = |battery: types::Battery| Side::ALL.map(|side| battery.is_reachable(side));
+
+        let before = self.battery.map(reachable);
+        let change = self.change(event);
+        let after = self.battery.map(reachable);
+
+        let missed = (before.is_some() && before != after).then_some(Change::Missed);
+        change.into_iter().chain(missed).collect()
+    }
+
+    fn change(&mut self, event: Event) -> Option<Change> {
         let change = match event {
             Event::Battery(battery) => {
                 self.battery = Some(battery);
@@ -1059,6 +1091,17 @@ mod test {
         assert!(ids.contains(&PropertyId::from_static("touch-left-double-tap")));
         assert!(ids.contains(&PropertyId::from_static("voice-prompt-anc-on")));
         assert!(ids.contains(&known::property::NAME));
+
+        // Changing touch controls of one bud also writes those of the other.
+        let touch = Property::from_id("touch-left-double-tap", Model::Amiron300).unwrap().info(Model::Amiron300);
+        assert_eq!(touch.writable_when.unwrap().condition, Condition::both_buds());
+
+        // The EQ preset is only applied to the buds that can be reached, and
+        // the ANC mode not at all if one of them cannot.
+        for id in [SettingId::EqPreset, SettingId::AncMode] {
+            assert_eq!(id.info(Model::Amiron300).writable_when.unwrap().condition, Condition::both_buds());
+            assert!(id.info(Model::Aventho300).writable_when.is_none());
+        }
 
         // The many voice prompts are split up, keeping related ones together.
         let mut headings: Vec<_> = amiron.iter()
@@ -1330,26 +1373,46 @@ mod test {
 
         // Remaining times are only reported with battery levels.
         let remaining = types::RemainingTime::Headset { time: Duration::from_secs(3600) };
-        assert_eq!(changes.convert(Event::RemainingTime(remaining)), None);
+        assert_eq!(changes.convert(Event::RemainingTime(remaining)), []);
 
         let battery = changes.convert(Event::Battery(types::Battery::Headset { level: 80 }));
-        let Some(Change::Battery(battery)) = battery else { panic!() };
+        let [Change::Battery(battery)] = &battery[..] else { panic!() };
         assert_eq!(battery.levels[0].percent, Some(80));
         assert_eq!(battery.levels[0].remaining, Some(Duration::from_secs(3600)));
 
         let change = changes.convert(Event::PlayStatus(PlayStatus::Paused));
         let expected = Change::Property { id: PropertyId::from_static("play-status"), value: Some(Value::Choice(1)) };
-        assert_eq!(change, Some(expected));
+        assert_eq!(change, [expected]);
 
         let change = changes.convert(Event::Setting(SettingValue::AncMode(AncMode::Anc)));
         let expected = Change::Property { id: PropertyId::from_static("anc-mode"), value: Some(Value::Choice(2)) };
-        assert_eq!(change, Some(expected));
+        assert_eq!(change, [expected]);
 
         // One of several settings only tells the value in some cases.
-        let sidetone = |value| Some(Change::Property { id: PropertyId::from_static("sidetone"), value });
+        let sidetone = |value| [Change::Property { id: PropertyId::from_static("sidetone"), value }];
         let change = changes.convert(Event::Setting(SettingValue::Sidetone(false)));
         assert_eq!(change, sidetone(Some(Value::Choice(SIDETONE_OFF))));
         let change = changes.convert(Event::Setting(SettingValue::Sidetone(true)));
         assert_eq!(change, sidetone(None));
+    }
+
+    /// Everything is read again when a bud is put into the case, or taken out.
+    #[test]
+    fn test_changes_unreachable() {
+        let mut changes = Changes::new(Model::Amiron300);
+        let mut missed = |left, right| {
+            let event = Event::Battery(types::Battery::Earbuds { left, right, case: Some(70) });
+            let changes = changes.convert(event);
+            assert!(matches!(changes[0], Change::Battery(_)));
+            changes[1..] == [Change::Missed]
+        };
+
+        // Not known before.
+        assert!(!missed(Some(100), None));
+        assert!(!missed(Some(90), None));
+
+        assert!(missed(Some(90), Some(100)));
+        assert!(!missed(Some(80), Some(90)));
+        assert!(missed(None, Some(90)));
     }
 }

@@ -219,6 +219,8 @@ The app does not use commands `01` (notification subscription according to PairF
 
 Touch control slots consist of the side (0: left, 1: right) and the gesture (0: single tap, 1: double tap, 2: triple tap, 3: long press, 4: single tap followed by long press, 5: double tap followed by long press, 6: four taps), the AMIRON 300 has gestures 0 to 4 on both sides.
 Actions are 0: none, 1: play/pause, 2: next track, 3: previous track, 4: voice assistant, 5: volume up, 6: volume down, 7: switch ANC mode, 8: switch transparency, 9: switch audio source.
+While a bud cannot be reached, e.g. in the closed case, the other one reports all of its actions as none (seen with either bud).
+As the actions are always written as a whole, changing any of them then could overwrite the ones of that bud.
 The app offers none and play/pause for single taps, none, volume up, and volume down for long presses, and none, play/pause, next and previous track, voice assistant, and switch ANC mode for the others.
 
 Voice prompt types are 0: power off, 1: power on, 2: battery low, 3: ANC on, 4: transparency, 5: ANC off, 6: pairing, 7: connected, 8: maximum volume, 9: minimum volume, 10: ringtone, 11: single tap, 12: double tap, 13: triple tap (according to the app, which offers all but the ringtone).
@@ -253,6 +255,8 @@ The app also never reads the mode after writing it.
 
 The response to the write is the mode the buds are in afterwards, i.e. the written one if they switch, and the previous one otherwise.
 They do not switch while a bud is not worn (out of the ear, but not in the case), even though the write is acknowledged, while switching via touch controls still works then.
+With one bud in the closed case, neither works: Writes are answered with the previous mode, and the other bud only plays the sound for the tap, without changing the mode (seen while off and in transparency mode).
+Putting a bud into the case does not change the mode.
 The app shows the mode of the response, so that it stays in the previous one.
 Taking a bud out does not change the mode, and command `15` still reports both buds as connected.
 Taking a bud out or putting it back in does not cause a notification either, apart from what seems to be an early battery and remaining time notification with unchanged values, after which the 60-second interval restarts.
@@ -329,6 +333,10 @@ The EQ preset (command `45`) also selects a group: off and custom select group 1
 The custom preset therefore plays a flat curve after switching presets, until group 7 is selected again.
 The app does this by saving the curve again whenever a custom preset is chosen (verified by switching to off and back to a custom preset in the app, which stored the same coefficients and selected group 7).
 The order of the sample rates in `0xe42c` differs between saves by the app.
+
+Each bud stores the preset on its own: If it is changed while the other bud cannot be reached, e.g. in the closed case, that one keeps the previous preset, also once it is back.
+The preset reported is that of the bud connected to the host, so that it may change when the buds switch roles.
+Changing it while both can be reached applies to both.
 
 #### Saving
 

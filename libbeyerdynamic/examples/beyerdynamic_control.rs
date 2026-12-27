@@ -95,12 +95,7 @@ async fn command(service: &Service, race: &airoha::race::Handle, command: &str, 
                 println!("Warning: the app does not offer {action} for {gesture} on the {model}");
             }
 
-            let mut controls = service.touch_controls().await?;
-            if !controls.set(slot, action) {
-                bail!("the device does not have {slot}");
-            }
-
-            service.set_touch_controls(&controls).await?;
+            service.set_touch_control(slot, action).await?;
 
             let action = service.touch_controls().await?.get(slot);
             println!("{slot}: {}", action.map(|a| a.to_string()).unwrap_or_default());
