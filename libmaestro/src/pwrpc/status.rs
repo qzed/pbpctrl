@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Status {
     Ok = 0,
@@ -81,11 +84,14 @@ impl From<Status> for u32 {
 }
 
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Error {
     code: Status,
     message: String,
-    source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+    source: Option<Arc<dyn std::error::Error + Send + Sync + 'static>>,
+
+    /// Whether this is about the connection, and has not been sent by the peer.
+    connection_lost: bool,
 }
 
 impl Error {
@@ -94,7 +100,14 @@ impl Error {
             code,
             message: message.into(),
             source: None,
+            connection_lost: false,
         }
+    }
+
+    /// The connection to the peer has been closed, so there will not be any
+    /// response. Has the code [`Status::Aborted`].
+    pub fn connection_lost(message: impl Into<String>) -> Self {
+        Self { connection_lost: true, ..Self::new(Status::Aborted, message) }
     }
 
     pub fn cancelled(message: impl Into<String>) -> Self {
@@ -169,8 +182,15 @@ impl Error {
         Self {
             code,
             message: message.into(),
-            source: Some(error.into()),
+            source: Some(error.into().into()),
+            connection_lost: false,
         }
+    }
+
+    /// Whether the connection to the peer has been lost. The code does not tell
+    /// this, as the peer may send any of them.
+    pub fn is_connection_lost(&self) -> bool {
+        self.connection_lost
     }
 
     pub fn code(&self) -> Status {
@@ -213,7 +233,8 @@ impl From<std::io::Error> for Error {
             _ => Status::Unknown,
         };
 
-        Error::extend(code, err.to_string(), err)
+        // The transport does not recover from errors.
+        Self { connection_lost: true, ..Self::extend(code, err.to_string(), err) }
     }
 }
 

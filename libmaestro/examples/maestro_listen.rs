@@ -111,7 +111,7 @@ fn is_connection_lost(err: &anyhow::Error) -> bool {
         .any(|cause| cause.kind() == std::io::ErrorKind::ConnectionReset);
 
     let is_closed = err.downcast_ref::<maestro::pwrpc::Error>()
-        .is_some_and(|err| err.code() == maestro::pwrpc::Status::Aborted);
+        .is_some_and(maestro::pwrpc::Error::is_connection_lost);
 
     is_reset || is_closed
 }
