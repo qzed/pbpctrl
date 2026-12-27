@@ -81,11 +81,16 @@ fn channel(record: &IOBluetoothSDPServiceRecord) -> Option<u8> {
 }
 
 
+/// Ask the device for its services, to update its [`records()`].
+pub async fn update(address: Address) -> Result<()> {
+    request(address, Request::Query).await
+}
+
 /// Ask the device for the RFCOMM channel of a service.
 pub async fn find_channel(address: Address, uuid: Uuid) -> Result<u8> {
     // The channel can change between connections, so do not rely on what is
     // already known to the system.
-    let result = request(address, Request::Query).await;
+    let result = update(address).await;
 
     if let Err(err) = &result {
         tracing::debug!(%address, error=%err, "failed to query services, using last known ones");
@@ -108,8 +113,7 @@ pub async fn find_channel(address: Address, uuid: Uuid) -> Result<u8> {
 }
 
 /// Connect to the device, if it is not connected yet. Has to be done before
-/// [`find_channel()`]: Querying a device that is not connected connects to it, but
-/// never reports that the query is complete.
+/// [`find_channel()`] and [`update()`].
 pub async fn connect(address: Address) -> Result<()> {
     request(address, Request::Connect).await
 }
@@ -135,8 +139,13 @@ async fn request(address: Address, request: Request) -> Result<()> {
         let device = find_device(address)?;
 
         // SAFETY: We are on the main thread.
-        if request == Request::Connect && unsafe { device.isConnected() } {
-            return Ok(false);
+        let connected = unsafe { device.isConnected() };
+
+        match request {
+            Request::Connect if connected => return Ok(false),
+            // This would connect to the device, but never report that it is complete.
+            Request::Query if !connected => return Err(Error::Other("the device is not connected".into())),
+            _ => {}
         }
 
         let delegate = QueryDelegate::new(tx);

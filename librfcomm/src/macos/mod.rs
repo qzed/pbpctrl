@@ -220,6 +220,10 @@ impl Device {
         }).await?
     }
 
+    pub async fn update_services(&self) -> Result<()> {
+        sdp::update(self.address).await
+    }
+
     pub async fn connect(&self, target: Target) -> Result<Stream> {
         const RETRY_DELAY: Duration = Duration::from_secs(1);
         const MAX_TRIES: u32 = 3;

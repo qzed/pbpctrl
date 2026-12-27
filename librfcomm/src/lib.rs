@@ -217,7 +217,8 @@ pub struct DeviceInfo {
     /// Whether the device is currently connected.
     pub connected: bool,
 
-    /// Services advertised by the device. Not necessarily based on RFCOMM.
+    /// Services advertised by the device. Not necessarily based on RFCOMM. May be empty
+    /// if the system does not know them, see [`Device::update_services()`].
     pub services: Vec<Uuid>,
 }
 
@@ -248,6 +249,15 @@ impl Device {
     /// Get information about this device. Does not connect to it.
     pub async fn info(&self) -> Result<DeviceInfo> {
         self.0.info().await
+    }
+
+    /// Ask the device for its services, to update the ones returned by [`Self::info()`].
+    /// The device has to be connected.
+    ///
+    /// This is not needed for connecting to a service. Use this to find out what a device
+    /// supports if the system does not know its services (yet).
+    pub async fn update_services(&self) -> Result<()> {
+        self.0.update_services().await
     }
 
     /// Open a RFCOMM connection, connecting to the device first if necessary.
@@ -319,6 +329,7 @@ mod test {
         check_events::<Events>();
 
         check_future(|device| async move { device.info().await });
+        check_future(|device| async move { device.update_services().await });
         check_future(|device| async move { device.connect(Target::Channel(1)).await });
 
         fn check_session<T: Send>(_: impl FnOnce(Session) -> T) {}

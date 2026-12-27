@@ -294,6 +294,35 @@ impl Device {
         })
     }
 
+    pub async fn update_services(&self) -> Result<()> {
+        const TIMEOUT: Duration = Duration::from_secs(10);
+
+        // BlueZ does this on its own once the device is connected, so just wait for it.
+        tokio::time::timeout(TIMEOUT, self.wait_services()).await
+            .map_err(|_| Error::Timeout)?
+    }
+
+    async fn wait_services(&self) -> Result<()> {
+        // Subscribe first, so that we do not miss any changes.
+        let mut events = self.device.events().await.map_err(error)?.boxed();
+
+        if self.device.is_connected().await.map_err(error)? {
+            if self.device.is_services_resolved().await.map_err(error)? {
+                return Ok(());
+            }
+
+            while let Some(DeviceEvent::PropertyChanged(property)) = events.next().await {
+                match property {
+                    DeviceProperty::ServicesResolved(true) => return Ok(()),
+                    DeviceProperty::Connected(false) => break,
+                    _ => {}
+                }
+            }
+        }
+
+        Err(Error::Other("the device is not connected".into()))
+    }
+
     pub async fn connect(&self, target: Target) -> Result<Stream> {
         match target {
             Target::Service(uuid) => self.connect_service(uuid).await,
