@@ -38,6 +38,12 @@ pub struct PropertyInfo {
     #[cfg_attr(feature = "serde", serde(default))]
     pub writable_when: Option<Requirement>,
 
+    /// What is required for previews to have an effect, see
+    /// [`Access::preview`], e.g. that the custom EQ is selected. They always
+    /// have one if `None`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub previewable_when: Option<Requirement>,
+
     /// Other properties that may change when changing this one, e.g. the EQ
     /// preset when changing the custom EQ. Read them again after that, as the
     /// device does not necessarily report it.
@@ -49,7 +55,16 @@ impl PropertyInfo {
     /// Property that can always be changed if it is a setting, without any
     /// side effects.
     pub fn new(id: PropertyId, info: Info, kind: ValueKind, access: Access) -> Self {
-        Self { id, info, kind, access, interruption: None, writable_when: None, affects: Vec::new() }
+        Self {
+            id,
+            info,
+            kind,
+            access,
+            interruption: None,
+            writable_when: None,
+            previewable_when: None,
+            affects: Vec::new(),
+        }
     }
 
     /// Whether this is a setting, i.e. can be changed.
@@ -82,23 +97,34 @@ impl PropertyInfo {
         current: &dyn Fn(&PropertyId) -> Option<Value>,
         battery: Option<&Battery>,
     ) -> Option<&str> {
-        let requirement = self.writable_when.as_ref()?;
+        self.writable_when.as_ref()?.unmet(current, battery)
+    }
 
-        match requirement.condition.holds(current, battery) {
-            Some(false) => Some(&requirement.reason),
-            Some(true) | None => None,
-        }
+    /// Same as [`Self::blocked_by`], but for previews, which also require
+    /// [`Self::previewable_when`].
+    pub fn preview_blocked_by(
+        &self,
+        current: &dyn Fn(&PropertyId) -> Option<Value>,
+        battery: Option<&Battery>,
+    ) -> Option<&str> {
+        self.blocked_by(current, battery)
+            .or_else(|| self.previewable_when.as_ref()?.unmet(current, battery))
     }
 }
 
 
-/// Current state of a property of a device.
+/// Current status of a property of a device.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct PropertyState {
+pub struct PropertyStatus {
     /// Last known value. `None` if it is not known or not available, e.g.
     /// while a bud is in the case.
     pub value: Option<Value>,
+
+    /// Value the setting is being changed to, until the device has applied it.
+    /// This may take a few seconds. See also [`Self::shown`].
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub pending: Option<Value>,
 
     /// Why the setting cannot be changed right now, e.g. to disable its
     /// control and show the reason, see [`PropertyInfo::writable_when`].
@@ -106,9 +132,23 @@ pub struct PropertyState {
     /// not known.
     pub blocked: Option<String>,
 
+    /// Whether values can be previewed right now, e.g. while the user moves a
+    /// slider, see [`Access::preview`]. Otherwise, only change the setting.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub previewable: bool,
+
     /// Whether the property is of any use right now, e.g. to hide its control
     /// otherwise, see [`Info::relevant_when`].
     pub relevant: bool,
+}
+
+impl PropertyStatus {
+    /// The value a control should show: the one the setting is being changed
+    /// to, or otherwise the last known one. Goes back to the latter if changing
+    /// it fails.
+    pub fn shown(&self) -> Option<&Value> {
+        self.pending.as_ref().or(self.value.as_ref())
+    }
 }
 
 
@@ -142,7 +182,8 @@ pub struct Access {
     pub notify: bool,
 
     /// Whether values can be applied without storing them, e.g. while the
-    /// user moves a slider, see `Device::preview`.
+    /// user moves a slider, see `Device::preview`. May require something, see
+    /// [`PropertyInfo::previewable_when`].
     #[cfg_attr(feature = "serde", serde(default))]
     pub preview: bool,
 }
@@ -191,7 +232,13 @@ mod test {
         assert_eq!(level.blocked_by(&|_| Some(Value::Choice(1)), None), Some("Only applied in noise cancelling mode."));
         assert_eq!(level.blocked_by(&|_| None, None), None);
 
-        let other = PropertyInfo { writable_when: None, ..level };
+        let other = PropertyInfo { writable_when: None, previewable_when: level.writable_when.clone(), ..level.clone() };
         assert_eq!(other.blocked_by(&|_| Some(Value::Choice(1)), None), None);
+
+        // Previews require both.
+        for property in [&level, &other] {
+            assert!(property.preview_blocked_by(&|_| Some(Value::Choice(1)), None).is_some());
+            assert_eq!(property.preview_blocked_by(&|_| Some(Value::Choice(2)), None), None);
+        }
     }
 }

@@ -1,6 +1,7 @@
 use std::fmt;
+use std::str::FromStr;
 
-use crate::{ActionId, FieldId, MonitorId, PropertyId};
+use crate::{ActionId, FieldId, Id, InvalidId, MonitorId, PropertyId};
 
 
 /// Underlying error, e.g. of a vendor crate.
@@ -24,8 +25,9 @@ pub enum Error {
     /// Systems do not always tell why it failed, so this is not certain.
     NotAccepted(Source),
 
-    /// The device is not connected, or not ready to be used yet.
-    NotConnected,
+    /// The device cannot be used right now: it is not connected, in use by
+    /// another app, or its values are still being read.
+    NotReady,
 
     /// No backend supports the device.
     NoBackend,
@@ -57,7 +59,9 @@ pub enum Error {
     /// not offered.
     InvalidParam(FieldId),
 
-    /// The action has been stopped before it completed.
+    /// The action has been stopped before it completed, or the change of a
+    /// setting has been replaced by a newer one before it was sent. Not
+    /// something to report to the user.
     Cancelled,
 
     /// The value does not have the right type, is not offered, or cannot be
@@ -114,7 +118,7 @@ impl Error {
         match self {
             Self::Bluetooth(_) => ErrorKind::Bluetooth,
             Self::NotAccepted(_) => ErrorKind::NotAccepted,
-            Self::NotConnected => ErrorKind::NotConnected,
+            Self::NotReady => ErrorKind::NotReady,
             Self::NoBackend => ErrorKind::NoBackend,
             Self::Unsupported => ErrorKind::Unsupported,
             Self::UnknownProperty(_) => ErrorKind::UnknownProperty,
@@ -134,10 +138,79 @@ impl Error {
         }
     }
 
+    /// ID of the property, action, monitor, or parameter this is about, if
+    /// there is one.
+    pub fn id(&self) -> Option<&Id> {
+        match self {
+            Self::UnknownProperty(id) | Self::ReadOnly(id) | Self::NotReadable(id) | Self::Blocked { id, .. } => {
+                Some(id.as_id())
+            },
+            Self::UnknownAction(id) => Some(id.as_id()),
+            Self::UnknownMonitor(id) => Some(id.as_id()),
+            Self::InvalidParam(id) => Some(id.as_id()),
+            _ => None,
+        }
+    }
+
     /// Whether the connection has been lost, after which the device needs to
     /// be connected again.
     pub fn is_connection_lost(&self) -> bool {
         matches!(self, Self::ConnectionLost(_))
+    }
+
+    /// Whether the device could not be reached: the connection has been lost,
+    /// or it did not respond.
+    pub fn is_unreachable(&self) -> bool {
+        matches!(self, Self::ConnectionLost(_) | Self::NoResponse)
+    }
+
+    /// Treat a value that cannot be read as not known. Only fails if the
+    /// connection has been lost.
+    pub fn if_known<T>(result: Result<T, Self>) -> Result<Option<T>, Self> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(err) if err.is_connection_lost() => Err(err),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+
+/// An [`Error`] as plain data, for passing it to other languages or programs.
+/// Errors are also serialized like this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ErrorInfo {
+    pub kind: ErrorKind,
+
+    /// Human-readable message.
+    pub message: String,
+
+    /// See [`Error::id`].
+    pub id: Option<Id>,
+
+    /// Why a setting cannot be changed right now, see [`Error::Blocked`].
+    pub reason: Option<String>,
+}
+
+impl From<&Error> for ErrorInfo {
+    fn from(err: &Error) -> Self {
+        Self {
+            kind: err.kind(),
+            message: err.to_string(),
+            id: err.id().cloned(),
+            reason: match err {
+                Error::Blocked { reason, .. } => Some(reason.clone()),
+                _ => None,
+            },
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for Error {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ErrorInfo::from(self).serialize(serializer)
     }
 }
 
@@ -145,11 +218,13 @@ impl Error {
 /// What went wrong, see the variants of [`Error`] with the same names. Can be
 /// copied and compared, e.g. to choose a message to show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 #[non_exhaustive]
 pub enum ErrorKind {
     Bluetooth,
     NotAccepted,
-    NotConnected,
+    NotReady,
     NoBackend,
     Unsupported,
     UnknownProperty,
@@ -169,12 +244,34 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
+    pub const ALL: [ErrorKind; 19] = [
+        Self::Bluetooth,
+        Self::NotAccepted,
+        Self::NotReady,
+        Self::NoBackend,
+        Self::Unsupported,
+        Self::UnknownProperty,
+        Self::ReadOnly,
+        Self::NotReadable,
+        Self::Blocked,
+        Self::UnknownAction,
+        Self::UnknownMonitor,
+        Self::InvalidParam,
+        Self::Cancelled,
+        Self::InvalidValue,
+        Self::Unavailable,
+        Self::ConnectionLost,
+        Self::NoResponse,
+        Self::Rejected,
+        Self::Backend,
+    ];
+
     /// Stable name, e.g. `connection-lost`, for use by scripts.
     pub fn name(&self) -> &'static str {
         match self {
             Self::Bluetooth => "bluetooth",
             Self::NotAccepted => "not-accepted",
-            Self::NotConnected => "not-connected",
+            Self::NotReady => "not-ready",
             Self::NoBackend => "no-backend",
             Self::Unsupported => "unsupported",
             Self::UnknownProperty => "unknown-property",
@@ -201,13 +298,21 @@ impl fmt::Display for ErrorKind {
     }
 }
 
+impl FromStr for ErrorKind {
+    type Err = InvalidId;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL.into_iter().find(|kind| kind.name() == s).ok_or_else(|| InvalidId(s.into()))
+    }
+}
+
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Bluetooth(err) => write!(f, "{err}"),
             Self::NotAccepted(err) => write!(f, "{err}, it may be in use by another app"),
-            Self::NotConnected => write!(f, "the device is not connected"),
+            Self::NotReady => write!(f, "the device is not ready"),
             Self::NoBackend => write!(f, "the device is not supported"),
             Self::Unsupported => write!(f, "not supported by the device"),
             Self::UnknownProperty(id) => write!(f, "the device has no setting or state '{id}'"),
@@ -252,5 +357,28 @@ mod test {
         let err = Error::Blocked { id: PropertyId::from_static("custom-eq"), reason: "Needs both earbuds.".into() };
         assert_eq!(err.kind(), ErrorKind::Blocked);
         assert_eq!(Error::ConnectionLost(None).kind().to_string(), "connection-lost");
+
+        for kind in ErrorKind::ALL {
+            assert_eq!(kind.name().parse(), Ok(kind));
+        }
+        assert!("other".parse::<ErrorKind>().is_err());
+    }
+
+    #[test]
+    fn test_info() {
+        let err = Error::Blocked { id: PropertyId::from_static("custom-eq"), reason: "Needs both earbuds.".into() };
+        let info = ErrorInfo::from(&err);
+
+        assert_eq!(info.kind, ErrorKind::Blocked);
+        assert_eq!(info.message, "'custom-eq' cannot be changed right now: Needs both earbuds.");
+        assert_eq!(info.id.as_deref(), Some("custom-eq"));
+        assert_eq!(info.reason.as_deref(), Some("Needs both earbuds."));
+    }
+
+    #[test]
+    fn test_if_known() {
+        assert_eq!(Error::if_known(Ok(1)).unwrap(), Some(1));
+        assert_eq!(Error::if_known::<i32>(Err(Error::NoResponse)).unwrap(), None);
+        assert!(Error::if_known::<i32>(Err(Error::ConnectionLost(None))).is_err());
     }
 }

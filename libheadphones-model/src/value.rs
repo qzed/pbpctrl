@@ -61,7 +61,7 @@ pub enum ValueKind {
 
     /// Any combination of the given choices, with at least `min` of them,
     /// e.g. the modes a gesture switches between.
-    Flags { choices: Vec<Choice>, min: usize },
+    Flags { choices: Vec<Choice>, min: u32 },
 
     /// Gains of the bands of an EQ in dB, one for each band, in the given
     /// range, and in steps from the lowest one if the vendor uses any.
@@ -69,7 +69,7 @@ pub enum ValueKind {
 
     /// Text of the given length in bytes, as UTF-8. The maximum is optional,
     /// e.g. for text reported by the device.
-    Text { min_bytes: usize, max_bytes: Option<usize> },
+    Text { min_bytes: u32, max_bytes: Option<u32> },
 
     /// Record with the given fields, e.g. the results of a test for one bud
     /// of earbuds. Fields without value are not available.
@@ -142,7 +142,7 @@ impl ValueKind {
                 numbers.iter().map(|n| choice(choices, *n)).collect::<Vec<_>>().join(",")
             },
             (Self::Record(fields), Value::Record(record)) => {
-                let values: Vec<_> = record.values.iter()
+                let values: Vec<_> = record.iter()
                     .map(|(id, value)| match fields.iter().find(|f| f.id == *id) {
                         Some(field) => format!("{id}={}", field.kind.format(value)),
                         None => format!("{id}={value}"),
@@ -180,7 +180,7 @@ impl ValueKind {
                 format!("{}{}", gains.join(", "), Unit::Decibel.symbol())
             },
             (Self::Record(fields), Value::Record(record)) => {
-                let values: Vec<_> = record.values.iter()
+                let values: Vec<_> = record.iter()
                     .map(|(id, value)| match fields.iter().find(|f| f.id == *id) {
                         Some(field) => format!("{}: {}", field.info.label, field.kind.label(value)),
                         None => format!("{id}: {value}"),
@@ -211,7 +211,7 @@ impl ValueKind {
             (Self::Choice(choices), Value::Choice(number)) => offered(choices, number),
             (Self::Flags { choices, min }, Value::Flags(numbers)) => {
                 let unique = numbers.iter().enumerate().all(|(i, n)| !numbers[..i].contains(n));
-                numbers.len() >= *min && unique && numbers.iter().all(|n| offered(choices, n))
+                numbers.len() >= *min as usize && unique && numbers.iter().all(|n| offered(choices, n))
             },
             (Self::Gains { bands, min, max, step }, Value::Gains(gains)) => {
                 let offered = |gain: &f32| {
@@ -222,13 +222,13 @@ impl ValueKind {
                 gains.len() == bands.len() && gains.iter().all(offered)
             },
             (Self::Text { min_bytes, max_bytes }, Value::Text(text)) => {
-                text.len() >= *min_bytes && max_bytes.is_none_or(|max| text.len() <= max)
+                text.len() >= *min_bytes as usize && max_bytes.is_none_or(|max| text.len() <= max as usize)
             },
             (Self::Record(fields), Value::Record(record)) => {
                 let values = &record.values;
-                let unique = values.iter().enumerate().all(|(i, (id, _))| !values[..i].iter().any(|(i, _)| i == id));
+                let unique = values.iter().enumerate().all(|(i, v)| !values[..i].iter().any(|other| other.id == v.id));
 
-                unique && values.iter().all(|(id, value)| {
+                unique && record.iter().all(|(id, value)| {
                     fields.iter().any(|f| f.id == *id && f.kind.contains(value))
                 })
             },
@@ -367,7 +367,7 @@ impl fmt::Display for Value {
             },
             Self::Text(text) => write!(f, "{text}"),
             Self::Record(record) => {
-                let values: Vec<_> = record.values.iter().map(|(id, value)| format!("{id}={value}")).collect();
+                let values: Vec<_> = record.iter().map(|(id, value)| format!("{id}={value}")).collect();
                 write!(f, "{{{}}}", values.join(" "))
             },
         }

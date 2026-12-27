@@ -4,7 +4,6 @@
 //! [`beyerdynamic::generic`]. This only forwards calls.
 
 use std::any::Any;
-use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
@@ -17,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use crate::action::{ActionInfo, Record};
 use crate::backend::{ChangeStream, Connection, DeviceOps};
 use crate::backends::connect_error;
-use crate::change::Change;
+use crate::device::merge;
 use crate::description::Description;
 use crate::info::Battery;
 use crate::property::PropertyInfo;
@@ -87,25 +86,15 @@ impl DeviceOps for Headphones {
 
     fn get_many<'a>(&'a self, properties: &'a [&'a PropertyInfo]) -> BoxFuture<'a, Vec<Result<Value, Error>>> {
         async move {
-            let mut known = Vec::new();
             let mut checked = Vec::with_capacity(properties.len());
-
             for property in properties {
-                let property = self.property(property).await;
-                if let Ok(property) = &property {
-                    known.push(*property);
-                }
-                checked.push(property);
+                checked.push(self.property(property).await);
             }
 
-            let mut values = self.service.read_properties(&known).await.into_iter();
+            let known: Vec<_> = checked.iter().filter_map(|property| property.as_ref().ok().copied()).collect();
+            let values = self.service.read_properties(&known).await;
 
-            checked.into_iter()
-                .map(|property| match property {
-                    Ok(_) => values.next().unwrap_or(Err(beyerdynamic::Error::Unsupported)).map_err(Error::from),
-                    Err(err) => Err(err),
-                })
-                .collect()
+            merge(checked, values.into_iter().map(|value| value.map_err(Error::from)))
         }.boxed()
     }
 
@@ -123,8 +112,7 @@ impl DeviceOps for Headphones {
         _stop: CancellationToken,
     ) -> BoxFuture<'a, Result<Record, Error>> {
         async move {
-            self.service.run_action(&action.id).await?;
-            Ok(Record::new())
+            Ok(self.service.run_action(&action.id).await?)
         }.boxed()
     }
 
@@ -147,15 +135,9 @@ impl DeviceOps for Headphones {
         }.boxed()
     }
 
-    fn changes(&self, description: Arc<Description>) -> BoxFuture<'_, Result<ChangeStream, Error>> {
+    fn changes(&self) -> BoxFuture<'_, Result<ChangeStream, Error>> {
         async move {
             let changes = self.service.changes().await?
-                .filter(move |change| {
-                    std::future::ready(match change {
-                        Change::Property { id, .. } => description.property(id).is_some(),
-                        _ => true,
-                    })
-                })
                 .map(Ok)
                 // Events end when the connection is closed.
                 .chain(futures::stream::once(async { Err(Error::ConnectionLost(None)) }));

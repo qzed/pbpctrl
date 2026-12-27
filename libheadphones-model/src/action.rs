@@ -5,8 +5,10 @@
 //! with the same value types as settings, so that frontends can show them
 //! without knowing what they are.
 //!
-//! Both can be stopped with a `CancellationToken`. They then restore the
-//! normal operation of the device, e.g. end a test, before they finish.
+//! Both can be stopped with a `CancellationToken`, or by dropping them. They
+//! then restore the normal operation of the device, e.g. end a test.
+
+use std::time::Duration;
 
 use crate::info::Info;
 use crate::value::{Value, ValueKind};
@@ -31,9 +33,10 @@ pub struct ActionInfo {
     /// Fields of the result. Empty if there is none.
     pub result: Vec<FieldInfo>,
 
-    /// Whether the action takes a while, e.g. a test that runs for up to a
-    /// minute, instead of completing right away.
-    pub long_running: bool,
+    /// How long the action takes at most, if it does not complete right away,
+    /// e.g. to show the progress of a test. Not exact. Serialized in seconds.
+    #[cfg_attr(feature = "serde", serde(default, with = "crate::info::seconds"))]
+    pub duration: Option<Duration>,
 
     /// ID of an action that restores the normal operation of the device if
     /// this one has not completed, e.g. because the connection has been
@@ -56,11 +59,44 @@ pub struct MonitorInfo {
     /// Parameters, see `Device::monitor`. A parameter with the ID of a
     /// field is the state to start with, e.g. whether the microphone is
     /// muted. When monitoring again, e.g. after the connection has been
-    /// lost, pass the last reported value of that field.
+    /// lost, pass the last reported value of that field, see
+    /// [`Self::resume`].
     pub params: Vec<FieldInfo>,
 
     /// Fields of the reported records.
     pub fields: Vec<FieldInfo>,
+}
+
+
+impl MonitorInfo {
+    /// Parameters for monitoring again, to continue after the given record,
+    /// see [`Self::params`].
+    pub fn resume(&self, mut params: Record, last: &Record) -> Record {
+        for param in &self.params {
+            if let Some(value) = last.get(&param.id) {
+                params.set(param.id.clone(), value.clone());
+            }
+        }
+
+        params
+    }
+}
+
+
+/// Current status of an action or monitor of a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct ActionStatus {
+    /// Whether it is of any use right now, e.g. to hide its control otherwise,
+    /// see [`Info::relevant_when`].
+    pub relevant: bool,
+}
+
+impl ActionStatus {
+    pub fn new(relevant: bool) -> Self {
+        Self { relevant }
+    }
 }
 
 
@@ -91,7 +127,15 @@ pub struct FieldInfo {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
 pub struct Record {
-    pub values: Vec<(FieldId, Value)>,
+    pub values: Vec<FieldValue>,
+}
+
+/// Value of a field of a [`Record`].
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FieldValue {
+    pub id: FieldId,
+    pub value: Value,
 }
 
 impl FieldInfo {
@@ -123,16 +167,21 @@ impl Record {
     }
 
     /// The value of the given field.
-    pub fn get(&self, id: &str) -> Option<&Value> {
-        self.values.iter().find(|(i, _)| *i == id).map(|(_, v)| v)
+    pub fn get(&self, id: &FieldId) -> Option<&Value> {
+        self.iter().find(|(i, _)| *i == id).map(|(_, v)| v)
     }
 
     /// Set the value of a field, replacing any previous one.
     pub fn set(&mut self, id: FieldId, value: Value) {
-        match self.values.iter_mut().find(|(i, _)| *i == id) {
-            Some((_, v)) => *v = value,
-            None => self.values.push((id, value)),
+        match self.values.iter_mut().find(|v| v.id == id) {
+            Some(field) => field.value = value,
+            None => self.values.push(FieldValue { id, value }),
         }
+    }
+
+    /// All values, with the IDs of their fields.
+    pub fn iter(&self) -> impl Iterator<Item = (&FieldId, &Value)> {
+        self.values.iter().map(|v| (&v.id, &v.value))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -145,7 +194,7 @@ impl Record {
 /// descriptions. Fails with [`Error::InvalidParam`] if a parameter is unknown,
 /// missing, or its value is not offered.
 pub fn check_params(params: &[FieldInfo], given: Record) -> Result<Record, Error> {
-    if let Some((id, _)) = given.values.iter().find(|(id, _)| !params.iter().any(|p| p.id == *id)) {
+    if let Some((id, _)) = given.iter().find(|(id, _)| !params.iter().any(|p| p.id == **id)) {
         return Err(Error::InvalidParam(id.clone()));
     }
 
@@ -182,14 +231,33 @@ mod test {
     }
 
     #[test]
+    fn test_resume() {
+        let monitor = MonitorInfo {
+            id: MonitorId::from_static("monitor"),
+            info: Info::new("Monitor"),
+            params: vec![param("on", Some(Value::Bool(false))), param("other", Some(Value::Bool(false)))],
+            fields: vec![param("on", None), param("field", None)],
+        };
+
+        let given = Record::new().with(id("other"), Value::Bool(true));
+        let last = Record::new().with(id("on"), Value::Bool(true)).with(id("field"), Value::Bool(true));
+
+        let params = monitor.resume(given.clone(), &last);
+        assert_eq!(params, given.clone().with(id("on"), Value::Bool(true)));
+        assert!(check_params(&monitor.params, params).is_ok());
+
+        assert_eq!(monitor.resume(given.clone(), &Record::new()), given);
+    }
+
+    #[test]
     fn test_record() {
         let mut record = Record::new().with(id("a"), Value::Bool(true));
         record.set(id("b"), Value::Int(1));
         record.set(id("a"), Value::Bool(false));
 
-        assert_eq!(record.get("a"), Some(&Value::Bool(false)));
-        assert_eq!(record.get("b"), Some(&Value::Int(1)));
-        assert_eq!(record.get("c"), None);
+        assert_eq!(record.get(&FieldId::from_static("a")), Some(&Value::Bool(false)));
+        assert_eq!(record.get(&FieldId::from_static("b")), Some(&Value::Int(1)));
+        assert_eq!(record.get(&FieldId::from_static("c")), None);
         assert_eq!(record.values.len(), 2);
     }
 

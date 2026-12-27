@@ -1,5 +1,5 @@
 //! Commands and monitoring beyond settings and states: switching audio to
-//! this device, the eartip seal test, head gestures, and tapping to mute
+//! this device, the eartip fit test, head gestures, and tapping to mute
 //! during calls.
 //!
 //! Long-running operations are stopped with a [`CancellationToken`], after
@@ -36,22 +36,31 @@ pub enum ActionId {
     /// Switch audio to this device, see [`Service::take_audio`].
     TakeAudio,
 
-    /// Test the seal of the eartips, see [`Service::test_eartip_seal`].
-    EartipSealTest,
+    /// Allow the buds to switch audio to other devices again, see
+    /// [`Service::end_take_audio`].
+    TakeAudioEnd,
 
-    /// End an eartip seal test that has not completed, see [`Service::end_eartip_seal_test`].
-    EartipSealTestEnd,
+    /// Test the seal of the eartips, see [`Service::test_eartip_fit`].
+    EartipFitTest,
+
+    /// End an eartip fit test that has not completed, see [`Service::end_eartip_fit_test`].
+    EartipFitTestEnd,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 3] = [ActionId::TakeAudio, ActionId::EartipSealTest, ActionId::EartipSealTestEnd];
+    pub const ALL: [ActionId; 4] = [
+        ActionId::TakeAudio,
+        ActionId::TakeAudioEnd,
+        ActionId::EartipFitTest,
+        ActionId::EartipFitTestEnd,
+    ];
 
-    /// Actions supported by the given model. The eartip seal test is only
+    /// Actions supported by the given model. The eartip fit test is only
     /// known to be supported by the Pixel Buds Pro 2.
     pub fn supported(model: Model) -> &'static [ActionId] {
         match model {
             Model::PixelBudsPro2 => &Self::ALL,
-            Model::PixelBudsPro | Model::Unknown(_) => &[ActionId::TakeAudio],
+            Model::PixelBudsPro | Model::Unknown(_) => &[ActionId::TakeAudio, ActionId::TakeAudioEnd],
         }
     }
 
@@ -59,8 +68,9 @@ impl ActionId {
     pub fn name(&self) -> &'static str {
         match self {
             Self::TakeAudio => "take-audio",
-            Self::EartipSealTest => "eartip-seal-test",
-            Self::EartipSealTestEnd => "eartip-seal-test-end",
+            Self::TakeAudioEnd => "take-audio-end",
+            Self::EartipFitTest => "eartip-fit-test",
+            Self::EartipFitTestEnd => "eartip-fit-test-end",
         }
     }
 
@@ -68,8 +78,9 @@ impl ActionId {
     pub fn label(&self) -> &'static str {
         match self {
             Self::TakeAudio => "Switch audio to this device",
-            Self::EartipSealTest => "Eartip fit test",
-            Self::EartipSealTestEnd => "End eartip fit test",
+            Self::TakeAudioEnd => "Allow switching audio again",
+            Self::EartipFitTest => "Eartip fit test",
+            Self::EartipFitTestEnd => "End eartip fit test",
         }
     }
 
@@ -80,11 +91,14 @@ impl ActionId {
             Self::TakeAudio => {
                 "Switch audio to this device if another connected device is playing. The other device may pause its playback, and can take over again later on."
             },
-            Self::EartipSealTest => {
+            Self::TakeAudioEnd => {
+                "Allow the buds to switch audio to other connected devices again after switching to this one has not completed, e.g. because the connection has been lost."
+            },
+            Self::EartipFitTest => {
                 "Check the seal of the eartips, which takes up to 40 seconds. Put in both buds, make sure that they are the current audio output, set the volume to around 50%, pause any other audio, and stay still in a quiet environment while the test is running. This plays a bass-heavy sound for the duration of the test. If no sound is played, play steady music with a lot of bass instead."
             },
-            Self::EartipSealTestEnd => {
-                "Switch the buds back to their normal mode after an eartip seal test that has not completed, e.g. because the connection has been lost."
+            Self::EartipFitTestEnd => {
+                "Switch the buds back to their normal mode after an eartip fit test that has not completed, e.g. because the connection has been lost."
             },
         }
     }
@@ -92,8 +106,8 @@ impl ActionId {
     /// Group this action belongs to.
     pub fn group(&self) -> Group {
         match self {
-            Self::TakeAudio => Group::Source,
-            Self::EartipSealTest | Self::EartipSealTestEnd => Group::Wearing,
+            Self::TakeAudio | Self::TakeAudioEnd => Group::Source,
+            Self::EartipFitTest | Self::EartipFitTestEnd => Group::Wearing,
         }
     }
 
@@ -101,8 +115,9 @@ impl ActionId {
     /// completed, e.g. because the connection has been lost.
     pub fn recovery(&self) -> Option<ActionId> {
         match self {
-            Self::EartipSealTest => Some(Self::EartipSealTestEnd),
-            Self::TakeAudio | Self::EartipSealTestEnd => None,
+            Self::EartipFitTest => Some(Self::EartipFitTestEnd),
+            Self::TakeAudio => Some(Self::TakeAudioEnd),
+            Self::TakeAudioEnd | Self::EartipFitTestEnd => None,
         }
     }
 }
@@ -205,9 +220,9 @@ impl std::str::FromStr for MonitorId {
 }
 
 
-/// Verdict of the eartip seal test for a bud.
+/// Verdict of the eartip fit test for a bud.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SealVerdict {
+pub enum FitVerdict {
     Good,
     NeedsAdjustment,
     TooNoisy,
@@ -219,13 +234,13 @@ pub enum SealVerdict {
     NoResult,
 }
 
-impl SealVerdict {
-    pub const ALL: [SealVerdict; 5] = [
-        SealVerdict::Good,
-        SealVerdict::NeedsAdjustment,
-        SealVerdict::TooNoisy,
-        SealVerdict::Invalid,
-        SealVerdict::NoResult,
+impl FitVerdict {
+    pub const ALL: [FitVerdict; 5] = [
+        FitVerdict::Good,
+        FitVerdict::NeedsAdjustment,
+        FitVerdict::TooNoisy,
+        FitVerdict::Invalid,
+        FitVerdict::NoResult,
     ];
 
     /// Name of this verdict, in kebab case.
@@ -253,7 +268,7 @@ impl SealVerdict {
     /// What to do about this verdict.
     pub fn description(&self) -> &'static str {
         match self {
-            Self::Good => "The eartip seals well.",
+            Self::Good => "The eartip fits well.",
             Self::NeedsAdjustment => "Try reseating the bud or a different eartip.",
             Self::TooNoisy => "Try reseating the bud or a quieter environment, and run the test again.",
             Self::Invalid => "Run the test again.",
@@ -262,17 +277,17 @@ impl SealVerdict {
     }
 }
 
-impl fmt::Display for SealVerdict {
+impl fmt::Display for FitVerdict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.name())
     }
 }
 
 
-/// Result of the eartip seal test for a bud.
+/// Result of the eartip fit test for a bud.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BudSeal {
-    pub verdict: SealVerdict,
+pub struct BudFit {
+    pub verdict: FitVerdict,
 
     /// Fit score, good if above 80 and at most 200.
     pub fit: Option<f32>,
@@ -281,7 +296,7 @@ pub struct BudSeal {
     pub noise: Option<f32>,
 }
 
-impl BudSeal {
+impl BudFit {
     /// Default values used by the official app for the Pixel Buds Pro 2.
     const FIT_MIN: f32 = 80.0;
     const FIT_MAX: f32 = 200.0;
@@ -290,19 +305,19 @@ impl BudSeal {
 
     fn from_result(result: Option<&EartipFitTestResult>) -> Self {
         let Some(result) = result else {
-            return Self { verdict: SealVerdict::NoResult, fit: None, noise: None };
+            return Self { verdict: FitVerdict::NoResult, fit: None, noise: None };
         };
 
         let (fit, noise) = (result.fit_score, result.noise_score);
 
         let verdict = if fit >= Self::INVALID || noise >= Self::INVALID {
-            SealVerdict::Invalid
+            FitVerdict::Invalid
         } else if noise > Self::NOISE_MAX {
-            SealVerdict::TooNoisy
+            FitVerdict::TooNoisy
         } else if fit > Self::FIT_MIN && fit <= Self::FIT_MAX {
-            SealVerdict::Good
+            FitVerdict::Good
         } else {
-            SealVerdict::NeedsAdjustment
+            FitVerdict::NeedsAdjustment
         };
 
         Self { verdict, fit: Some(fit), noise: Some(noise) }
@@ -310,11 +325,11 @@ impl BudSeal {
 }
 
 
-/// Result of the eartip seal test, see [`Service::test_eartip_seal`].
+/// Result of the eartip fit test, see [`Service::test_eartip_fit`].
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SealTest {
-    pub left: BudSeal,
-    pub right: BudSeal,
+pub struct FitTest {
+    pub left: BudFit,
+    pub right: BudFit,
 }
 
 
@@ -390,6 +405,10 @@ impl Service {
     /// Switch audio to this device, if another connected device is playing.
     /// The other device may pause its playback. This does not prevent it
     /// from taking over again later on.
+    ///
+    /// The buds do not switch to other devices in the meantime. If they cannot
+    /// be told to allow that again, this fails with the error of that, see
+    /// [`Service::end_take_audio`].
     pub async fn take_audio(&self, stop: CancellationToken) -> Result<(), Error> {
         const SWITCH_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -399,7 +418,7 @@ impl Service {
             let mut status = self.subscribe_to_quiet_mode_status()?;
 
             // This also switches audio to this device.
-            service.clone().set_switching_allowed(false).await?;
+            service.set_switching_allowed(false).await?;
 
             while let Some(event) = status.next().await {
                 if !event?.quiet {
@@ -415,17 +434,21 @@ impl Service {
             _ = stop.cancelled() => Err(Error::Cancelled),
         };
 
-        // Always allow switching again, but prefer reporting any previous
-        // error.
-        let reset = tokio::time::timeout(END_TIMEOUT, service.set_switching_allowed(true)).await
-            .map_err(|_| Error::NoResponse)
-            .and_then(|res| res.map_err(Error::from));
+        // Any other error means that the buds are back to normal.
+        self.clone().with_timeout(END_TIMEOUT).end_take_audio().await?;
+        result
+    }
 
-        result.and(reset)
+    /// Allow the buds to switch audio to other devices again after
+    /// [`Service::take_audio`] has not completed, e.g. because the connection
+    /// has been lost.
+    pub async fn end_take_audio(&self) -> Result<(), Error> {
+        let mut service = MultipointService::new(self.handle().clone(), self.channel());
+        self.call(service.set_switching_allowed(true)).await
     }
 
     /// Test the seal of the eartips of both buds, which takes up to 40
-    /// seconds. See [`ActionId::EartipSealTest`] for what the user needs to
+    /// seconds. See [`ActionId::EartipFitTest`] for what the user needs to
     /// do.
     ///
     /// If `play_sound` is set, plays a bass-heavy sound on the default audio
@@ -433,9 +456,10 @@ impl Service {
     /// feature. If that fails, the test runs anyway and relies on other
     /// audio being played.
     ///
-    /// If the test does not complete, e.g. because the connection has been
-    /// lost, the buds may stay in test mode, see [`Service::end_eartip_seal_test`].
-    pub async fn test_eartip_seal(&self, play_sound: bool, stop: CancellationToken) -> Result<SealTest, Error> {
+    /// If the buds cannot be told to end the test, e.g. because the connection
+    /// has been lost, this fails with the error of that, and they may stay in
+    /// test mode, see [`Service::end_eartip_fit_test`].
+    pub async fn test_eartip_fit(&self, play_sound: bool, stop: CancellationToken) -> Result<FitTest, Error> {
         const MODE_DELAY: Duration = Duration::from_millis(1600);
 
         let handle = self.handle().clone();
@@ -481,22 +505,22 @@ impl Service {
             let _ = tokio::time::timeout(END_TIMEOUT, right.end_test()).await;
         }
 
-        let end = self.clone().with_timeout(END_TIMEOUT).set_test_mode(false).await;
+        // Any other error means that the buds are back to normal.
+        self.clone().with_timeout(END_TIMEOUT).end_eartip_fit_test().await?;
         let (left, right) = result?;
-        end?;
 
-        let seal = |result: Result<EartipFitTestResult, Error>| {
+        let fit = |result: Result<EartipFitTestResult, Error>| {
             let result = result.inspect_err(|err| tracing::debug!("eartip test of a bud failed: {err}")).ok();
-            BudSeal::from_result(result.as_ref())
+            BudFit::from_result(result.as_ref())
         };
 
-        Ok(SealTest { left: seal(left), right: seal(right) })
+        Ok(FitTest { left: fit(left), right: fit(right) })
     }
 
-    /// Switch the buds back to their normal operating mode after an eartip
-    /// seal test that has not completed, e.g. because the connection has been
-    /// lost.
-    pub async fn end_eartip_seal_test(&self) -> Result<(), Error> {
+    /// Switch the buds back to their normal operating mode after
+    /// [`Service::test_eartip_fit`] has not completed, e.g. because the
+    /// connection has been lost.
+    pub async fn end_eartip_fit_test(&self) -> Result<(), Error> {
         self.set_test_mode(false).await
     }
 
@@ -733,6 +757,67 @@ where
 mod test {
     use super::*;
 
+    use crate::fake::Buds;
+
+    /// Stop an action after a second. If `silent`, the buds do not respond any
+    /// more before that.
+    async fn stop_after(buds: &Buds, stop: &CancellationToken, silent: bool) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        *buds.silent.lock().unwrap() = silent;
+        stop.cancel();
+    }
+
+    /// Only claims to be stopped if the buds are back to normal.
+    #[tokio::test(start_paused = true)]
+    async fn test_stop_fit_test() {
+        let (service, buds) = Buds::connect();
+        let test_mode = || *buds.test_mode.lock().unwrap();
+
+        let stop = CancellationToken::new();
+        let (result, ()) = tokio::join!(service.test_eartip_fit(false, stop.clone()), stop_after(&buds, &stop, false));
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert!(!test_mode());
+
+        let stop = CancellationToken::new();
+        let (result, ()) = tokio::join!(service.test_eartip_fit(false, stop.clone()), stop_after(&buds, &stop, true));
+        assert!(matches!(result, Err(Error::NoResponse)));
+        assert!(test_mode());
+
+        *buds.silent.lock().unwrap() = false;
+        service.end_eartip_fit_test().await.unwrap();
+        assert!(!test_mode());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_stop_take_audio() {
+        let (service, buds) = Buds::connect();
+        let allowed = || *buds.switching_allowed.lock().unwrap();
+
+        let stop = CancellationToken::new();
+        let (result, ()) = tokio::join!(service.take_audio(stop.clone()), stop_after(&buds, &stop, false));
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert!(allowed());
+
+        let stop = CancellationToken::new();
+        let (result, ()) = tokio::join!(service.take_audio(stop.clone()), stop_after(&buds, &stop, true));
+        assert!(matches!(result, Err(Error::NoResponse)));
+        assert!(!allowed());
+
+        *buds.silent.lock().unwrap() = false;
+        service.end_take_audio().await.unwrap();
+        assert!(allowed());
+    }
+
+    /// Everything that changes the buds can be restored.
+    #[test]
+    fn test_recovery() {
+        for model in [Model::PixelBudsPro, Model::PixelBudsPro2] {
+            for id in ActionId::supported(model) {
+                assert!(id.recovery().is_none_or(|id| ActionId::supported(model).contains(&id)));
+            }
+        }
+    }
+
     #[test]
     fn test_names() {
         for id in ActionId::ALL {
@@ -744,15 +829,15 @@ mod test {
     }
 
     #[test]
-    fn test_seal_verdict() {
+    fn test_fit_verdict() {
         let result = |fit, noise| EartipFitTestResult { fit_score: fit, noise_score: noise };
-        let verdict = |fit, noise| BudSeal::from_result(Some(&result(fit, noise))).verdict;
+        let verdict = |fit, noise| BudFit::from_result(Some(&result(fit, noise))).verdict;
 
-        assert_eq!(verdict(120.0, 10.0), SealVerdict::Good);
-        assert_eq!(verdict(60.0, 10.0), SealVerdict::NeedsAdjustment);
-        assert_eq!(verdict(120.0, 50.0), SealVerdict::TooNoisy);
-        assert_eq!(verdict(255.0, 10.0), SealVerdict::Invalid);
-        assert_eq!(BudSeal::from_result(None).verdict, SealVerdict::NoResult);
+        assert_eq!(verdict(120.0, 10.0), FitVerdict::Good);
+        assert_eq!(verdict(60.0, 10.0), FitVerdict::NeedsAdjustment);
+        assert_eq!(verdict(120.0, 50.0), FitVerdict::TooNoisy);
+        assert_eq!(verdict(255.0, 10.0), FitVerdict::Invalid);
+        assert_eq!(BudFit::from_result(None).verdict, FitVerdict::NoResult);
     }
 
     #[test]

@@ -1,13 +1,17 @@
 //! Last known state of a device, kept up to date while connected.
 //!
 //! A [`Store`] holds a [`Snapshot`] of the device: the state of each property,
-//! the battery levels, and whether it is connected. [`Store::sync`] reads the
+//! the battery levels, and whether these are up to date. [`Store::sync`] reads the
 //! current values and applies the changes the device reports until the
 //! connection is lost. The values are kept after that.
 //!
 //! [`Store::watch`] notifies about any change of the snapshot, e.g. to update
 //! a user interface. This includes whether settings can be changed or are
 //! relevant right now, as this may depend on other values.
+//!
+//! Settings are changed via [`Store::set`], which can be called as often as the
+//! user moves a control: only the latest value is sent if the device is still
+//! busy, and the snapshot contains it until it has been applied.
 //!
 //! Devices do not report all changes, e.g. of settings changed via another
 //! connected app. [`Store::refresh`] reads all values again, e.g. when a user
@@ -16,40 +20,64 @@
 //! [`ManagedDevice`](crate::manager::ManagedDevice) does all of this for the
 //! devices of a [`Manager`](crate::Manager).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::{FutureExt, StreamExt};
-use tokio::sync::watch;
+use tokio::sync::{watch, OwnedMutexGuard};
 
+use crate::action::{ActionInfo, ActionStatus, MonitorInfo};
 use crate::change::Change;
 use crate::description::Description;
-use crate::device::Device;
+use crate::device::{accepting, previewable, Device};
 use crate::info::{Battery, Info};
-use crate::property::{PropertyInfo, PropertyState};
+use crate::property::{PropertyInfo, PropertyStatus};
+use crate::task::complete;
 use crate::value::Value;
-use crate::{Error, PropertyId};
+use crate::{ActionId, Error, MonitorId, PropertyId};
 
 
 /// State of a device at one point in time, see [`Store::watch`].
+///
+/// Serialized without the description, which has to be serialized separately.
+/// Its [`Self::description`] stays the same allocation for as long as it does
+/// not change, so compare it with [`Arc::ptr_eq`].
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     description: Arc<Description>,
 
     /// States of the properties, in the order of the description.
-    properties: Vec<PropertyState>,
+    properties: Vec<PropertyStatus>,
+
+    /// Same for the actions and monitors.
+    actions: Vec<ActionStatus>,
+    monitors: Vec<ActionStatus>,
 
     battery: Option<Battery>,
-    connected: bool,
+    current: bool,
 }
 
 impl Snapshot {
     /// Nothing is known yet.
     fn new(description: Arc<Description>) -> Self {
         let properties = description.properties.iter()
-            .map(|_| PropertyState { value: None, blocked: None, relevant: true })
+            .map(|property| PropertyStatus {
+                value: None,
+                pending: None,
+                blocked: None,
+                previewable: property.access.preview,
+                relevant: true,
+            })
             .collect();
 
-        Self { description, properties, battery: None, connected: false }
+        Self {
+            properties,
+            actions: vec![ActionStatus::new(true); description.actions.len()],
+            monitors: vec![ActionStatus::new(true); description.monitors.len()],
+            battery: None,
+            current: false,
+            description,
+        }
     }
 
     /// The description of the device.
@@ -59,18 +87,39 @@ impl Snapshot {
 
     /// All properties with their current states, in the order of the
     /// description.
-    pub fn properties(&self) -> impl Iterator<Item = (&PropertyInfo, &PropertyState)> {
+    pub fn properties(&self) -> impl Iterator<Item = (&PropertyInfo, &PropertyStatus)> {
         self.description.properties.iter().zip(&self.properties)
     }
 
     /// Current state of a property, if the device has it.
-    pub fn property(&self, id: &PropertyId) -> Option<&PropertyState> {
+    pub fn property(&self, id: &PropertyId) -> Option<&PropertyStatus> {
         Some(&self.properties[index(&self.description, id)?])
     }
 
-    /// Last known value of a property, see [`PropertyState::value`].
+    /// Last known value of a property, see [`PropertyStatus::value`].
     pub fn value(&self, id: &PropertyId) -> Option<&Value> {
         self.property(id)?.value.as_ref()
+    }
+
+    /// All actions with their current status, in the order of the description.
+    pub fn actions(&self) -> impl Iterator<Item = (&ActionInfo, &ActionStatus)> {
+        self.description.actions.iter().zip(&self.actions)
+    }
+
+    /// Current status of an action, if the device has it.
+    pub fn action(&self, id: &ActionId) -> Option<&ActionStatus> {
+        self.actions().find(|(action, _)| action.id == *id).map(|(_, status)| status)
+    }
+
+    /// All monitors with their current status, in the order of the
+    /// description.
+    pub fn monitors(&self) -> impl Iterator<Item = (&MonitorInfo, &ActionStatus)> {
+        self.description.monitors.iter().zip(&self.monitors)
+    }
+
+    /// Current status of a monitor, if the device has it.
+    pub fn monitor(&self, id: &MonitorId) -> Option<&ActionStatus> {
+        self.monitors().find(|(monitor, _)| monitor.id == *id).map(|(_, status)| status)
     }
 
     /// Last known battery levels. `None` if the device does not have any.
@@ -80,41 +129,96 @@ impl Snapshot {
 
     /// Whether this is up to date: the current values have been read, and
     /// changes reported by the device are applied. Otherwise, these are the
-    /// last known values.
-    pub fn is_connected(&self) -> bool {
-        self.connected
+    /// last known values. For a device of the [`Manager`](crate::Manager), this
+    /// is the same as [`ConnectionState::is_ready`](crate::ConnectionState::is_ready).
+    pub fn is_current(&self) -> bool {
+        self.current
     }
 
-    /// Whether something else in the description, e.g. an action, is of any
-    /// use right now, see [`Info::relevant_when`]. For properties, see
-    /// [`PropertyState::relevant`].
-    pub fn is_relevant(&self, info: &Info) -> bool {
-        info.is_relevant(&|id| self.value(id).cloned(), self.battery())
+    /// Why a value cannot be previewed right now. `None` if it can be.
+    fn preview_blocked(&self, property: &PropertyInfo) -> Option<String> {
+        property.preview_blocked_by(&|id| self.value(id).cloned(), self.battery()).map(Into::into)
     }
 
     /// Update what depends on the values and battery levels.
     fn update_conditions(&mut self) {
-        let conditions: Vec<_> = self.description.properties.iter()
-            .map(|property| {
-                let blocked = property.blocked_by(&|id| self.value(id).cloned(), self.battery());
-                (blocked.map(Into::into), self.is_relevant(&property.info))
-            })
+        let description = self.description.clone();
+        let current = |id: &PropertyId| self.value(id).cloned();
+        let is_relevant = |info: &Info| info.is_relevant(&current, self.battery());
+
+        let conditions: Vec<_> = description.properties.iter()
+            .map(|property| (
+                property.blocked_by(&current, self.battery()).map(Into::into),
+                property.access.preview && self.preview_blocked(property).is_none(),
+                is_relevant(&property.info),
+            ))
             .collect();
 
-        for (state, (blocked, relevant)) in self.properties.iter_mut().zip(conditions) {
-            state.blocked = blocked;
-            state.relevant = relevant;
+        let actions = description.actions.iter().map(|a| ActionStatus::new(is_relevant(&a.info))).collect();
+        let monitors = description.monitors.iter().map(|m| ActionStatus::new(is_relevant(&m.info))).collect();
+
+        for (status, (blocked, previewable, relevant)) in self.properties.iter_mut().zip(conditions) {
+            status.blocked = blocked;
+            status.previewable = previewable;
+            status.relevant = relevant;
         }
+
+        self.actions = actions;
+        self.monitors = monitors;
     }
 
     /// Whether anything differs from another snapshot of the same store.
     fn differs(&self, other: &Self) -> bool {
-        self.properties != other.properties || self.battery != other.battery || self.connected != other.connected
+        self.properties != other.properties
+            || self.actions != other.actions
+            || self.monitors != other.monitors
+            || self.battery != other.battery
+            || self.current != other.current
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for Snapshot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        struct Item<'a, I, S> {
+            id: &'a I,
+            #[serde(flatten)]
+            status: &'a S,
+        }
+
+        #[derive(serde::Serialize)]
+        struct Form<'a> {
+            current: bool,
+            properties: Vec<Item<'a, PropertyId, PropertyStatus>>,
+            actions: Vec<Item<'a, ActionId, ActionStatus>>,
+            monitors: Vec<Item<'a, MonitorId, ActionStatus>>,
+            battery: Option<&'a Battery>,
+        }
+
+        Form {
+            current: self.current,
+            properties: self.properties().map(|(property, status)| Item { id: &property.id, status }).collect(),
+            actions: self.actions().map(|(action, status)| Item { id: &action.id, status }).collect(),
+            monitors: self.monitors().map(|(monitor, status)| Item { id: &monitor.id, status }).collect(),
+            battery: self.battery(),
+        }.serialize(serializer)
     }
 }
 
 fn index(description: &Description, id: &PropertyId) -> Option<usize> {
     description.properties.iter().position(|p| p.id == *id)
+}
+
+/// Indices of the properties that change along with the given one, or the other
+/// way around.
+fn related(description: &Description, index: usize) -> impl Iterator<Item = usize> {
+    let property = &description.properties[index];
+
+    description.properties.iter()
+        .enumerate()
+        .filter(move |(_, other)| property.affects.contains(&other.id) || other.affects.contains(&property.id))
+        .map(|(index, _)| index)
 }
 
 
@@ -130,11 +234,17 @@ struct Inner {
     snapshot: watch::Sender<Snapshot>,
 
     /// Locked while updating the snapshot.
-    versions: Mutex<Versions>,
+    tracking: Mutex<Tracking>,
 
-    /// For each property, held while changing it, so that this is done one at
-    /// a time.
-    setting: Vec<Arc<tokio::sync::Mutex<()>>>,
+    /// For each property, in the order of the description.
+    turns: Vec<Turns>,
+
+    /// Held while refreshing, with the number of the last refresh that has
+    /// completed.
+    refreshed: tokio::sync::Mutex<u64>,
+
+    /// Number of the last refresh that has been started.
+    refreshes: AtomicU64,
 
     /// Called with each new snapshot, before anything else can change it.
     listener: Option<Listener>,
@@ -142,18 +252,47 @@ struct Inner {
 
 pub(crate) type Listener = Box<dyn Fn(&Snapshot) + Send + Sync>;
 
-/// Counts how often each value has been set or reported, to notice when a
-/// value that is being read is outdated.
-#[derive(Clone)]
-struct Versions {
-    properties: Vec<u64>,
-    battery: u64,
+/// Makes sure that a property is only changed or previewed one at a time, and
+/// that those still waiting are discarded once there is a newer one.
+#[derive(Default)]
+struct Turns {
+    /// Held while changing or previewing the property. Fair, so this keeps the
+    /// order.
+    lock: Arc<tokio::sync::Mutex<()>>,
+
+    /// Number of the last change.
+    last_change: watch::Sender<u64>,
+
+    /// Number of the last change or preview.
+    last: watch::Sender<u64>,
+}
+
+/// What is needed to update the snapshot correctly while several things are
+/// going on at the same time.
+struct Tracking {
+    /// Increased with everything that updates values, to tell the order.
+    clock: u64,
+
+    /// For each value, when it was up to date: when it has been set or
+    /// reported, or when reading it has been started. Anything read before
+    /// that is outdated.
+    times: Vec<u64>,
+    battery_time: u64,
+
+    /// For each property, the changes that have not completed yet, with their
+    /// numbers. The last one is shown as pending.
+    changes: Vec<Vec<(u64, Value)>>,
 
     /// The device this is currently synced with.
     device: Option<Device>,
 }
 
-impl Versions {
+impl Tracking {
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
     /// Whether this is synced with another connection than the one of the
     /// device by now, so that anything from the latter is outdated.
     fn is_replaced(&self, device: &Device) -> bool {
@@ -178,11 +317,21 @@ impl Store {
     fn create(description: Arc<Description>, listener: Option<Listener>) -> Self {
         let count = description.properties.len();
 
+        let tracking = Tracking {
+            clock: 0,
+            times: vec![0; count],
+            battery_time: 0,
+            changes: vec![Vec::new(); count],
+            device: None,
+        };
+
         let inner = Inner {
             snapshot: watch::Sender::new(Snapshot::new(description.clone())),
             description,
-            versions: Mutex::new(Versions { properties: vec![0; count], battery: 0, device: None }),
-            setting: (0..count).map(|_| Default::default()).collect(),
+            tracking: Mutex::new(tracking),
+            turns: (0..count).map(|_| Default::default()).collect(),
+            refreshed: Default::default(),
+            refreshes: Default::default(),
             listener,
         };
 
@@ -235,12 +384,12 @@ impl Store {
 
     async fn sync_inner(&self, device: &Device) -> Result<(), Error> {
         {
-            let mut versions = self.lock();
-            versions.device = Some(device.clone());
+            let mut tracking = self.lock();
+            tracking.device = Some(device.clone());
 
             // These are only reported when they change, which may have happened
             // since the last connection.
-            self.modify(&mut versions, |snapshot| {
+            self.modify(&mut tracking, |snapshot| {
                 for (property, state) in self.inner.description.properties.iter().zip(&mut snapshot.properties) {
                     if !property.access.read {
                         state.value = None;
@@ -258,7 +407,7 @@ impl Store {
         };
 
         // Apply changes while reading the values, as this may take a while.
-        let mut refresh = Some(self.refresh(device).boxed());
+        let mut refresh = Some(self.read_all(device).boxed());
         let mut missed = false;
 
         loop {
@@ -285,7 +434,7 @@ impl Store {
                     refresh = None;
 
                     if !missed {
-                        self.modify(&mut self.lock(), |snapshot| snapshot.connected = true);
+                        self.modify(&mut self.lock(), |snapshot| snapshot.current = true);
                     }
                 },
             }
@@ -293,7 +442,7 @@ impl Store {
             // Not while still reading, as this may have been before the change.
             if missed && refresh.is_none() {
                 missed = false;
-                refresh = Some(self.refresh(device).boxed());
+                refresh = Some(self.read_all(device).boxed());
             }
         }
     }
@@ -306,8 +455,33 @@ impl Store {
     /// send any of them. It should be connected again in both cases.
     ///
     /// Reads many values, so only do this when they are of interest, e.g.
-    /// when a user interface is opened. Settings can be changed meanwhile.
+    /// when a user interface is opened. Settings can be changed meanwhile. If
+    /// this is called repeatedly while values are being read, they are only
+    /// read once more after that. Completes in the background if the future is
+    /// dropped. Has to be called from a Tokio runtime.
     pub async fn refresh(&self, device: &Device) -> Result<(), Error> {
+        let (store, device) = (self.clone(), device.clone());
+        complete(async move { store.refresh_once(&device).await }).await
+    }
+
+    async fn refresh_once(&self, device: &Device) -> Result<(), Error> {
+        let called = self.inner.refreshes.load(Ordering::Relaxed);
+        let mut refreshed = self.inner.refreshed.lock().await;
+
+        // Another one has been started and completed while waiting.
+        if *refreshed > called {
+            return Ok(());
+        }
+
+        let number = self.inner.refreshes.fetch_add(1, Ordering::Relaxed) + 1;
+        self.read_all(device).await?;
+        *refreshed = number;
+
+        Ok(())
+    }
+
+    /// Read all values and the battery levels.
+    async fn read_all(&self, device: &Device) -> Result<(), Error> {
         let all: Vec<_> = self.inner.description.properties.iter()
             .filter(|p| p.access.read)
             .map(|p| p.id.clone())
@@ -320,42 +494,98 @@ impl Store {
     /// Change a setting, see [`Device::set`], and update its value in the
     /// store, and the ones of properties that may change along with it, see
     /// [`PropertyInfo::affects`]. Whether it can be changed right now is
-    /// checked against the values in the store, see [`PropertyState::blocked`].
+    /// checked against the values in the store, see [`PropertyStatus::blocked`].
     ///
-    /// Changes of the same setting are made one after the other. Dropping the
-    /// future while waiting for an earlier one discards the change. After
-    /// that, the change is completed in the background, so that the store
-    /// matches the device. Has to be called from a Tokio runtime.
+    /// The value is shown as [`PropertyStatus::pending`] until this completes.
+    ///
+    /// Changes of the same setting are made one after the other. If there is a
+    /// newer one while waiting for an earlier one, only the newer one is made,
+    /// and this fails with [`Error::Cancelled`]. So this can be called for each
+    /// step of a control. Also discards previews that are still waiting, of this
+    /// setting and of those that change along with it.
+    ///
+    /// Dropping the future while waiting discards the change. After that, it is
+    /// completed in the background, so that the store matches the device. Has
+    /// to be called from a Tokio runtime.
     pub async fn set(&self, device: &Device, id: &PropertyId, value: Value) -> Result<(), Error> {
-        let index = index(&self.inner.description, id).ok_or_else(|| Error::UnknownProperty(id.clone()))?;
-        let guard = self.inner.setting[index].clone().lock_owned().await;
+        let index = self.writable(id, &value)?;
+        let turns = &self.inner.turns[index];
 
-        let blocked = self.inner.snapshot.borrow().properties[index].blocked.clone();
-        if let Some(reason) = blocked {
-            return Err(Error::Blocked { id: id.clone(), reason });
-        }
+        let change = Pending::new(self, index, value.clone());
+        let turn = turns.wait(&turns.last_change, change.number).await?;
 
-        let task = tokio::spawn({
-            let (store, device, id) = (self.clone(), device.clone(), id.clone());
+        // This may have changed while waiting.
+        self.writable(id, &value)?;
 
-            async move {
-                let (result, outdated) = store.apply_setting(&device, &id, value).await;
-                drop(guard);
+        let (store, device, id) = (self.clone(), device.clone(), id.clone());
+        complete(async move {
+            let (result, outdated) = store.apply_setting(&device, &id, &change, value).await;
+            drop(turn);
 
-                // The result is known already, so only log errors.
-                if !outdated.is_empty() && let Err(err) = store.read(&device, &outdated).await {
-                    tracing::debug!("failed to read properties after changing {id}: {err}");
-                }
-
-                result
+            // The result is known already, so only log errors.
+            if !outdated.is_empty() && let Err(err) = store.read(&device, &outdated).await {
+                tracing::debug!("failed to read properties after changing {id}: {err}");
             }
-        });
 
-        task.await.unwrap_or_else(|err| match err.try_into_panic() {
-            Ok(panic) => std::panic::resume_unwind(panic),
-            // The runtime is shutting down.
-            Err(_) => Err(Error::Cancelled),
-        })
+            // Shown until its actual value is known.
+            drop(change);
+            result
+        }).await
+    }
+
+    /// Apply a value without storing it, e.g. while the user moves a slider,
+    /// see [`Device::preview`]. Does not change the snapshot. Fails with
+    /// [`Error::Blocked`] if this is not possible right now, see
+    /// [`PropertyStatus::previewable`].
+    ///
+    /// Can be called for each step of a slider: only the latest value is
+    /// applied after the current one, and the others fail with
+    /// [`Error::Cancelled`]. Same for previews that are still waiting when
+    /// calling [`Self::set`], so that they do not replace that value. Has to be
+    /// called from a Tokio runtime.
+    pub async fn preview(&self, device: &Device, id: &PropertyId, value: Value) -> Result<(), Error> {
+        let index = self.previewable(id, &value)?;
+        let turns = &self.inner.turns[index];
+
+        let number = turns.next();
+        let turn = turns.wait(&turns.last, number).await?;
+
+        // This may have changed while waiting.
+        self.previewable(id, &value)?;
+
+        let (device, id) = (device.clone(), id.clone());
+        complete(async move {
+            let result = device.preview_unblocked(&id, value).await;
+            drop(turn);
+            result
+        }).await
+    }
+
+    /// The index of a setting, if it can be changed to the given value right
+    /// now.
+    fn writable(&self, id: &PropertyId, value: &Value) -> Result<usize, Error> {
+        accepting(&self.inner.description, id, value)?;
+
+        let index = self.index(id)?;
+
+        match self.inner.snapshot.borrow().properties[index].blocked.clone() {
+            Some(reason) => Err(Error::Blocked { id: id.clone(), reason }),
+            None => Ok(index),
+        }
+    }
+
+    /// The index of a setting, if the given value can be previewed right now.
+    fn previewable(&self, id: &PropertyId, value: &Value) -> Result<usize, Error> {
+        let property = previewable(&self.inner.description, id, value)?;
+
+        match self.inner.snapshot.borrow().preview_blocked(property) {
+            Some(reason) => Err(Error::Blocked { id: id.clone(), reason }),
+            None => self.index(id),
+        }
+    }
+
+    fn index(&self, id: &PropertyId) -> Result<usize, Error> {
+        index(&self.inner.description, id).ok_or_else(|| Error::UnknownProperty(id.clone()))
     }
 
     /// Change a setting on the device, and update its value if this succeeds.
@@ -364,26 +594,26 @@ impl Store {
         &self,
         device: &Device,
         id: &PropertyId,
+        change: &Pending,
         value: Value,
     ) -> (Result<(), Error>, Vec<PropertyId>) {
-        let Some(index) = index(&self.inner.description, id) else {
-            return (Err(Error::UnknownProperty(id.clone())), Vec::new());
-        };
-
-        let before = self.lock().properties[index];
+        let index = change.index;
+        let start = self.lock().tick();
         let result = device.set_unblocked(id, value.clone()).await;
 
-        let mut versions = self.lock();
+        let mut tracking = self.lock();
         let mut is_unknown = false;
 
         // Everything has been read again since.
-        if versions.is_replaced(device) {
+        if tracking.is_replaced(device) {
             return (result, Vec::new());
         }
 
         match &result {
-            Ok(()) if versions.properties[index] == before => {
-                self.update_value(&mut versions, index, Some(value));
+            Ok(()) if tracking.times[index] < start => {
+                // At once, so that the previous value is not shown in between.
+                change.remove(&mut tracking);
+                self.update_value(&mut tracking, index, Some(value));
             },
 
             // Changed in the meantime, e.g. via the controls of the device. We
@@ -406,45 +636,36 @@ impl Store {
 
         let properties = &self.inner.description.properties;
         let affects = &properties[index].affects;
-        let mut outdated = Vec::new();
 
-        for (property, version) in properties.iter().zip(&mut versions.properties) {
-            let is_outdated = affects.contains(&property.id) || (is_unknown && property.id == *id);
-
-            if property.access.read && is_outdated {
-                // What is being read right now may be from before the change.
-                *version += 1;
-                outdated.push(property.id.clone());
-            }
-        }
+        let outdated = properties.iter()
+            .filter(|p| p.access.read)
+            .filter(|p| affects.contains(&p.id) || (is_unknown && p.id == *id))
+            .map(|p| p.id.clone())
+            .collect();
 
         (result, outdated)
     }
 
     /// Read the given properties and update their values, except for those
-    /// that are set or reported in the meantime. Those that the device does
-    /// not send in time are kept, others that cannot be read are not known.
-    /// Only fails if the connection is lost, or if the device does not send
-    /// any of them in time.
+    /// that are set, reported, or read again in the meantime. Those that the
+    /// device does not send in time are kept, others that cannot be read are
+    /// not known. Only fails if the connection is lost, or if the device does
+    /// not send any of them in time.
     async fn read(&self, device: &Device, ids: &[PropertyId]) -> Result<(), Error> {
-        let before = self.lock().clone();
+        let start = self.lock().tick();
         let mut values = Vec::with_capacity(ids.len());
         let mut responded = ids.is_empty();
 
         for (id, value) in ids.iter().zip(device.get_many(ids).await?) {
-            let value = match value {
-                Ok(value) => Some(value),
-                Err(err) if err.is_connection_lost() => return Err(err),
-                Err(err) => {
-                    tracing::debug!("failed to read {id}: {err}");
+            if let Err(err) = &value {
+                tracing::debug!("failed to read {id}: {err}");
+            }
 
-                    if matches!(err, Error::NoResponse) {
-                        continue;
-                    }
-                    None
-                },
-            };
+            if matches!(value, Err(Error::NoResponse)) {
+                continue;
+            }
 
+            let value = Error::if_known(value)?;
             responded = true;
 
             if let Some(index) = index(&self.inner.description, id) {
@@ -456,14 +677,18 @@ impl Store {
             return Err(Error::NoResponse);
         }
 
-        let mut versions = self.lock();
-        if versions.is_replaced(device) {
+        let mut tracking = self.lock();
+        if tracking.is_replaced(device) {
             return Ok(());
         }
 
-        values.retain(|(index, _)| versions.properties[*index] == before.properties[*index]);
+        values.retain(|(index, _)| tracking.times[*index] < start);
 
-        self.modify(&mut versions, |snapshot| {
+        for (index, _) in &values {
+            tracking.times[*index] = start;
+        }
+
+        self.modify(&mut tracking, |snapshot| {
             for (index, value) in values {
                 snapshot.properties[index].value = value;
             }
@@ -475,13 +700,14 @@ impl Store {
     /// Read the battery levels, unless they are reported in the meantime. Only
     /// fails if the connection is lost.
     async fn read_battery(&self, device: &Device) -> Result<(), Error> {
-        let before = self.lock().battery;
+        let start = self.lock().tick();
 
         match device.battery().await {
             Ok(battery) => {
-                let mut versions = self.lock();
-                if versions.battery == before && !versions.is_replaced(device) {
-                    self.modify(&mut versions, |snapshot| snapshot.battery = Some(battery));
+                let mut tracking = self.lock();
+                if tracking.battery_time < start && !tracking.is_replaced(device) {
+                    tracking.battery_time = start;
+                    self.modify(&mut tracking, |snapshot| snapshot.battery = Some(battery));
                 }
             },
             Err(err) if err.is_connection_lost() => return Err(err),
@@ -499,33 +725,37 @@ impl Store {
         }
     }
 
-    fn update_value(&self, versions: &mut MutexGuard<'_, Versions>, index: usize, value: Option<Value>) {
+    fn update_value(&self, tracking: &mut MutexGuard<'_, Tracking>, index: usize, value: Option<Value>) {
         // Otherwise, we would never notice that it has been changed.
         let access = self.inner.description.properties[index].access;
         if !access.read && !access.notify {
             return;
         }
 
-        versions.properties[index] += 1;
-        self.modify(versions, |snapshot| snapshot.properties[index].value = value);
+        tracking.times[index] = tracking.tick();
+        self.modify(tracking, |snapshot| snapshot.properties[index].value = value);
     }
 
     /// Update battery levels that have been reported.
     fn update_battery(&self, battery: Battery) {
-        let mut versions = self.lock();
-        versions.battery += 1;
-        self.modify(&mut versions, |snapshot| snapshot.battery = Some(battery));
+        let mut tracking = self.lock();
+        tracking.battery_time = tracking.tick();
+        self.modify(&mut tracking, |snapshot| snapshot.battery = Some(battery));
     }
 
-    fn lock(&self) -> MutexGuard<'_, Versions> {
-        self.inner.versions.lock().unwrap()
+    fn lock(&self) -> MutexGuard<'_, Tracking> {
+        self.inner.tracking.lock().unwrap()
     }
 
     /// Change the snapshot, and notify about it if this makes a difference.
-    /// Keeps the versions locked, so that the listener is called in order.
-    fn modify(&self, _versions: &mut MutexGuard<'_, Versions>, change: impl FnOnce(&mut Snapshot)) {
+    /// Stays locked, so that the listener is called in order.
+    fn modify(&self, tracking: &mut MutexGuard<'_, Tracking>, change: impl FnOnce(&mut Snapshot)) {
         let mut snapshot = self.snapshot();
         change(&mut snapshot);
+
+        for (state, changes) in snapshot.properties.iter_mut().zip(&tracking.changes) {
+            state.pending = changes.last().map(|(_, value)| value.clone());
+        }
         snapshot.update_conditions();
 
         if !snapshot.differs(&self.inner.snapshot.borrow()) {
@@ -539,14 +769,85 @@ impl Store {
     }
 }
 
-/// Marks the store as not connected on drop.
+impl Turns {
+    /// Number of the next preview, which replaces those still waiting.
+    fn next(&self) -> u64 {
+        let mut number = 0;
+        self.last.send_modify(|last| {
+            *last += 1;
+            number = *last;
+        });
+        number
+    }
+
+    /// Number of the next change, which replaces those still waiting, and
+    /// previews.
+    fn next_change(&self) -> u64 {
+        let number = self.next();
+        self.last_change.send_modify(|last| *last = number.max(*last));
+        number
+    }
+
+    /// Wait until earlier ones have completed. Fails if there is a newer one
+    /// than the given number until then.
+    async fn wait(&self, last: &watch::Sender<u64>, number: u64) -> Result<OwnedMutexGuard<()>, Error> {
+        let mut last = last.subscribe();
+
+        tokio::select! {
+            biased;
+            _ = last.wait_for(|last| *last > number) => Err(Error::Cancelled),
+            guard = self.lock.clone().lock_owned() => Ok(guard),
+        }
+    }
+}
+
+
+/// A change of a setting that has not completed yet. Shown in the snapshot
+/// until this is dropped.
+struct Pending {
+    store: Store,
+    index: usize,
+    number: u64,
+}
+
+impl Pending {
+    fn new(store: &Store, index: usize, value: Value) -> Self {
+        let mut tracking = store.lock();
+
+        // While locked, so that the numbers are in order.
+        let number = store.inner.turns[index].next_change();
+        for related in related(&store.inner.description, index) {
+            store.inner.turns[related].next();
+        }
+        tracking.changes[index].push((number, value));
+        store.modify(&mut tracking, |_| {});
+
+        Self { store: store.clone(), index, number }
+    }
+
+    /// Remove this from the changes shown in the next snapshot.
+    fn remove(&self, tracking: &mut Tracking) {
+        tracking.changes[self.index].retain(|(number, _)| *number != self.number);
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let mut tracking = self.store.lock();
+        self.remove(&mut tracking);
+        self.store.modify(&mut tracking, |_| {});
+    }
+}
+
+
+/// Marks the values as not up to date on drop.
 struct DisconnectGuard<'a>(&'a Store);
 
 impl Drop for DisconnectGuard<'_> {
     fn drop(&mut self) {
-        let mut versions = self.0.lock();
-        versions.device = None;
-        self.0.modify(&mut versions, |snapshot| snapshot.connected = false);
+        let mut tracking = self.0.lock();
+        tracking.device = None;
+        self.0.modify(&mut tracking, |snapshot| snapshot.current = false);
     }
 }
 
@@ -580,6 +881,13 @@ mod test {
         check::<Store>();
     }
 
+    const ACTION: ActionId = ActionId::from_static("action");
+    const MONITOR: MonitorId = MonitorId::from_static("monitor");
+
+    fn while_on(info: Info) -> Info {
+        info.relevant_when(Condition::is(PropertyId::from_static("on"), Value::Bool(true)))
+    }
+
     /// Device reporting the changes sent via `changes`.
     #[derive(Default)]
     struct Fake {
@@ -592,6 +900,11 @@ mod test {
         /// respond after that.
         set_delay: Mutex<Duration>,
         set_fails: Mutex<bool>,
+
+        /// All values that have been set or previewed, and number of times that
+        /// `copy` has been read.
+        sent: Mutex<Vec<(&'static str, Value)>>,
+        reads: Mutex<u32>,
 
         /// Whether the device does not respond when reading `copy` and the
         /// battery levels.
@@ -626,7 +939,7 @@ mod test {
                     property("copy", Access::STATE),
                     property("broken", Access::SETTING),
                     property("reported", Access { read: false, ..Access::STATE.notify(true) }),
-                    property("write-only", Access { read: false, ..Access::SETTING }),
+                    property("write-only", Access { read: false, ..Access::SETTING.preview(true) }),
                     PropertyInfo {
                         writable_when: Some(Requirement {
                             condition: Condition::is(PropertyId::from_static("on"), Value::Bool(true)),
@@ -643,14 +956,33 @@ mod test {
                     },
                     PropertyInfo::new(
                         PropertyId::from_static("detail"),
-                        Info::new("detail")
-                            .relevant_when(Condition::is(PropertyId::from_static("on"), Value::Bool(true))),
+                        while_on(Info::new("detail")),
                         ValueKind::Switch,
                         Access::STATE,
                     ),
+                    PropertyInfo {
+                        previewable_when: Some(Requirement {
+                            condition: Condition::is(PropertyId::from_static("on"), Value::Bool(true)),
+                            reason: "Not selected.".into(),
+                        }),
+                        affects: vec![PropertyId::from_static("on")],
+                        ..property("curve", Access { read: false, ..Access::SETTING.preview(true) })
+                    },
                 ],
-                actions: Vec::new(),
-                monitors: Vec::new(),
+                actions: vec![ActionInfo {
+                    id: ACTION,
+                    info: while_on(Info::new("Action")),
+                    params: Vec::new(),
+                    result: Vec::new(),
+                    duration: None,
+                    recovery: None,
+                }],
+                monitors: vec![MonitorInfo {
+                    id: MONITOR,
+                    info: Info::new("Monitor"),
+                    params: Vec::new(),
+                    fields: Vec::new(),
+                }],
                 details: Vec::new(),
                 groups: Vec::new(),
             };
@@ -661,6 +993,9 @@ mod test {
         fn get<'a>(&'a self, property: &'a PropertyInfo) -> BoxFuture<'a, Result<Value, Error>> {
             Box::pin(async move {
                 let value = Value::Bool(*self.on.lock().unwrap());
+                if property.id.as_str() == "copy" {
+                    *self.reads.lock().unwrap() += 1;
+                }
 
                 let delay = *self.delay.lock().unwrap();
                 tokio::time::sleep(delay).await;
@@ -677,6 +1012,7 @@ mod test {
         fn set<'a>(&'a self, _property: &'a PropertyInfo, value: Value) -> BoxFuture<'a, Result<(), Error>> {
             Box::pin(async move {
                 *self.on.lock().unwrap() = value == Value::Bool(true);
+                self.sent.lock().unwrap().push(("set", value));
 
                 let delay = *self.set_delay.lock().unwrap();
                 tokio::time::sleep(delay).await;
@@ -685,15 +1021,29 @@ mod test {
             })
         }
 
+        fn preview<'a>(&'a self, _property: &'a PropertyInfo, value: Value) -> BoxFuture<'a, Result<(), Error>> {
+            Box::pin(async move {
+                self.sent.lock().unwrap().push(("preview", value));
+
+                let delay = *self.set_delay.lock().unwrap();
+                tokio::time::sleep(delay).await;
+                Ok(())
+            })
+        }
+
         fn battery(&self) -> BoxFuture<'_, Result<Battery, Error>> {
             let battery = match *self.silent.lock().unwrap() {
                 true => Err(Error::NoResponse),
                 false => self.battery.clone().ok_or(Error::Unsupported),
             };
-            Box::pin(async { battery })
+            let delay = *self.delay.lock().unwrap();
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                battery
+            })
         }
 
-        fn changes(&self, _description: Arc<Description>) -> BoxFuture<'_, Result<ChangeStream, Error>> {
+        fn changes(&self) -> BoxFuture<'_, Result<ChangeStream, Error>> {
             let changes = self.changes.lock().unwrap().take().expect("subscribed twice");
             Box::pin(async { Ok(changes.boxed()) })
         }
@@ -725,7 +1075,7 @@ mod test {
             async move { store.sync(&device).await }
         });
 
-        let _ = store.watch().wait_for(|s| s.is_connected()).await.unwrap();
+        let _ = store.watch().wait_for(|s| s.is_current()).await.unwrap();
         task
     }
 
@@ -748,9 +1098,9 @@ mod test {
 
         let store = store(&device).await;
         let ids: Vec<_> = store.snapshot().properties().map(|(p, _)| p.id.to_string()).collect();
-        assert_eq!(ids, ["on", "copy", "broken", "reported", "write-only", "level", "both", "detail"]);
+        assert_eq!(ids, ["on", "copy", "broken", "reported", "write-only", "level", "both", "detail", "curve"]);
         assert_eq!(get(&store, "on"), None);
-        assert!(!store.snapshot().is_connected());
+        assert!(!store.snapshot().is_current());
 
         // Reads the current values.
         let sender = connect(&fake);
@@ -781,7 +1131,7 @@ mod test {
         // The values are kept when the connection is lost.
         drop(sender);
         assert!(task.await.unwrap().is_connection_lost());
-        assert!(!store.snapshot().is_connected());
+        assert!(!store.snapshot().is_current());
         assert_eq!(get(&store, "on"), Some(true));
         assert_eq!(get(&store, "reported"), Some(true));
 
@@ -795,7 +1145,7 @@ mod test {
 
         sender.unbounded_send(Err(Error::NoResponse)).unwrap();
         assert!(matches!(task.await.unwrap(), Error::NoResponse));
-        assert!(!store.snapshot().is_connected());
+        assert!(!store.snapshot().is_current());
     }
 
     /// The listener is called with the same snapshots as are watched.
@@ -842,7 +1192,7 @@ mod test {
         let mut watch = store.watch();
         sender.unbounded_send(Ok(Change::Missed)).unwrap();
         let _ = watch.wait_for(|s| s.value(&id("copy")) == Some(&Value::Bool(true))).await.unwrap();
-        assert!(store.snapshot().is_connected());
+        assert!(store.snapshot().is_current());
     }
 
     /// The other values can be used if the battery levels cannot be read.
@@ -893,7 +1243,7 @@ mod test {
 
         sender.unbounded_send(Ok(Change::Missed)).unwrap();
         assert!(matches!(task.await.unwrap(), Error::NoResponse));
-        assert!(!store.snapshot().is_connected());
+        assert!(!store.snapshot().is_current());
     }
 
     /// Changes are applied while the values are read.
@@ -930,6 +1280,89 @@ mod test {
         assert_eq!(get(&store, "copy"), Some(false));
     }
 
+    /// Not reported as up to date if something has been missed while reading
+    /// the values for the first time.
+    #[tokio::test(start_paused = true)]
+    async fn test_missed_while_connecting() {
+        let fake = Arc::new(Fake::default());
+        let device = Device::new("test", fake.clone());
+        let store = store(&device).await;
+        *fake.delay.lock().unwrap() = Duration::from_secs(1);
+
+        let sender = connect(&fake);
+        let change = async {
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            *fake.on.lock().unwrap() = true;
+            sender.unbounded_send(Ok(Change::Missed)).unwrap();
+        };
+
+        let (_task, ()) = tokio::join!(sync(&store, &device), change);
+        assert_eq!(get(&store, "on"), Some(true));
+        assert_eq!(get(&store, "copy"), Some(true));
+    }
+
+    /// Values and battery levels read earlier do not replace newer ones, no
+    /// matter what arrives first.
+    #[tokio::test(start_paused = true)]
+    async fn test_read_order() {
+        let battery = Battery { levels: Vec::new() };
+        let fake = Arc::new(Fake { battery: Some(battery), ..Default::default() });
+        let device = Device::new("test", fake.clone());
+        let store = store(&device).await;
+        let copy = [id("copy")];
+
+        *fake.delay.lock().unwrap() = Duration::from_secs(2);
+        let newer = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            *fake.on.lock().unwrap() = true;
+            *fake.delay.lock().unwrap() = Duration::ZERO;
+            store.read(&device, &copy).await.unwrap();
+            assert_eq!(get(&store, "copy"), Some(true));
+
+            let level = BatteryLevel { part: Part::Left, percent: Some(50), charging: None, remaining: None };
+            let battery = Battery { levels: vec![level] };
+            store.update_battery(battery.clone());
+            battery
+        };
+
+        let (first, second, newer) = tokio::join!(store.read(&device, &copy), store.read_battery(&device), newer);
+        first.unwrap();
+        second.unwrap();
+        assert_eq!(get(&store, "copy"), Some(true));
+        assert_eq!(store.snapshot().battery(), Some(&newer));
+    }
+
+    /// Nothing read via a connection that has been replaced is used.
+    #[tokio::test(start_paused = true)]
+    async fn test_read_via_old_connection() {
+        let old = Arc::new(Fake { battery: Some(Battery { levels: Vec::new() }), ..Default::default() });
+        *old.on.lock().unwrap() = true;
+        let old_device = Device::new("test", old);
+
+        let new = Arc::new(Fake::default());
+        let device = Device::new("test", new.clone());
+        let store = store(&device).await;
+        let _sender = connect(&new);
+        let _task = sync(&store, &device).await;
+
+        store.refresh(&old_device).await.unwrap();
+        assert_eq!(get(&store, "copy"), Some(false));
+        assert_eq!(store.snapshot().battery(), None);
+    }
+
+    /// Refreshing is completed in the background, for others waiting for it.
+    #[tokio::test(start_paused = true)]
+    async fn test_refresh_dropped() {
+        let fake = Arc::new(Fake::default());
+        let device = Device::new("test", fake.clone());
+        let store = store(&device).await;
+
+        *fake.delay.lock().unwrap() = Duration::from_secs(1);
+        assert!(tokio::time::timeout(Duration::from_millis(500), store.refresh(&device)).await.is_err());
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(get(&store, "copy"), Some(false));
+    }
+
     /// The value may be changed on the device while it is being set.
     #[tokio::test(start_paused = true)]
     async fn test_change_while_setting() {
@@ -954,6 +1387,18 @@ mod test {
         let (result, ()) = tokio::join!(set, change);
         result.unwrap();
         assert_eq!(get(&store, "on"), Some(false));
+
+        // Read again, as the order is not known otherwise.
+        let set = store.set(&device, &on, Value::Bool(true));
+        let change = async {
+            sleep(Duration::from_secs(1)).await;
+            sender.unbounded_send(Ok(property("on", Some(true)))).unwrap();
+            sender.unbounded_send(Ok(property("on", Some(false)))).unwrap();
+        };
+
+        let (result, ()) = tokio::join!(set, change);
+        result.unwrap();
+        assert_eq!(get(&store, "on"), Some(true));
     }
 
     /// Setting a value via a connection that has been replaced meanwhile does
@@ -1020,6 +1465,292 @@ mod test {
         assert_eq!(get(&store, "copy"), Some(true));
     }
 
+    /// Only the latest value is set if the device is still busy. It is shown
+    /// as pending until then.
+    #[tokio::test(start_paused = true)]
+    async fn test_set_latest() {
+        use tokio::time::sleep;
+
+        let fake = Arc::new(Fake::default());
+        let device = Device::new("test", fake.clone());
+        let store = store(&device).await;
+        store.refresh(&device).await.unwrap();
+
+        *fake.set_delay.lock().unwrap() = Duration::from_secs(2);
+
+        let state = || store.snapshot().property(&id("on")).unwrap().clone();
+        let set = |value| tokio::spawn({
+            let (store, device) = (store.clone(), device.clone());
+            async move { store.set(&device, &id("on"), Value::Bool(value)).await }
+        });
+
+        assert_eq!(state().pending, None);
+        assert_eq!(state().shown(), Some(&Value::Bool(false)));
+
+        let mut tasks = Vec::new();
+        for value in [true, false, true, false] {
+            tasks.push(set(value));
+            sleep(Duration::from_millis(100)).await;
+            assert_eq!(state().pending, Some(Value::Bool(value)));
+            assert_eq!(state().value, Some(Value::Bool(false)));
+        }
+
+        // The first one has been applied, but is replaced already.
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(state().value, Some(Value::Bool(true)));
+        assert_eq!(state().shown(), Some(&Value::Bool(false)));
+
+        let mut results = Vec::new();
+        for task in tasks {
+            results.push(task.await.unwrap());
+        }
+
+        assert!(matches!(results[..], [Ok(()), Err(Error::Cancelled), Err(Error::Cancelled), Ok(())]));
+        assert_eq!(*fake.sent.lock().unwrap(), [("set", Value::Bool(true)), ("set", Value::Bool(false))]);
+        assert_eq!(state().value, Some(Value::Bool(false)));
+        assert_eq!(state().pending, None);
+
+        // Not pending any more if it fails, or is not sent at all.
+        *fake.set_fails.lock().unwrap() = true;
+        let task = set(true);
+        sleep(Duration::from_secs(1)).await;
+        *fake.on.lock().unwrap() = false;
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(state().pending, None);
+        assert_eq!(state().value, Some(Value::Bool(false)));
+
+        let err = store.set(&device, &id("on"), Value::Text("on".into())).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidValue));
+        assert_eq!(state().pending, None);
+    }
+
+    /// What a control shows never goes back to the previous value in between.
+    #[tokio::test(start_paused = true)]
+    async fn test_shown() {
+        let fake = Arc::new(Fake::default());
+        let device = Device::new("test", fake.clone());
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let store = Store::with_listener(device.describe().await.unwrap(), Box::new({
+            let seen = seen.clone();
+            move |snapshot| {
+                let status = snapshot.property(&id("on")).unwrap();
+                seen.lock().unwrap().push((status.value.clone(), status.pending.clone()));
+            }
+        }));
+        store.refresh(&device).await.unwrap();
+
+        let (on, off) = (Some(Value::Bool(true)), Some(Value::Bool(false)));
+
+        // Both change at once.
+        seen.lock().unwrap().clear();
+        store.set(&device, &id("on"), Value::Bool(true)).await.unwrap();
+        let shown = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(shown[..2], [(off.clone(), on.clone()), (on.clone(), None)]);
+
+        // Read before it is not shown as pending any more.
+        *fake.set_fails.lock().unwrap() = true;
+        store.set(&device, &id("on"), Value::Bool(false)).await.unwrap_err();
+        let shown = std::mem::take(&mut *seen.lock().unwrap());
+        assert!(shown.iter().all(|(value, pending)| pending.as_ref().or(value.as_ref()) == off.as_ref()));
+        assert_eq!(shown.last(), Some(&(off, None)));
+    }
+
+    /// Settings are checked again when it is their turn.
+    #[tokio::test(start_paused = true)]
+    async fn test_blocked_while_waiting() {
+        let fake = Arc::new(Fake::default());
+        let device = Device::new("test", fake.clone());
+        let store = store(&device).await;
+        *fake.on.lock().unwrap() = true;
+        store.refresh(&device).await.unwrap();
+        *fake.set_delay.lock().unwrap() = Duration::from_secs(2);
+
+        let (level, curve) = (id("level"), id("curve"));
+        let later = async |delay| tokio::time::sleep(Duration::from_millis(delay)).await;
+
+        let set = |delay| {
+            let (store, device, level) = (&store, &device, &level);
+            async move {
+                later(delay).await;
+                store.set(device, level, Value::Bool(true)).await
+            }
+        };
+        let preview = |delay| {
+            let (store, device, curve) = (&store, &device, &curve);
+            async move {
+                later(delay).await;
+                store.preview(device, curve, Value::Bool(true)).await
+            }
+        };
+        let change = async {
+            later(1000).await;
+            store.update(&id("on"), Some(Value::Bool(false)));
+        };
+
+        let (first, second, third, fourth, ()) = tokio::join!(set(0), set(100), preview(0), preview(100), change);
+        assert!(first.is_ok() && third.is_ok());
+        assert!(matches!(second, Err(Error::Blocked { .. })));
+        assert!(matches!(fourth, Err(Error::Blocked { .. })));
+        assert_eq!(fake.sent.lock().unwrap().len(), 2);
+    }
+
+    /// Values can only be previewed while this has an effect.
+    #[tokio::test]
+    async fn test_previewable() {
+        let fake = Arc::new(Fake::default());
+        let device = Device::new("test", fake.clone());
+        let store = store(&device).await;
+        store.refresh(&device).await.unwrap();
+
+        let previewable = |property| store.snapshot().property(&id(property)).unwrap().previewable;
+        assert!(previewable("write-only"));
+        assert!(!previewable("on"));
+        assert!(!previewable("curve"));
+        let err = store.preview(&device, &id("curve"), Value::Bool(true)).await.unwrap_err();
+        assert!(matches!(err, Error::Blocked { reason, .. } if reason == "Not selected."));
+
+        store.set(&device, &id("on"), Value::Bool(true)).await.unwrap();
+        assert!(previewable("curve"));
+        store.preview(&device, &id("curve"), Value::Bool(true)).await.unwrap();
+    }
+
+    /// Changing something related discards previews that are still waiting, but
+    /// not the other way around.
+    #[tokio::test(start_paused = true)]
+    async fn test_preview_related() {
+        let fake = Arc::new(Fake::default());
+        let device = Device::new("test", fake.clone());
+        let store = store(&device).await;
+        *fake.on.lock().unwrap() = true;
+        store.refresh(&device).await.unwrap();
+        *fake.set_delay.lock().unwrap() = Duration::from_secs(1);
+
+        let (on, curve, value) = (id("on"), id("curve"), || Value::Bool(true));
+        let after = async |delay| tokio::time::sleep(Duration::from_millis(delay)).await;
+
+        let results = tokio::join!(
+            store.preview(&device, &curve, value()),
+            async { after(100).await; store.preview(&device, &curve, value()).await },
+            async { after(200).await; store.set(&device, &on, value()).await },
+        );
+        assert!(matches!(results, (Ok(()), Err(Error::Cancelled), Ok(()))));
+
+        let results = tokio::join!(
+            store.set(&device, &curve, value()),
+            async { after(100).await; store.set(&device, &curve, value()).await },
+            async { after(200).await; store.preview(&device, &curve, value()).await },
+        );
+        assert!(matches!(results, (Ok(()), Ok(()), Ok(()))));
+    }
+
+    /// The device is not left in the middle of a preview.
+    #[tokio::test(start_paused = true)]
+    async fn test_preview_dropped() {
+        let fake = Arc::new(Fake::default());
+        let device = Device::new("test", fake.clone());
+        let store = store(&device).await;
+        *fake.set_delay.lock().unwrap() = Duration::from_secs(1);
+
+        let write_only = id("write-only");
+        let preview = || store.preview(&device, &write_only, Value::Bool(true));
+        assert!(tokio::time::timeout(Duration::from_millis(500), preview()).await.is_err());
+
+        // Still waits for the first one.
+        let start = tokio::time::Instant::now();
+        preview().await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_millis(1500));
+    }
+
+    #[cfg(feature = "serde")]
+    #[tokio::test]
+    async fn test_serde() {
+        use serde_json::json;
+
+        let fake = Arc::new(Fake::default());
+        let device = Device::new("test", fake.clone());
+        let store = store(&device).await;
+        store.refresh(&device).await.unwrap();
+
+        let json = serde_json::to_value(store.snapshot()).unwrap();
+        assert_eq!(json["current"], json!(false));
+        assert_eq!(json["battery"], json!(null));
+        assert_eq!(json["actions"], json!([{ "id": "action", "relevant": false }]));
+        assert_eq!(json["monitors"], json!([{ "id": "monitor", "relevant": true }]));
+        assert_eq!(json["properties"][5], json!({
+            "id": "level",
+            "value": null,
+            "pending": null,
+            "blocked": "Only while on.",
+            "previewable": false,
+            "relevant": true,
+        }));
+        assert_eq!(json["properties"][0]["value"], json!({ "bool": false }));
+    }
+
+    /// Previews follow the same rules, and never replace a value that is set
+    /// after them.
+    #[tokio::test(start_paused = true)]
+    async fn test_preview() {
+        use tokio::time::sleep;
+
+        let fake = Arc::new(Fake::default());
+        let device = Device::new("test", fake.clone());
+        let store = store(&device).await;
+        *fake.set_delay.lock().unwrap() = Duration::from_secs(1);
+
+        let write_only = id("write-only");
+        let preview = |delay, value| {
+            let (store, device, id) = (&store, &device, &write_only);
+            async move {
+                sleep(Duration::from_millis(delay)).await;
+                store.preview(device, id, Value::Bool(value)).await
+            }
+        };
+        let set = async {
+            sleep(Duration::from_millis(1300)).await;
+            store.set(&device, &write_only, Value::Bool(true)).await
+        };
+
+        let results = tokio::join!(preview(0, true), preview(100, true), preview(200, false), preview(1200, false), set);
+        assert!(matches!(results, (Ok(()), Err(Error::Cancelled), Ok(()), Err(Error::Cancelled), Ok(()))));
+
+        let sent = [("preview", Value::Bool(true)), ("preview", Value::Bool(false)), ("set", Value::Bool(true))];
+        assert_eq!(*fake.sent.lock().unwrap(), sent);
+
+        let err = store.preview(&device, &id("on"), Value::Bool(true)).await.unwrap_err();
+        assert!(matches!(err, Error::Unsupported));
+    }
+
+    /// Values are only read once more if refreshing repeatedly.
+    #[tokio::test(start_paused = true)]
+    async fn test_refresh_overlapping() {
+        let fake = Arc::new(Fake::default());
+        let device = Device::new("test", fake.clone());
+        let store = store(&device).await;
+        *fake.delay.lock().unwrap() = Duration::from_secs(1);
+
+        let refresh = |delay| {
+            let (store, device) = (&store, &device);
+            async move {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                store.refresh(device).await.unwrap();
+            }
+        };
+
+        let change = async {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            *fake.on.lock().unwrap() = true;
+        };
+
+        tokio::join!(refresh(0), change, refresh(1600), refresh(1700), refresh(1800));
+        assert_eq!(*fake.reads.lock().unwrap(), 2);
+        assert_eq!(get(&store, "copy"), Some(true));
+
+        store.refresh(&device).await.unwrap();
+        assert_eq!(*fake.reads.lock().unwrap(), 3);
+    }
+
     /// The device may have changed a setting although this has failed.
     #[tokio::test]
     async fn test_set_fails() {
@@ -1069,10 +1800,10 @@ mod test {
         tokio::select! {
             _ = store.sync(&device) => panic!("completed"),
             // Do not hold on to the snapshot, see `Store::watch`.
-            _ = async { watch.wait_for(|s| s.is_connected()).await.map(drop) } => {},
+            _ = async { watch.wait_for(|s| s.is_current()).await.map(drop) } => {},
         }
 
-        assert!(!store.snapshot().is_connected());
+        assert!(!store.snapshot().is_current());
     }
 
     #[tokio::test]
@@ -1107,7 +1838,14 @@ mod test {
         let fake = Arc::new(Fake::default());
         let device = Device::new("test", fake.clone());
         let store = store(&device).await;
-        let relevant = || store.snapshot().property(&id("detail")).unwrap().relevant;
+        let relevant = || {
+            let snapshot = store.snapshot();
+            assert!(snapshot.monitor(&MONITOR).unwrap().relevant);
+
+            let relevant = snapshot.property(&id("detail")).unwrap().relevant;
+            assert_eq!(snapshot.action(&ACTION).unwrap().relevant, relevant);
+            relevant
+        };
 
         // Shown while nothing is known.
         assert!(relevant());

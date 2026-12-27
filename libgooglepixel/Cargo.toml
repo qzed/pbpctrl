@@ -10,7 +10,7 @@ repository = "https://github.com/qzed/pbpctrl"
 [features]
 default = ["sound"]
 
-# Play a sound for the eartip seal test. Requires ALSA on Linux.
+# Play a sound for the eartip fit test. Requires ALSA on Linux.
 sound = ["dep:cpal"]
 
 [dependencies]

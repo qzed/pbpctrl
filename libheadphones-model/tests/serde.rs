@@ -4,8 +4,9 @@
 use std::time::Duration;
 
 use headphones_model::{
-    Access, Battery, BatteryLevel, Choice, ChoiceName, Condition, EqBandInfo, FieldId, GroupId, Info, Interruption,
-    Part, Prominence, PropertyId, PropertyInfo, Record, Requirement, Unit, Value, ValueKind,
+    Access, ActionId, ActionInfo, Battery, BatteryLevel, Choice, ChoiceName, Condition, EqBandInfo, Error, ErrorInfo,
+    ErrorKind, FieldId, GroupId, Info, Interruption, Part, Prominence, PropertyId, PropertyInfo, Record, Requirement,
+    Unit, Value, ValueKind,
 };
 
 
@@ -106,14 +107,53 @@ fn test_records() {
         .with(FieldId::from_static("seal"), Value::Choice(1))
         .with(FieldId::from_static("fit"), Value::Float(0.5));
 
-    assert_eq!(roundtrip(&record), serde_json::json!([["seal", { "choice": 1 }], ["fit", { "float": 0.5 }]]));
+    let json = serde_json::json!([
+        { "id": "seal", "value": { "choice": 1 } },
+        { "id": "fit", "value": { "float": 0.5 } },
+    ]);
+    assert_eq!(roundtrip(&record), json);
 
     // Records in records, e.g. the results for each bud.
     let nested = Record::new().with(FieldId::from_static("left"), Value::Record(record));
-    assert_eq!(
-        roundtrip(&nested),
-        serde_json::json!([["left", { "record": [["seal", { "choice": 1 }], ["fit", { "float": 0.5 }]] }]]),
-    );
+    assert_eq!(roundtrip(&nested), serde_json::json!([{ "id": "left", "value": { "record": json } }]));
+}
+
+#[test]
+fn test_actions() {
+    let action = ActionInfo {
+        id: ActionId::from_static("eartip-fit-test"),
+        info: Info::new("Eartip fit test"),
+        params: Vec::new(),
+        result: Vec::new(),
+        duration: Some(Duration::from_secs(40)),
+        recovery: Some(ActionId::from_static("eartip-fit-test-end")),
+    };
+
+    let json = roundtrip(&action);
+    assert_eq!(json["duration"], 40);
+    assert_eq!(json["recovery"], "eartip-fit-test-end");
+    assert_eq!(roundtrip(&ActionInfo { duration: None, ..action })["duration"], serde_json::Value::Null);
+}
+
+#[test]
+fn test_errors() {
+    let err = Error::Blocked { id: PropertyId::from_static("custom-eq"), reason: "Not selected.".into() };
+    let json = serde_json::json!({
+        "kind": "blocked",
+        "message": "'custom-eq' cannot be changed right now: Not selected.",
+        "id": "custom-eq",
+        "reason": "Not selected.",
+    });
+
+    assert_eq!(serde_json::to_value(&err).unwrap(), json);
+    assert_eq!(roundtrip(&ErrorInfo::from(&err)), json);
+
+    // The name is the same everywhere.
+    for kind in ErrorKind::ALL {
+        assert_eq!(roundtrip(&kind), kind.name());
+        assert_eq!(kind.name().parse(), Ok(kind));
+    }
+    assert!("other".parse::<ErrorKind>().is_err());
 }
 
 #[test]

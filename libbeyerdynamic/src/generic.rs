@@ -164,10 +164,12 @@ impl Service {
         }
     }
 
-    /// Run an action, see [`MediaControl::info`].
-    pub async fn run_action(&self, id: &generic::ActionId) -> Result<(), Error> {
+    /// Run an action, see [`MediaControl::info`]. None of them have a result.
+    pub async fn run_action(&self, id: &generic::ActionId) -> Result<Record, Error> {
         let control: MediaControl = id.parse().map_err(|_| Error::Unsupported)?;
-        self.media_control(control).await
+        self.media_control(control).await?;
+
+        Ok(Record::new())
     }
 
     /// Battery levels with the remaining times, if these can be read.
@@ -497,6 +499,10 @@ impl Property {
                 affects: vec![SettingId::EqPreset.id()],
                 // Each bud stores the curve.
                 writable_when: (model == Model::Amiron300).then(both_buds),
+                previewable_when: model.can_preview_custom_eq().then(|| Requirement {
+                    condition: while_set(SettingValue::EqPreset(EqPreset::Custom)),
+                    reason: "The custom EQ is not selected.".into(),
+                }),
                 ..property(
                     info("Custom EQ", "Gains of the custom EQ. Changing them selects it.", Group::Equalizer)
                         .prominence(Prominence::Main),
@@ -516,7 +522,7 @@ impl Property {
                 interruption: (model == Model::Amiron300).then_some(Interruption::Reconnect),
                 ..property(
                     info("Name", "Name of the device, as shown when connecting to it.", Group::Device),
-                    ValueKind::Text { min_bytes: 1, max_bytes: Some(NAME_MAX_BYTES) },
+                    ValueKind::Text { min_bytes: 1, max_bytes: Some(NAME_MAX_BYTES as u32) },
                     Access::SETTING,
                 )
             },
@@ -647,7 +653,7 @@ impl MediaControl {
                 .prominence(Prominence::Detail),
             params: Vec::new(),
             result: Vec::new(),
-            long_running: false,
+            duration: None,
             recovery: None,
         }
     }
@@ -1062,6 +1068,17 @@ mod test {
         // The custom EQ can be selected.
         let custom = SettingId::EqPreset.info(Model::Amiron300).kind.choice_named(&known::choice::CUSTOM).unwrap().number;
         assert_eq!(Value::Choice(custom), SettingValue::EqPreset(EqPreset::Custom).to_value());
+
+        // The noise control mode can be used without knowing the vendor.
+        for model in MODELS {
+            use known::choice::{ANC, OFF, TRANSPARENCY};
+
+            let kind = SettingId::AncMode.info(model).kind;
+            for (name, mode) in [(OFF, AncMode::Off), (ANC, AncMode::Anc), (TRANSPARENCY, AncMode::Transparency)] {
+                let number = kind.choice_named(&name).unwrap().number;
+                assert_eq!(Value::Choice(number), SettingValue::AncMode(mode).to_value());
+            }
+        }
     }
 
     #[test]

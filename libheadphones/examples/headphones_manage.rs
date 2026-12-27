@@ -5,14 +5,16 @@
 //!   cargo run -p headphones --example headphones_manage
 
 use std::collections::HashMap;
+use std::future::pending;
 use std::time::Duration;
 
 use anyhow::Result;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 
-use headphones::manager::{ManagedDevice, State, Status};
-use headphones::{Error, Manager, Registry};
+use headphones::{
+    BluetoothState, CancellationToken, ConnectionState, Error, ManagedDevice, Manager, Registry, Status,
+};
 
 
 /// Interval for reading the values again, as devices do not report all changes.
@@ -28,19 +30,33 @@ async fn run() -> Result<()> {
 
     let manager = Manager::new(Registry::with_builtin(), []);
 
+    // The manager completes after disconnecting from all devices.
+    let stop = CancellationToken::new();
+    let interrupt = async {
+        let _ = tokio::signal::ctrl_c().await;
+        stop.cancel();
+        pending().await
+    };
+
     tokio::select! {
-        res = manager.run() => match res? {},
+        res = manager.run(stop.clone()) => Ok(res?),
         () = print_devices(&manager) => Ok(()),
-        () = print_powered(&manager) => Ok(()),
-        res = tokio::signal::ctrl_c() => Ok(res?),
+        () = print_bluetooth(&manager) => Ok(()),
+        () = interrupt => Ok(()),
     }
 }
 
-async fn print_powered(manager: &Manager) {
-    let mut powered = manager.watch_powered();
+async fn print_bluetooth(manager: &Manager) {
+    let mut bluetooth = manager.watch_bluetooth();
 
-    while powered.changed().await.is_ok() {
-        println!("Bluetooth turned on: {:?}", *powered.borrow_and_update());
+    while bluetooth.changed().await.is_ok() {
+        match &*bluetooth.borrow_and_update() {
+            BluetoothState::Unknown => println!("Bluetooth: unknown"),
+            BluetoothState::On => println!("Bluetooth: on"),
+            BluetoothState::Off => println!("Bluetooth: off"),
+            BluetoothState::NotPermitted => println!("Bluetooth: not permitted"),
+            BluetoothState::Unavailable { error } => println!("Bluetooth: unavailable: {error}"),
+        }
     }
 }
 
@@ -99,7 +115,7 @@ async fn print_device(device: ManagedDevice) {
         loop {
             tokio::time::sleep(REFRESH_INTERVAL).await;
             match device.refresh().await {
-                Ok(()) | Err(Error::NotConnected) => {},
+                Ok(()) | Err(Error::NotReady) => {},
                 Err(err) => println!("{}: failed to refresh: {err}", name(&device)),
             }
         }
@@ -110,11 +126,11 @@ async fn print_device(device: ManagedDevice) {
 
 /// Print what has changed since the last status.
 fn print_status(name: &str, status: &Status, last: Option<&Status>) {
-    let describe = |state: &State| match state {
-        State::Disconnected => "disconnected".to_string(),
-        State::Connecting { .. } => "connecting".into(),
-        State::Failed { error } => format!("failed to connect: {error}"),
-        State::Ready => "ready".into(),
+    let describe = |state: &ConnectionState| match state {
+        ConnectionState::Disconnected => "disconnected".to_string(),
+        ConnectionState::Connecting { .. } => "connecting".into(),
+        ConnectionState::Failed { error } => format!("failed to connect: {error}"),
+        ConnectionState::Ready => "ready".into(),
     };
 
     let state = describe(&status.state);
@@ -131,6 +147,9 @@ fn print_status(name: &str, status: &Status, last: Option<&Status>) {
         if old.map(|old| &old.value).unwrap_or(&None) != &state.value {
             let value = state.value.as_ref().map(|v| property.format(v)).unwrap_or("unavailable".into());
             println!("{name}: {}: {value}", property.id);
+        }
+        if let Some(pending) = &state.pending && old.and_then(|old| old.pending.as_ref()) != Some(pending) {
+            println!("{name}: {}: changing to {}", property.id, property.format(pending));
         }
         if old.map(|old| &old.blocked).unwrap_or(&None) != &state.blocked {
             println!("{name}: {}: blocked: {}", property.id, state.blocked.as_deref().unwrap_or("no"));

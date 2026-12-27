@@ -146,8 +146,9 @@ impl Found {
     /// Connect to the device again after the connection has been lost.
     ///
     /// Waits until the system reports that the device is connected, and then
-    /// tries until it succeeds. Does not time out. Fails if Bluetooth cannot
-    /// be used any more, but not if it is turned off.
+    /// tries until it succeeds. Does not time out, and continues while Bluetooth
+    /// is turned off. Only fails if the application is not allowed to use
+    /// Bluetooth any more.
     pub async fn reconnect(&self) -> Result<Connection, Error> {
         crate::manager::reconnect(self).await.map_err(Error::bluetooth)
     }

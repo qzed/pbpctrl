@@ -101,6 +101,18 @@ pub struct Requirement {
     pub reason: String,
 }
 
+impl Requirement {
+    /// The reason if this is not met for the given current values and battery
+    /// levels, see [`Condition::holds`]. `None` if it is met, or if that depends
+    /// on something that is not known.
+    pub fn unmet(&self, current: &dyn Fn(&PropertyId) -> Option<Value>, battery: Option<&Battery>) -> Option<&str> {
+        match self.condition.holds(current, battery) {
+            Some(false) => Some(&self.reason),
+            Some(true) | None => None,
+        }
+    }
+}
+
 
 #[cfg(test)]
 mod test {

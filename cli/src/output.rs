@@ -46,7 +46,7 @@ pub fn value(kind: &ValueKind, value: &Value) -> Json {
 
 /// JSON form of a record, as object of its fields.
 pub fn record(fields: &[FieldInfo], record: &Record) -> Json {
-    let values = record.values.iter()
+    let values = record.iter()
         .map(|(id, v)| {
             let v = match fields.iter().find(|f| f.id == *id) {
                 Some(field) => value(&field.kind, v),
@@ -82,7 +82,7 @@ fn push_pairs(pairs: &mut Vec<String>, prefix: &str, fields: &[FieldInfo], recor
         }
     }
 
-    for (id, v) in record.values.iter().filter(|(id, _)| !fields.iter().any(|f| f.id == *id)) {
+    for (id, v) in record.iter().filter(|(id, _)| !fields.iter().any(|f| f.id == **id)) {
         match v {
             Value::Record(r) => push_pairs(pairs, &format!("{prefix}{id}."), &[], r),
             v => pairs.push(format!("{prefix}{id}={v}")),
@@ -102,7 +102,7 @@ pub enum Line {
 /// Text form of a record, as `<label>: <value>` for each field, with records
 /// in the record as sections.
 pub fn record_lines(fields: &[FieldInfo], record: &Record) -> Vec<Line> {
-    record.values.iter()
+    record.iter()
         .map(|(id, v)| {
             let field = fields.iter().find(|f| f.id == *id);
             let label = field.map(|f| f.info.title()).unwrap_or_else(|| id.to_string());
@@ -223,7 +223,12 @@ pub fn offered(kind: &ValueKind) -> String {
 /// How a property can be accessed, e.g. `read, write, reported`.
 pub fn access(property: &PropertyInfo) -> String {
     let access = property.access;
-    let names = [(access.read, "read"), (access.write, "write"), (access.notify, "reported")];
+    let names = [
+        (access.read, "read"),
+        (access.write, "write"),
+        (access.preview, "preview"),
+        (access.notify, "reported"),
+    ];
 
     names.iter().filter(|(on, _)| *on).map(|(_, name)| *name).collect::<Vec<_>>().join(", ")
 }

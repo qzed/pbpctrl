@@ -6,6 +6,9 @@
 //! library, so that vendor crates and frontends can share it. The `serde`
 //! feature adds serialization.
 //!
+//! Labels, descriptions, and other human-readable texts are in English. To
+//! translate them, use the ID of what they belong to, which does not change.
+//!
 //! - [`id`]: Identifiers of settings, actions, and other things.
 //! - [`known`]: Identifiers that mean the same for all vendors.
 //! - [`description`]: What a device is, and what it offers.
@@ -30,13 +33,13 @@ pub mod value;
 
 mod error;
 
-pub use action::{ActionInfo, FieldInfo, MonitorInfo, Record};
+pub use action::{ActionInfo, ActionStatus, FieldInfo, FieldValue, MonitorInfo, Record};
 pub use description::{Description, FormFactor, GroupInfo, Model};
 pub use eq::EqBandInfo;
-pub use error::{Error, ErrorKind};
+pub use error::{Error, ErrorInfo, ErrorKind};
 pub use change::Change;
 pub use condition::{Condition, Requirement};
 pub use id::{ActionId, ChoiceName, FieldId, GroupId, Id, InvalidId, MonitorId, PropertyId};
 pub use info::{Battery, BatteryLevel, ChargingState, Info, Part, Prominence};
-pub use property::{Access, Interruption, PropertyInfo, PropertyState};
+pub use property::{Access, Interruption, PropertyInfo, PropertyStatus};
 pub use value::{Choice, Unit, Value, ValueKind};

@@ -6,9 +6,14 @@
 pub mod property {
     use crate::PropertyId;
 
-    /// Noise control mode, as choices, e.g. noise cancellation or
-    /// transparency. Vendors name their modes, but `off` always turns noise
-    /// control off.
+    /// Noise control mode, as choices: some of [`choice::OFF`],
+    /// [`choice::ANC`], [`choice::TRANSPARENCY`], and [`choice::ADAPTIVE`], and
+    /// possibly others.
+    ///
+    /// [`choice::OFF`]: super::choice::OFF
+    /// [`choice::ANC`]: super::choice::ANC
+    /// [`choice::TRANSPARENCY`]: super::choice::TRANSPARENCY
+    /// [`choice::ADAPTIVE`]: super::choice::ADAPTIVE
     pub const ANC_MODE: PropertyId = PropertyId::from_static("anc-mode");
 
     /// Whether the low latency mode is on, e.g. for games, as switch.
@@ -25,15 +30,55 @@ pub mod property {
     /// Custom EQ, as gains. Changing it selects it as [`EQ_PRESET`]. Some
     /// devices keep it while another preset is selected, others only have one
     /// set of gains, which presets replace.
+    ///
+    /// Previews, see [`Access::preview`](crate::Access::preview), may require
+    /// that it is selected as preset already.
     pub const CUSTOM_EQ: PropertyId = PropertyId::from_static("custom-eq");
 
+    /// Whether another connected device is playing audio, instead of this
+    /// system, see [`action::TAKE_AUDIO`](super::action::TAKE_AUDIO).
+    pub const OTHER_DEVICE_PLAYING: PropertyId = PropertyId::from_static("other-device-playing");
+
     /// All well-known properties.
-    pub const ALL: [PropertyId; 5] = [ANC_MODE, LOW_LATENCY, NAME, EQ_PRESET, CUSTOM_EQ];
+    pub const ALL: [PropertyId; 6] = [ANC_MODE, LOW_LATENCY, NAME, EQ_PRESET, CUSTOM_EQ, OTHER_DEVICE_PLAYING];
+}
+
+/// Well-known actions.
+pub mod action {
+    use crate::ActionId;
+
+    /// Switch audio to this system if several devices are connected.
+    pub const TAKE_AUDIO: ActionId = ActionId::from_static("take-audio");
+
+    /// Test how well the eartips fit. Takes [`param::SOUND`](super::param::SOUND)
+    /// if the device needs to play something for that.
+    pub const EARTIP_FIT_TEST: ActionId = ActionId::from_static("eartip-fit-test");
+}
+
+/// Parameters of well-known actions.
+pub mod param {
+    use crate::FieldId;
+
+    /// Whether to play the sound needed for a test, as switch. The user has to
+    /// play something suitable instead if this is off.
+    pub const SOUND: FieldId = FieldId::from_static("sound");
 }
 
 /// Names of choices of well-known properties.
 pub mod choice {
     use crate::ChoiceName;
+
+    /// Noise control is off, for the noise control mode.
+    pub const OFF: ChoiceName = ChoiceName::from_static("off");
+
+    /// Noise cancelling, for the noise control mode.
+    pub const ANC: ChoiceName = ChoiceName::from_static("anc");
+
+    /// Lets surrounding sound through, for the noise control mode.
+    pub const TRANSPARENCY: ChoiceName = ChoiceName::from_static("transparency");
+
+    /// Adapts to the surroundings, for the noise control mode.
+    pub const ADAPTIVE: ChoiceName = ChoiceName::from_static("adaptive");
 
     /// The custom EQ, for the EQ preset.
     pub const CUSTOM: ChoiceName = ChoiceName::from_static("custom");

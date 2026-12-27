@@ -4,6 +4,11 @@
 //!
 //! IDs and names are the ones of this crate, e.g. [`SettingId::name`].
 
+use std::time::Duration;
+
+use futures::stream::BoxStream;
+use futures::StreamExt;
+
 use headphones_model as generic;
 use headphones_model::{
     Access, ActionInfo, Change, Choice, ChoiceName, Condition, Description, EqBandInfo, FieldId,
@@ -14,8 +19,9 @@ use headphones_model::{
 use maestro::pwrpc::Status;
 use maestro::service::settings::{self as raw, AncState, RegularActionTarget};
 use num_enum::FromPrimitive;
+use tokio_util::sync::CancellationToken;
 
-use crate::extras::{ActionId, BudSeal, HeadGesture, HeadGestureKind, MonitorId, SealTest, SealVerdict};
+use crate::extras::{ActionId, BudFit, HeadGesture, HeadGestureKind, MonitorId, FitTest, FitVerdict};
 use crate::service::Silence;
 use crate::settings::{loop_mode, loop_modes, Group, InvalidValue, SettingId, SettingValue, Values};
 use crate::states::{StateId, StateValue};
@@ -129,6 +135,58 @@ impl Service {
             (Property::State(_), _) => Err(Error::Unsupported),
             _ => Err(Error::InvalidValue),
         }
+    }
+
+    /// Run an action, see [`ActionId::info`] for its parameters and result.
+    pub async fn run_action(
+        &self,
+        id: &generic::ActionId,
+        params: &Record,
+        stop: CancellationToken,
+    ) -> Result<Record, Error> {
+        match id.parse().map_err(|_| Error::Unsupported)? {
+            ActionId::TakeAudio => self.take_audio(stop).await?,
+            ActionId::TakeAudioEnd => self.end_take_audio().await?,
+            ActionId::EartipFitTest => {
+                let sound = params.get(&known::param::SOUND) == Some(&Value::Bool(true));
+                return Ok(self.test_eartip_fit(sound, stop).await?.to_record());
+            },
+            ActionId::EartipFitTestEnd => self.end_eartip_fit_test().await?,
+        }
+
+        Ok(Record::new())
+    }
+
+    /// Start monitoring, see [`MonitorId::info`] for the parameters and the
+    /// fields of the records.
+    pub async fn start_monitor(
+        &self,
+        id: &generic::MonitorId,
+        params: &Record,
+        stop: CancellationToken,
+    ) -> Result<BoxStream<'static, Result<Record, Error>>, Error> {
+        let records = match id.parse().map_err(|_| Error::Unsupported)? {
+            MonitorId::HeadGestures => self.head_gestures(stop).await?
+                .map(|gesture| gesture.map(|gesture| gesture.to_record()))
+                .boxed(),
+            MonitorId::MicMute => {
+                let muted = params.get(&PARAM_MUTED) == Some(&Value::Bool(true));
+
+                self.mic_mute(muted, stop).await?
+                    .map(|muted| muted.map(mute_record))
+                    .boxed()
+            },
+            MonitorId::Volume => self.volume(stop).await?
+                .map(|volume| volume.map(volume_record))
+                .boxed(),
+        };
+
+        Ok(records)
+    }
+
+    /// Battery levels of the buds and the case.
+    pub async fn battery_levels(&self) -> Result<generic::Battery, Error> {
+        Ok(self.battery().await?.into())
     }
 
     /// Firmware versions, serial numbers, and hardware details of the buds,
@@ -448,7 +506,7 @@ impl SettingId {
                 unit: None,
             },
             Values::List(values) => ValueKind::Choice(choices(values)),
-            Values::Flags { values, min } => ValueKind::Flags { choices: choices(values), min },
+            Values::Flags { values, min } => ValueKind::Flags { choices: choices(values), min: min as u32 },
         }
     }
 
@@ -515,9 +573,18 @@ fn choice(value: &SettingValue) -> Option<Choice> {
         return None;
     };
 
+    // The buds call some modes differently.
+    let name = match value {
+        SettingValue::AncMode(AncState::Off) => known::choice::OFF,
+        SettingValue::AncMode(AncState::Active) => known::choice::ANC,
+        SettingValue::AncMode(AncState::Aware) => known::choice::TRANSPARENCY,
+        SettingValue::AncMode(AncState::Adaptive) => known::choice::ADAPTIVE,
+        value => ChoiceName::new(value.to_string()).ok()?,
+    };
+
     Some(Choice {
         number,
-        name: ChoiceName::new(value.to_string()).ok()?,
+        name,
         label: value.label(),
         description: value.description().map(Into::into),
         read_only: false,
@@ -561,6 +628,7 @@ impl StateId {
     pub fn id(&self) -> PropertyId {
         match self {
             Self::LowLatency => known::property::LOW_LATENCY,
+            Self::OtherDevicePlaying => known::property::OTHER_DEVICE_PLAYING,
             id => PropertyId::from_static(id.name()),
         }
     }
@@ -677,37 +745,37 @@ impl Event {
 }
 
 
-/// Parameter of the eartip seal test: whether to play the test sound.
-pub const PARAM_SOUND: &str = "sound";
-
 /// Parameter of monitoring the mute state: the state to start with.
-pub const PARAM_MUTED: &str = "muted";
+pub const PARAM_MUTED: FieldId = FieldId::from_static("muted");
 
 impl ActionId {
+    /// ID of this action, a well-known one where it applies.
     pub fn id(&self) -> generic::ActionId {
-        generic::ActionId::from_static(self.name())
+        match self {
+            Self::TakeAudio => known::action::TAKE_AUDIO,
+            Self::EartipFitTest => known::action::EARTIP_FIT_TEST,
+            id => generic::ActionId::from_static(id.name()),
+        }
     }
 
     /// Description of this action, with its parameters and result.
     pub fn info(&self) -> ActionInfo {
         let (params, result) = match self {
-            Self::EartipSealTest => {
+            Self::EartipFitTest => {
                 let params = vec![FieldInfo {
                     default: Some(Value::Bool(true)),
-                    ..described_field(
-                        PARAM_SOUND,
-                        "Play test sound",
+                    info: Info::new("Play test sound").description(
                         "Play a bass-heavy sound on the default audio output for the duration of the test. \
                          Otherwise, other audio needs to be played.",
-                        ValueKind::Switch,
-                    )
+                    ),
+                    ..FieldInfo::new(known::param::SOUND, "", ValueKind::Switch)
                 }];
 
-                let result = [SEAL_LEFT, SEAL_RIGHT].iter().map(SealFields::info).collect();
+                let result = [FIT_LEFT, FIT_RIGHT].iter().map(FitFields::info).collect();
 
                 (params, result)
             },
-            Self::TakeAudio | Self::EartipSealTestEnd => (Vec::new(), Vec::new()),
+            Self::TakeAudio | Self::TakeAudioEnd | Self::EartipFitTestEnd => (Vec::new(), Vec::new()),
         };
 
         ActionInfo {
@@ -715,8 +783,8 @@ impl ActionId {
             info: Info {
                 prominence: match self {
                     Self::TakeAudio => Prominence::Main,
-                    Self::EartipSealTest => Prominence::Normal,
-                    Self::EartipSealTestEnd => Prominence::Internal,
+                    Self::EartipFitTest => Prominence::Normal,
+                    Self::TakeAudioEnd | Self::EartipFitTestEnd => Prominence::Internal,
                 },
                 relevant_when: match self {
                     Self::TakeAudio => Some(Condition::is(StateId::OtherDevicePlaying.id(), Value::Bool(true))),
@@ -726,7 +794,10 @@ impl ActionId {
             },
             params,
             result,
-            long_running: *self == Self::EartipSealTest,
+            duration: match self {
+                Self::EartipFitTest => Some(Duration::from_secs(40)),
+                Self::TakeAudio | Self::TakeAudioEnd | Self::EartipFitTestEnd => None,
+            },
             recovery: self.recovery().map(|id| id.id()),
         }
     }
@@ -769,13 +840,11 @@ impl MonitorId {
             Self::MicMute => {
                 let params = vec![FieldInfo {
                     default: Some(Value::Bool(false)),
-                    ..described_field(
-                        PARAM_MUTED,
-                        "Muted",
+                    info: Info::new("Muted").description(
                         "State to start with if the buds do not know it, e.g. the last reported one when \
                          starting again after the connection has been lost.",
-                        ValueKind::Bool,
-                    )
+                    ),
+                    ..FieldInfo::new(PARAM_MUTED, "", ValueKind::Bool)
                 }];
 
                 (params, vec![field("muted", "Muted", ValueKind::Bool)])
@@ -808,19 +877,19 @@ fn described_field(id: &'static str, label: &str, description: &str, kind: Value
 }
 
 
-/// ID and label of the results of the eartip seal test for a bud.
-struct SealFields {
+/// ID and label of the results of the eartip fit test for a bud.
+struct FitFields {
     id: &'static str,
     label: &'static str,
 }
 
-const SEAL_LEFT: SealFields = SealFields { id: "left", label: "Left bud" };
-const SEAL_RIGHT: SealFields = SealFields { id: "right", label: "Right bud" };
+const FIT_LEFT: FitFields = FitFields { id: "left", label: "Left bud" };
+const FIT_RIGHT: FitFields = FitFields { id: "right", label: "Right bud" };
 
-impl SealFields {
+impl FitFields {
     /// Description of the results for the bud, as record.
     fn info(&self) -> FieldInfo {
-        let verdicts = SealVerdict::ALL.iter()
+        let verdicts = FitVerdict::ALL.iter()
             .enumerate()
             .map(|(i, verdict)| Choice {
                 number: i as u32,
@@ -843,14 +912,14 @@ impl SealFields {
     }
 
     /// Add the results for the bud to the record.
-    fn push(&self, record: &mut Record, seal: &BudSeal) {
-        let verdict = SealVerdict::ALL.iter().position(|v| *v == seal.verdict).unwrap_or_default();
+    fn push(&self, record: &mut Record, fit: &BudFit) {
+        let verdict = FitVerdict::ALL.iter().position(|v| *v == fit.verdict).unwrap_or_default();
         let mut bud = Record::new().with(FieldId::from_static("seal"), Value::Choice(verdict as u32));
 
-        if let Some(fit) = seal.fit {
-            bud.set(FieldId::from_static("fit"), Value::Float(fit.into()));
+        if let Some(score) = fit.fit {
+            bud.set(FieldId::from_static("fit"), Value::Float(score.into()));
         }
-        if let Some(noise) = seal.noise {
+        if let Some(noise) = fit.noise {
             bud.set(FieldId::from_static("noise"), Value::Float(noise.into()));
         }
 
@@ -858,12 +927,12 @@ impl SealFields {
     }
 }
 
-impl SealTest {
-    /// Result of the eartip seal test as record, see [`ActionId::info`].
+impl FitTest {
+    /// Result of the eartip fit test as record, see [`ActionId::info`].
     pub fn to_record(&self) -> Record {
         let mut record = Record::new();
-        SEAL_LEFT.push(&mut record, &self.left);
-        SEAL_RIGHT.push(&mut record, &self.right);
+        FIT_LEFT.push(&mut record, &self.left);
+        FIT_RIGHT.push(&mut record, &self.right);
         record
     }
 }
@@ -1013,7 +1082,7 @@ mod test {
 
         // Values are parsed by their names.
         let kind = SettingId::AncMode.kind(Model::PixelBudsPro2);
-        let value = SettingId::AncMode.from_value(&kind.parse("aware").unwrap());
+        let value = SettingId::AncMode.from_value(&kind.parse("transparency").unwrap());
         assert_eq!(value, Ok(SettingValue::AncMode(AncState::Aware)));
 
         let kind = SettingId::HoldLeft.kind(Model::PixelBudsPro2);
@@ -1151,25 +1220,25 @@ mod test {
         // The volume is missing while nothing is played.
         let info = MonitorId::Volume.info();
         let record = volume_record(Some(62.5));
-        assert_eq!(record.get("volume"), Some(&Value::Float(62.5)));
+        assert_eq!(record.get(&FieldId::from_static("volume")), Some(&Value::Float(62.5)));
         assert!(info.fields.iter().all(|f| record.get(&f.id).is_none_or(|v| f.kind.contains(v))));
         assert!(volume_record(None).is_empty());
 
-        let seal = BudSeal { verdict: SealVerdict::Good, fit: Some(100.0), noise: None };
-        let test = SealTest { left: seal, right: BudSeal { verdict: SealVerdict::NoResult, fit: None, noise: None } };
+        let seal = BudFit { verdict: FitVerdict::Good, fit: Some(100.0), noise: None };
+        let test = FitTest { left: seal, right: BudFit { verdict: FitVerdict::NoResult, fit: None, noise: None } };
 
         let record = test.to_record();
-        let Some(Value::Record(left)) = record.get("left") else {
+        let Some(Value::Record(left)) = record.get(&FieldId::from_static("left")) else {
             panic!("results of the left bud are a record");
         };
 
-        assert_eq!(left.get("seal"), Some(&Value::Choice(0)));
-        assert_eq!(left.get("fit"), Some(&Value::Float(100.0)));
-        assert_eq!(left.get("noise"), None);
+        assert_eq!(left.get(&FieldId::from_static("seal")), Some(&Value::Choice(0)));
+        assert_eq!(left.get(&FieldId::from_static("fit")), Some(&Value::Float(100.0)));
+        assert_eq!(left.get(&FieldId::from_static("noise")), None);
 
         // All fields are described.
-        let info = ActionId::EartipSealTest.info();
-        for (id, value) in &record.values {
+        let info = ActionId::EartipFitTest.info();
+        for (id, value) in record.iter() {
             let field = info.result.iter().find(|f| f.id == *id).unwrap();
             assert!(field.kind.contains(value), "{id}");
         }

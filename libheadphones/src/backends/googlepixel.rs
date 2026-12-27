@@ -4,20 +4,18 @@
 //! [`googlepixel::generic`]. This only forwards calls.
 
 use std::any::Any;
-use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
 
-use googlepixel::extras::{ActionId, MonitorId};
-use googlepixel::generic::{mute_record, volume_record, Property, PARAM_MUTED, PARAM_SOUND};
+use googlepixel::generic::Property;
 
 use tokio_util::sync::CancellationToken;
 
 use crate::action::{ActionInfo, MonitorInfo, Record};
 use crate::backend::{ChangeStream, Connection, DeviceOps, RecordStream};
 use crate::backends::{connect_error, until_error};
-use crate::change::Change;
+use crate::device::merge;
 use crate::description::Description;
 use crate::info::Battery;
 use crate::property::PropertyInfo;
@@ -85,15 +83,9 @@ impl DeviceOps for PixelBuds {
         async move {
             let properties: Vec<_> = properties.iter().map(|property| self.property(property)).collect();
             let known: Vec<_> = properties.iter().filter_map(|property| property.as_ref().ok().copied()).collect();
+            let values = self.service.read_properties(&known).await;
 
-            let mut values = self.service.read_properties(&known).await.into_iter();
-
-            properties.into_iter()
-                .map(|property| match property {
-                    Ok(_) => values.next().unwrap_or(Err(googlepixel::Error::NoData)).map_err(Error::from),
-                    Err(err) => Err(err),
-                })
-                .collect()
+            merge(properties, values.into_iter().map(|value| value.map_err(Error::from)))
         }.boxed()
     }
 
@@ -105,8 +97,7 @@ impl DeviceOps for PixelBuds {
 
     fn battery(&self) -> BoxFuture<'_, Result<Battery, Error>> {
         async move {
-            let battery = self.service.battery().await.map_err(Error::from)?;
-            Ok(battery.into())
+            self.service.battery_levels().await.map_err(Error::from)
         }.boxed()
     }
 
@@ -123,20 +114,7 @@ impl DeviceOps for PixelBuds {
         stop: CancellationToken,
     ) -> BoxFuture<'a, Result<Record, Error>> {
         async move {
-            let id: ActionId = action.id.parse().map_err(|_| Error::UnknownAction(action.id.clone()))?;
-
-            match id {
-                ActionId::TakeAudio => self.service.take_audio(stop).await.map_err(Error::from)?,
-                ActionId::EartipSealTestEnd => self.service.end_eartip_seal_test().await.map_err(Error::from)?,
-                ActionId::EartipSealTest => {
-                    let sound = params.get(PARAM_SOUND) == Some(&Value::Bool(true));
-                    let seal = self.service.test_eartip_seal(sound, stop).await.map_err(Error::from)?;
-
-                    return Ok(seal.to_record());
-                },
-            }
-
-            Ok(Record::new())
+            Ok(self.service.run_action(&action.id, &params, stop).await?)
         }.boxed()
     }
 
@@ -147,39 +125,17 @@ impl DeviceOps for PixelBuds {
         stop: CancellationToken,
     ) -> BoxFuture<'a, Result<RecordStream, Error>> {
         async move {
-            let id: MonitorId = monitor.id.parse().map_err(|_| Error::UnknownMonitor(monitor.id.clone()))?;
-
-            let records = match id {
-                MonitorId::HeadGestures => self.service.head_gestures(stop).await.map_err(Error::from)?
-                    .map(|gesture| gesture.map(|g| g.to_record()).map_err(Error::from))
-                    .boxed(),
-                MonitorId::MicMute => {
-                    let muted = params.get(PARAM_MUTED) == Some(&Value::Bool(true));
-
-                    self.service.mic_mute(muted, stop).await.map_err(Error::from)?
-                        .map(|muted| muted.map(mute_record).map_err(Error::from))
-                        .boxed()
-                },
-                MonitorId::Volume => self.service.volume(stop).await.map_err(Error::from)?
-                    .map(|volume| volume.map(volume_record).map_err(Error::from))
-                    .boxed(),
-            };
-
-            Ok(records)
+            let records = self.service.start_monitor(&monitor.id, &params, stop).await?;
+            Ok(records.map(|record| record.map_err(Error::from)).boxed())
         }.boxed()
     }
 
-    fn changes(&self, description: Arc<Description>) -> BoxFuture<'_, Result<ChangeStream, Error>> {
+    fn changes(&self) -> BoxFuture<'_, Result<ChangeStream, Error>> {
         async move {
-            let events = self.service.events()?;
-
-            let changes = until_error(events)
-                .flat_map(move |event| {
+            let changes = until_error(self.service.events()?)
+                .flat_map(|event| {
                     let changes: Vec<_> = match event {
-                        Ok(event) => event.to_changes().into_iter()
-                            .filter_map(|change| described(&description, change))
-                            .map(Ok)
-                            .collect(),
+                        Ok(event) => event.to_changes().into_iter().map(Ok).collect(),
                         Err(err) => vec![Err(err.into())],
                     };
 
@@ -191,47 +147,9 @@ impl DeviceOps for PixelBuds {
     }
 }
 
-/// The change, if it is about something in the description.
-fn described(description: &Description, change: Change) -> Option<Change> {
-    match &change {
-        Change::Property { id, .. } if description.property(id).is_none() => None,
-        _ => Some(change),
-    }
-}
-
 impl PixelBuds {
     /// The property of the vendor crate for a property of the description.
     fn property(&self, property: &PropertyInfo) -> Result<Property, Error> {
         Property::from_id(&property.id).ok_or_else(|| Error::UnknownProperty(property.id.clone()))
-    }
-}
-
-
-#[cfg(test)]
-mod test {
-    use googlepixel::settings::SettingId;
-    use googlepixel::Model;
-
-    use super::*;
-
-    #[test]
-    fn test_described() {
-        let description = Description {
-            vendor: "Google".into(),
-            model: crate::Model::Known("Pixel Buds Pro 2".into()),
-            form_factor: None,
-            properties: vec![SettingId::Mono.info(Model::PixelBudsPro2)],
-            actions: Vec::new(),
-            monitors: Vec::new(),
-            details: Vec::new(),
-            groups: Vec::new(),
-        };
-
-        let change = Change::Property { id: SettingId::Mono.id(), value: Some(Value::Bool(true)) };
-        assert_eq!(described(&description, change.clone()), Some(change));
-
-        // Changes of properties not in the description are not reported.
-        let change = Change::Property { id: SettingId::CaseSounds.id(), value: Some(Value::Bool(true)) };
-        assert_eq!(described(&description, change), None);
     }
 }

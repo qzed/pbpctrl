@@ -7,7 +7,7 @@ Supported devices:
 - Google Pixel Buds Pro and Pixel Buds Pro 2. Might or might not work on other Pixel Buds.
 - beyerdynamic AMIRON 300 and AVENTHO 300.
 
-Allows reading of battery levels, device details, and the state of the device, as well as reading and changing settings (noise control, equalizer, touch controls, ...), running actions such as the eartip seal test of the Pixel Buds, and monitoring changes.
+Allows reading of battery levels, device details, and the state of the device, as well as reading and changing settings (noise control, equalizer, touch controls, ...), running actions such as the eartip fit test of the Pixel Buds, and monitoring changes.
 
 
 ## Installation
@@ -34,7 +34,7 @@ To build install the binary via cargo, run
 ```sh
 cargo install hpctl --git https://github.com/qzed/pbpctrl/
 ```
-Building with sound support (used for the eartip seal test of the Pixel Buds) requires ALSA on Linux.
+Building with sound support (used for the eartip fit test of the Pixel Buds) requires ALSA on Linux.
 Use the `--no-default-features` option to build without it.
 Use the `--tag` option if you want to install a specific tag instead of the latest `main` branch.
 
@@ -83,10 +83,10 @@ $ hpctl set dolby-atmos head-tracking   # or off, fixed (AVENTHO 300)
 $ hpctl set sidetone 3                  # or off, 1 to 5 (AVENTHO 300)
 ```
 
-Run actions, e.g. to skip to the next track, or the eartip seal test of the Pixel Buds:
+Run actions, e.g. to skip to the next track, or the eartip fit test of the Pixel Buds:
 ```sh
 $ hpctl run next-track
-$ hpctl test eartip-seal
+$ hpctl test eartip-fit
 ```
 
 
@@ -95,7 +95,7 @@ $ hpctl test eartip-seal
 Use the `--json` option to get machine-readable output for any command:
 ```sh
 $ hpctl --json get anc-mode
-{"anc-mode":"active"}
+{"anc-mode":"anc"}
 $ hpctl --json battery
 {"case":{"charging":null,"percent":null,"remaining":null},"left":{"charging":"not-charging","percent":64,"remaining":null},"right":{"charging":"not-charging","percent":55,"remaining":null}}
 ```
@@ -110,7 +110,7 @@ Like `settings` and `status`, they take a group, e.g. `hpctl monitor settings no
 With `--json`, each line contains the full state, with values being `null` until they are known:
 ```sh
 $ hpctl --json monitor changes
-{"battery":{"case":{...},"left":{...},"right":{...}},"values":{"anc-mode":"active","left-in-case":false,"low-latency":false,"right-in-case":false,...}}
+{"battery":{"case":{...},"left":{...},"right":{...}},"values":{"anc-mode":"anc","left-in-case":false,"low-latency":false,"right-in-case":false,...}}
 ```
 The connection is kept open and reestablished if it is lost.
 

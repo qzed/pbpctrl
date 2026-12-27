@@ -29,6 +29,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Time limit for connecting again to restore a device.
 const RECOVER_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Time limit for completing what the device is still doing when interrupted.
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
 
 fn main() -> ExitCode {
     // Print log messages to stderr, so that the output can be used with pipes.
@@ -57,22 +60,15 @@ fn main() -> ExitCode {
 }
 
 async fn run(args: Args) -> Result<()> {
-    // Commands that stop gracefully on Ctrl-C, e.g. to restore the normal
-    // operation of the device. Others stop right away.
-    let graceful = matches!(
-        args.command,
-        Command::Run { .. } | Command::Monitor { .. } | Command::Test { .. } | Command::Source { .. },
-    );
-
     let stop = CancellationToken::new();
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
         stop.cancel();
 
-        if graceful {
-            eprintln!("Stopping, press Ctrl-C again to quit right away...");
-            let _ = tokio::signal::ctrl_c().await;
-        }
+        // May take a moment, e.g. to restore the normal operation of the
+        // device.
+        eprintln!("Stopping, press Ctrl-C again to quit right away...");
+        let _ = tokio::signal::ctrl_c().await;
     };
 
     // Stop properly instead of being terminated. On macOS, the latter may
@@ -85,14 +81,19 @@ async fn run(args: Args) -> Result<()> {
 
 async fn command(args: Args, stop: CancellationToken) -> Result<()> {
     let json = args.json;
-    let session = rfcomm::Session::new().await?;
     let registry = Registry::with_builtin();
 
-    if let Command::Devices = args.command {
-        return cmd_devices(&session, &registry, json).await;
-    }
+    let found = unless_stopped(&stop, async {
+        let session = rfcomm::Session::new().await?;
 
-    let found = find_device(&session, &registry, args.device).await?;
+        if let Command::Devices = args.command {
+            cmd_devices(&session, &registry, json).await?;
+            return Ok(None);
+        }
+        find_device(&session, &registry, args.device).await.map(Some)
+    });
+
+    let Some(found) = found.await? else { return Ok(()) };
     let ctx = Ctx { found, json, stop };
 
     match args.command {
@@ -104,25 +105,54 @@ async fn command(args: Args, stop: CancellationToken) -> Result<()> {
             },
         },
         command => {
-            let (device, mut driver) = connect(&ctx.found).await?;
-
             let mut recovery = None;
-            let result = drive(&mut driver, execute(&ctx, &device, &mut recovery, command)).await;
+            let result = execute(&ctx, &mut recovery, command).await;
 
-            match (result, recovery) {
-                (Err(err), Some(recovery)) if is_connection_lost(&err) => {
-                    recover(&ctx, &recovery).await;
-                    Err(err)
-                },
-                (result, _) => result,
+            if let (Err(err), Some(recovery)) = (&result, recovery) && is_unreachable(err) {
+                recover(&ctx, &recovery).await;
             }
+            result
         },
     }
 }
 
-/// Run a command on a connected device. Sets `recovery` to the action that
+/// Run a task until it has completed or is interrupted.
+async fn unless_stopped<T>(stop: &CancellationToken, task: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::select! {
+        res = task => res,
+        () = stop.cancelled() => anyhow::bail!("interrupted"),
+    }
+}
+
+/// Connect to the device and run a command. Sets `recovery` to the action that
 /// restores the normal operation of the device while it is changed.
-async fn execute(ctx: &Ctx, device: &Device, recovery: &mut Option<ActionId>, command: Command) -> Result<()> {
+async fn execute(ctx: &Ctx, recovery: &mut Option<ActionId>, command: Command) -> Result<()> {
+    let (device, mut driver) = connect(ctx).await?;
+
+    // Actions take care of being interrupted.
+    let is_action = matches!(
+        command,
+        Command::Run { .. } | Command::Test { .. } | Command::Source { command: SourceCommand::Take },
+    );
+    let command = execute_on(ctx, &device, recovery, command);
+
+    let task = async {
+        if is_action {
+            return command.await;
+        }
+
+        let result = unless_stopped(&ctx.stop, command).await;
+
+        // Settings are changed completely, even if interrupted.
+        let _ = tokio::time::timeout(STOP_TIMEOUT, device.shut_down()).await;
+        result
+    };
+
+    drive(&mut driver, task).await
+}
+
+/// Run a command on a connected device, see [`execute`].
+async fn execute_on(ctx: &Ctx, device: &Device, recovery: &mut Option<ActionId>, command: Command) -> Result<()> {
     match command {
         Command::Info => cmd_info(ctx, device).await,
         Command::Battery => cmd_battery(ctx, device).await,
@@ -139,14 +169,14 @@ async fn execute(ctx: &Ctx, device: &Device, recovery: &mut Option<ActionId>, co
         Command::Cycle { id, reverse } => cmd_cycle(ctx, device, &id, reverse).await,
         Command::Eq { gains, preview } => cmd_eq(ctx, device, &gains, preview).await,
         Command::Actions { all } => cmd_actions(ctx, device, all).await,
-        Command::Run { id, params } => cmd_run(ctx, device, recovery, &id, &params).await,
+        Command::Run { id, params } => cmd_run(ctx, device, recovery, id.parse()?, &params).await,
         Command::Source { command: SourceCommand::Show } => cmd_source_show(ctx, device).await,
         Command::Source { command: SourceCommand::Take } => {
-            cmd_run(ctx, device, recovery, "take-audio", &[]).await
+            cmd_run(ctx, device, recovery, known::action::TAKE_AUDIO, &[]).await
         },
-        Command::Test { command: TestCommand::EartipSeal { no_sound } } => {
-            let sound = format!("sound={}", if no_sound { "off" } else { "on" });
-            cmd_run(ctx, device, recovery, "eartip-seal-test", &[sound]).await
+        Command::Test { command: TestCommand::EartipFit { no_sound } } => {
+            let sound = format!("{}={}", known::param::SOUND, if no_sound { "off" } else { "on" });
+            cmd_run(ctx, device, recovery, known::action::EARTIP_FIT_TEST, &[sound]).await
         },
         Command::Devices | Command::Monitor { .. } => unreachable!("handled before connecting"),
     }
@@ -181,9 +211,16 @@ async fn drive<T>(driver: &mut Driver, task: impl Future<Output = Result<T>>) ->
 
 /// Whether the error means that the connection has been lost.
 fn is_connection_lost(err: &anyhow::Error) -> bool {
-    err.chain()
-        .filter_map(|e| e.downcast_ref::<Error>())
-        .any(Error::is_connection_lost)
+    errors(err).any(Error::is_connection_lost)
+}
+
+/// Whether the error means that the device could not be reached.
+fn is_unreachable(err: &anyhow::Error) -> bool {
+    errors(err).any(Error::is_unreachable)
+}
+
+fn errors(err: &anyhow::Error) -> impl Iterator<Item = &Error> {
+    err.chain().filter_map(|e| e.downcast_ref())
 }
 
 /// The supported device with the given address, or the first connected one.
@@ -203,19 +240,24 @@ async fn find_device(session: &rfcomm::Session, registry: &Registry, address: Op
     }
 }
 
-async fn connect(found: &Found) -> Result<Connection> {
-    tokio::time::timeout(CONNECT_TIMEOUT, found.connect()).await
-        .unwrap_or_else(|_| Err(match found.info.connected {
-            true => Error::not_accepted(rfcomm::Error::Timeout),
-            false => Error::bluetooth(rfcomm::Error::Timeout),
-        }))
-        .context("failed to connect to the device")
+async fn connect(ctx: &Ctx) -> Result<Connection> {
+    let connect = async {
+        tokio::time::timeout(CONNECT_TIMEOUT, ctx.found.connect()).await
+            .unwrap_or_else(|_| Err(match ctx.found.info.connected {
+                true => Error::not_accepted(rfcomm::Error::Timeout),
+                false => Error::bluetooth(rfcomm::Error::Timeout),
+            }))
+            .context("failed to connect to the device")
+    };
+
+    unless_stopped(&ctx.stop, connect).await
 }
 
-/// Restore the normal operation of the device with the given action after
-/// the connection has been lost while it was changed, e.g. during a test.
+/// Restore the normal operation of the device with the given action if it could
+/// not be reached for that before, e.g. as the connection has been lost during
+/// a test.
 async fn recover(ctx: &Ctx, action: &ActionId) {
-    eprintln!("Connection lost, reconnecting to restore the device...");
+    eprintln!("The device could not be reached, reconnecting to restore it...");
 
     let task = async {
         let (device, mut driver) = tokio::time::timeout(RECOVER_TIMEOUT, ctx.found.reconnect()).await
@@ -389,7 +431,7 @@ async fn cmd_properties(ctx: &Ctx, device: &Device, kind: Kind, group: Option<St
         .any(|p| p.writable_when.as_ref().is_some_and(|r| r.condition.depends_on_battery()));
 
     let battery = if show_battery || requires_battery {
-        if_known(device.battery().await)?
+        Error::if_known(device.battery().await)?
     } else {
         None
     };
@@ -561,7 +603,7 @@ async fn cmd_describe(ctx: &Ctx, device: &Device, id: &str) -> Result<()> {
         lines.extend(fields("Parameter", &action.params));
         lines.extend(fields("Result", &action.result));
 
-        if action.long_running {
+        if action.duration.is_some() {
             lines.push(("Note".into(), "runs until done or stopped via Ctrl-C".into()));
         }
 
@@ -654,19 +696,6 @@ async fn cmd_get(ctx: &Ctx, device: &Device, ids: &[String]) -> Result<()> {
                 print_line(format!("{id}: {value}"))?;
             }
             Ok(())
-        },
-    }
-}
-
-/// Treat values that cannot be read as not known. Only fails if the connection
-/// has been lost.
-fn if_known<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(err) if err.is_connection_lost() => Err(err),
-        Err(err) => {
-            tracing::debug!("failed to read: {err}");
-            Ok(None)
         },
     }
 }
@@ -930,9 +959,8 @@ fn parse_params(params: &[FieldInfo], args: &[String]) -> Result<Record> {
     Ok(record)
 }
 
-async fn cmd_run(ctx: &Ctx, device: &Device, recovery: &mut Option<ActionId>, id: &str, params: &[String]) -> Result<()> {
+async fn cmd_run(ctx: &Ctx, device: &Device, recovery: &mut Option<ActionId>, id: ActionId, params: &[String]) -> Result<()> {
     let description = device.describe().await?;
-    let id: ActionId = id.parse()?;
 
     let Some(action) = description.action(&id) else {
         if description.monitors.iter().any(|m| m.id == id.as_str()) {
@@ -943,7 +971,7 @@ async fn cmd_run(ctx: &Ctx, device: &Device, recovery: &mut Option<ActionId>, id
 
     let params = parse_params(&action.params, params)?;
 
-    if action.long_running {
+    if action.duration.is_some() {
         eprintln!("Running, press Ctrl-C to stop...");
     }
 
@@ -981,7 +1009,7 @@ fn print_lines(lines: &[output::Line], indent: &str) -> Result<()> {
 }
 
 async fn cmd_source_show(ctx: &Ctx, device: &Device) -> Result<()> {
-    let id = PropertyId::from_static("other-device-playing");
+    let id = known::property::OTHER_DEVICE_PLAYING;
 
     let description = device.describe().await?;
     anyhow::ensure!(description.property(&id).is_some(), Error::Unsupported);
@@ -1041,7 +1069,7 @@ impl Watch {
 /// Print the values that the device reports changes of, followed by the
 /// changes, reconnecting when the connection is lost.
 async fn cmd_monitor_changes(ctx: &Ctx, watch: Watch) -> Result<()> {
-    let (device, mut driver) = connect(&ctx.found).await?;
+    let (device, mut driver) = connect(ctx).await?;
     let description = drive(&mut driver, async { Ok(device.describe().await?) }).await?;
     anyhow::ensure!(reports_changes(&description), "the device does not report changes");
     let store = Store::new(description.clone());
@@ -1098,7 +1126,7 @@ async fn print_changes(ctx: &Ctx, store: &Store, printed: &mut Printed) -> Resul
     loop {
         // Values read while connecting are printed once all are known.
         let snapshot = watch.borrow_and_update().clone();
-        if snapshot.is_connected() {
+        if snapshot.is_current() {
             printed.update(ctx, &snapshot)?;
         }
 
@@ -1176,7 +1204,7 @@ impl Printed {
 /// Print the records of a monitor, reconnecting when the connection is lost.
 async fn cmd_monitor(ctx: &Ctx, id: &str, params: &[String]) -> Result<()> {
     let id: MonitorId = id.parse()?;
-    let mut connection = Some(connect(&ctx.found).await?);
+    let mut connection = Some(connect(ctx).await?);
 
     // Last reported record, to start with its state after reconnecting.
     let mut last: Option<Record> = None;
@@ -1206,12 +1234,8 @@ async fn cmd_monitor(ctx: &Ctx, id: &str, params: &[String]) -> Result<()> {
             };
 
             let mut params = parse_params(&monitor.params, params)?;
-
-            // Parameters with the ID of a field are the state to start with.
-            for param in &monitor.params {
-                if let Some(value) = last.as_ref().and_then(|last| last.get(&param.id)) {
-                    params.set(param.id.clone(), value.clone());
-                }
+            if let Some(last) = &last {
+                params = monitor.resume(params, last);
             }
 
             let mut records = device.monitor(&id, params, ctx.stop.clone()).await?;

@@ -120,7 +120,7 @@ fn print_fields(kind: &str, fields: &[FieldInfo]) {
 }
 
 fn print_record(fields: &[FieldInfo], record: &Record) {
-    let values: Vec<_> = record.values.iter()
+    let values: Vec<_> = record.iter()
         .map(|(id, value)| match fields.iter().find(|f| f.id == *id) {
             Some(field) => format!("{}: {}", field.info.title(), field.kind.label(value)),
             None => format!("{id}: {value}"),

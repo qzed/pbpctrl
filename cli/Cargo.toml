@@ -10,7 +10,7 @@ repository = "https://github.com/qzed/pbpctrl"
 [features]
 default = ["sound"]
 
-# Play a sound for the eartip seal test of the Pixel Buds. Requires ALSA on
+# Play a sound for the eartip fit test of the Pixel Buds. Requires ALSA on
 # Linux.
 sound = ["headphones/sound"]
 

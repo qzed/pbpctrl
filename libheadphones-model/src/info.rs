@@ -264,7 +264,7 @@ impl fmt::Display for ChargingState {
 
 /// Serialization of an optional duration in whole seconds.
 #[cfg(feature = "serde")]
-mod seconds {
+pub(crate) mod seconds {
     use std::time::Duration;
 
     use serde::{Deserialize, Deserializer, Serialize, Serializer};

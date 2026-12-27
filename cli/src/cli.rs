@@ -206,7 +206,7 @@ pub enum TestCommand {
     /// If no sound is played, start playing music before running the test.
     /// Steady music with a lot of bass works best. The test may fail if the
     /// music is too quiet.
-    EartipSeal {
+    EartipFit {
         /// Do not play the test sound (requires playing other audio instead)
         #[arg(long)]
         no_sound: bool,
