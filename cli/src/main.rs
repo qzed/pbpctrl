@@ -389,7 +389,7 @@ async fn cmd_properties(ctx: &Ctx, device: &Device, kind: Kind, group: Option<St
         .any(|p| p.writable_when.as_ref().is_some_and(|r| r.condition.depends_on_battery()));
 
     let battery = if description.features.battery && (show_battery || requires_battery) {
-        Some(device.battery().await?)
+        if_known(device.battery().await)?
     } else {
         None
     };
@@ -658,6 +658,19 @@ async fn cmd_get(ctx: &Ctx, device: &Device, ids: &[String]) -> Result<()> {
     }
 }
 
+/// Treat values that cannot be read as not known. Only fails if the connection
+/// has been lost.
+fn if_known<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if err.is_connection_lost() => Err(err),
+        Err(err) => {
+            tracing::debug!("failed to read: {err}");
+            Ok(None)
+        },
+    }
+}
+
 /// Refuse to change a setting that cannot be changed right now, e.g. a level
 /// that only applies in another mode.
 async fn check_writable(device: &Device, property: &PropertyInfo) -> Result<()> {
@@ -666,21 +679,13 @@ async fn check_writable(device: &Device, property: &PropertyInfo) -> Result<()> 
     };
 
     // If something cannot be read, leave it to the device.
-    fn known<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
-        match result {
-            Ok(value) => Ok(Some(value)),
-            Err(err) if err.is_connection_lost() => Err(err),
-            Err(_) => Ok(None),
-        }
-    }
-
     let ids: Vec<_> = required.condition.properties().into_iter().cloned().collect();
     let values = device.get_many(&ids).await?.into_iter()
-        .map(known)
+        .map(if_known)
         .collect::<Result<Vec<_>, _>>()?;
 
     let battery = if required.condition.depends_on_battery() {
-        known(device.battery().await)?
+        if_known(device.battery().await)?
     } else {
         None
     };
@@ -745,6 +750,8 @@ async fn cmd_cycle(ctx: &Ctx, device: &Device, id: &str, reverse: bool) -> Resul
         },
         _ => anyhow::bail!("{id} is no switch or choice, use \"set\" instead"),
     };
+
+    check_writable(device, &property).await?;
 
     if let Some(interruption) = property.interruption {
         eprintln!("{}", output::interruption(interruption));
