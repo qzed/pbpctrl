@@ -12,6 +12,9 @@ pub mod shared;
 pub mod states;
 pub mod types;
 
+#[cfg(test)]
+mod fake;
+
 #[cfg_attr(not(feature = "sound"), path = "sound_stub.rs")]
 mod sound;
 

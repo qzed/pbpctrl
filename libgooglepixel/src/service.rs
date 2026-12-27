@@ -140,6 +140,10 @@ struct State {
     model: OnceCell<Model>,
     supported: OnceCell<Vec<SettingId>>,
 
+    /// Held while changing the hold gesture of one bud, which reads and writes
+    /// the ones of both.
+    hold: tokio::sync::Mutex<()>,
+
     // The buds end a subscription when subscribing to the same stream again,
     // so each stream is shared.
     runtime_info: Shared<RuntimeInfo>,
@@ -153,6 +157,7 @@ impl Default for State {
         Self {
             model: OnceCell::new(),
             supported: OnceCell::new(),
+            hold: Default::default(),
             runtime_info: Shared::new(true),
             settings_changes: Shared::new(false),
             quiet_mode_status: Shared::new(true),
@@ -550,6 +555,8 @@ impl Service {
             return Err(Error::InvalidValue);
         }
 
+        let _guard = self.state.hold.lock().await;
+
         let mut value = self.call_setting(self.maestro().read_setting(raw::id::GestureControl)).await?;
         if left {
             value.left = action;
@@ -936,6 +943,36 @@ fn merge_hardware_config(a: Option<HardwareConfig>, b: Option<HardwareConfig>) -
 #[cfg(test)]
 mod test {
     use super::*;
+
+    use maestro::service::settings::{GestureControl, RegularActionTarget};
+
+    use crate::fake::{Buds, LATENCY};
+
+    /// The hold gestures of both buds are written at once.
+    #[tokio::test(start_paused = true)]
+    async fn test_set_hold() {
+        let (service, buds) = Buds::connect();
+        let action = RegularActionTarget::AssistantQuery;
+
+        let results = tokio::join!(
+            service.set(SettingValue::HoldLeft(action)),
+            service.set(SettingValue::HoldRight(action)),
+        );
+
+        assert!(matches!(results, (Ok(()), Ok(()))));
+        assert_eq!(*buds.hold.lock().unwrap(), GestureControl { left: action, right: action });
+    }
+
+    /// The response to an aborted request is not used for the next one.
+    #[tokio::test(start_paused = true)]
+    async fn test_aborted_read() {
+        let (service, _buds) = Buds::connect();
+
+        assert!(tokio::time::timeout(LATENCY / 2, service.get(SettingId::Mono)).await.is_err());
+
+        assert_eq!(service.get(SettingId::Multipoint).await.unwrap(), SettingValue::Multipoint(true));
+        assert_eq!(service.get(SettingId::Mono).await.unwrap(), SettingValue::Mono(true));
+    }
 
     #[test]
     fn test_merge_hardware_config() {
