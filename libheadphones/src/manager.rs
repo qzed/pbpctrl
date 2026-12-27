@@ -207,6 +207,7 @@ impl Manager {
         let mut lost = false;
         loop {
             let (device, mut driver) = connect(&*target, lost, |err| managed.failed(err)).await;
+            managed.connected();
 
             let err = tokio::select! {
                 res = &mut driver => res.err().unwrap_or(Error::ConnectionLost(None)),
@@ -396,7 +397,6 @@ impl ManagedDevice {
                 self.inner.status.send_modify(|s| {
                     s.state = State::Ready;
                     s.device = Some(device.clone());
-                    s.error = None;
                 });
             }
 
@@ -423,6 +423,11 @@ impl ManagedDevice {
     /// An attempt to connect has failed.
     fn failed(&self, err: Error) {
         self.inner.status.send_modify(|status| status.error = Some(Arc::new(err)));
+    }
+
+    /// An attempt to connect has succeeded. The values are read next.
+    fn connected(&self) {
+        self.inner.status.send_if_modified(|status| status.error.take().is_some());
     }
 
     fn rename(&self, name: Option<String>) {
@@ -747,6 +752,9 @@ mod test {
         attempts: AtomicU32,
         value: Mutex<bool>,
 
+        /// Time it takes to read the value.
+        delay: Mutex<Duration>,
+
         /// Drop to close the connection.
         connection: Mutex<Option<oneshot::Sender<()>>>,
     }
@@ -898,7 +906,11 @@ mod test {
         }
 
         fn get<'a>(&'a self, _property: &'a PropertyInfo) -> BoxFuture<'a, Result<Value, Error>> {
-            async { Ok(Value::Bool(*self.0.value.lock().unwrap())) }.boxed()
+            async move {
+                let delay = *self.0.delay.lock().unwrap();
+                sleep(delay).await;
+                Ok(Value::Bool(*self.0.value.lock().unwrap()))
+            }.boxed()
         }
 
         fn set<'a>(&'a self, _property: &'a PropertyInfo, value: Value) -> BoxFuture<'a, Result<(), Error>> {
@@ -1037,9 +1049,13 @@ mod test {
         assert!(matches!(*status.error.unwrap(), Error::NotAccepted(_)));
 
         // Replaced by the error of the next one.
+        *fake.0.delay.lock().unwrap() = Duration::from_secs(1);
         *fake.0.stuck.lock().unwrap() = false;
         device.watch().wait_for(|s| matches!(s.error.as_deref(), Some(Error::NoResponse))).await.unwrap();
 
+        // Cleared once connected, while still reading the values.
+        let status = device.watch().wait_for(|s| s.error.is_none()).await.unwrap().clone();
+        assert_eq!(status.state, State::Connecting);
         assert!(wait(&device, State::Ready).await.error.is_none());
 
         // Not kept when the device is disconnected.
