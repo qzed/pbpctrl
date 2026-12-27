@@ -326,6 +326,16 @@ impl Handle {
             }
         };
 
+        // The receiver does not end when the connection is closed, as we hold a
+        // sender ourselves.
+        let response = async {
+            tokio::select! {
+                biased;
+                result = response => result,
+                () = self.outgoing.closed() => Err(Error::Disconnected),
+            }
+        };
+
         tokio::time::timeout(self.timeout, response).await
             .map_err(|_| Error::Timeout)?
     }
@@ -371,6 +381,22 @@ mod test {
 
         assert!(Frame::is_start(0x05, 0x5d));
         assert!(!Frame::is_start(0x05, 0x10));
+    }
+
+    /// Fails right away if the connection is lost while waiting.
+    #[tokio::test(start_paused = true)]
+    async fn test_disconnected() {
+        let (handle, mut port) = channel();
+        let start = tokio::time::Instant::now();
+
+        let device = async {
+            port.outgoing.recv().await.unwrap();
+            drop(port);
+        };
+
+        let (result, ()) = tokio::join!(handle.call(0x0a00, &[][..]), device);
+        assert!(matches!(result, Err(Error::Disconnected)));
+        assert!(start.elapsed() < DEFAULT_TIMEOUT);
     }
 
     #[tokio::test]
