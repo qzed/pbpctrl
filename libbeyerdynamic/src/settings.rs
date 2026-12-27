@@ -105,6 +105,7 @@ const WEARING: u8 = 0x64;
 const DOLBY: u8 = 0x7c;
 
 impl SettingId {
+    /// All settings, in the order to show them.
     pub const ALL: [SettingId; 20] = [
         SettingId::AncMode,
         SettingId::AncLevel,
@@ -112,20 +113,20 @@ impl SettingId {
         SettingId::WindNoiseReduction,
         SettingId::AdaptiveAnc,
         SettingId::EqPreset,
-        SettingId::AutoOff,
-        SettingId::VoiceAssistant,
         SettingId::VoicePrompts,
         SettingId::VoicePromptLanguage,
         SettingId::WearingPlayPause,
         SettingId::WearingCalls,
         SettingId::WearingTouchControls,
         SettingId::LowLatency,
-        SettingId::LedBrightness,
         SettingId::Sidetone,
         SettingId::SidetoneLevel,
         SettingId::DolbyAtmos,
         SettingId::HeadTracking,
         SettingId::Ldac,
+        SettingId::VoiceAssistant,
+        SettingId::LedBrightness,
+        SettingId::AutoOff,
     ];
 
     /// Settings supported by the given model, according to the app. Devices
@@ -139,8 +140,6 @@ impl SettingId {
             SettingId::WindNoiseReduction,
             SettingId::AdaptiveAnc,
             SettingId::EqPreset,
-            SettingId::AutoOff,
-            SettingId::VoiceAssistant,
             SettingId::VoicePrompts,
             SettingId::VoicePromptLanguage,
             SettingId::WearingPlayPause,
@@ -149,6 +148,8 @@ impl SettingId {
             SettingId::LowLatency,
             SettingId::Sidetone,
             SettingId::Ldac,
+            SettingId::VoiceAssistant,
+            SettingId::AutoOff,
         ];
 
         const AVENTHO_300: &[SettingId] = &[
@@ -156,18 +157,18 @@ impl SettingId {
             SettingId::AncLevel,
             SettingId::TransparencyLevel,
             SettingId::EqPreset,
-            SettingId::AutoOff,
-            SettingId::VoiceAssistant,
             SettingId::VoicePrompts,
             SettingId::VoicePromptLanguage,
             SettingId::WearingPlayPause,
             SettingId::WearingCalls,
             SettingId::WearingTouchControls,
-            SettingId::LedBrightness,
             SettingId::Sidetone,
             SettingId::SidetoneLevel,
             SettingId::DolbyAtmos,
             SettingId::HeadTracking,
+            SettingId::VoiceAssistant,
+            SettingId::LedBrightness,
+            SettingId::AutoOff,
         ];
 
         match model {
@@ -420,11 +421,13 @@ impl SettingId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Group {
     NoiseControl,
+    Equalizer,
     Sound,
-    Controls,
+    TouchControls,
+    Wearing,
     Calls,
     VoicePrompts,
-    Connection,
+    Playback,
     Device,
     Firmware,
     SerialNumbers,
@@ -433,13 +436,15 @@ pub enum Group {
 
 impl Group {
     /// All groups, in the order to show them.
-    pub const ALL: [Group; 10] = [
+    pub const ALL: [Group; 12] = [
         Group::NoiseControl,
+        Group::Equalizer,
         Group::Sound,
-        Group::Controls,
+        Group::TouchControls,
+        Group::Wearing,
         Group::Calls,
         Group::VoicePrompts,
-        Group::Connection,
+        Group::Playback,
         Group::Device,
         Group::Firmware,
         Group::SerialNumbers,
@@ -450,11 +455,13 @@ impl Group {
     pub fn name(&self) -> &'static str {
         match self {
             Self::NoiseControl => "noise-control",
+            Self::Equalizer => "equalizer",
             Self::Sound => "sound",
-            Self::Controls => "controls",
+            Self::TouchControls => "touch-controls",
+            Self::Wearing => "wearing",
             Self::Calls => "calls",
             Self::VoicePrompts => "voice-prompts",
-            Self::Connection => "connection",
+            Self::Playback => "playback",
             Self::Device => "device",
             Self::Firmware => "firmware",
             Self::SerialNumbers => "serial-numbers",
@@ -462,16 +469,22 @@ impl Group {
         }
     }
 
-    /// Short human-readable name of this group.
-    pub fn label(&self) -> &'static str {
+    /// Short human-readable name of this group on the given model.
+    pub fn label(&self, model: Model) -> &'static str {
         match self {
             Self::NoiseControl => "Noise control",
+            Self::Equalizer => "Equalizer",
             Self::Sound => "Sound",
-            Self::Controls => "Controls",
+            Self::TouchControls => "Touch controls",
+            Self::Wearing => "Wear detection",
             Self::Calls => "Calls",
             Self::VoicePrompts => "Voice prompts",
-            Self::Connection => "Connection",
-            Self::Device => "Device",
+            Self::Playback => "Playback",
+            Self::Device => match model.is_earbuds() {
+                Some(true) => "Earbuds",
+                Some(false) => "Headphones",
+                None => "Device",
+            },
             Self::Firmware => "Firmware",
             Self::SerialNumbers => "Serial numbers",
             Self::Hardware => "Hardware",
@@ -519,17 +532,21 @@ fn bool(payload: &[u8]) -> Result<bool, InvalidPayload> {
 
 
 impl SettingId {
-    /// Group this setting belongs to.
-    pub fn group(&self) -> Group {
+    /// Group this setting belongs to on the given model.
+    pub fn group(&self, model: Model) -> Group {
         match self {
             Self::AncMode | Self::AncLevel | Self::TransparencyLevel | Self::WindNoiseReduction | Self::AdaptiveAnc => {
                 Group::NoiseControl
             },
-            Self::EqPreset | Self::DolbyAtmos | Self::HeadTracking => Group::Sound,
-            Self::VoiceAssistant | Self::WearingPlayPause | Self::WearingTouchControls => Group::Controls,
-            Self::WearingCalls | Self::Sidetone | Self::SidetoneLevel => Group::Calls,
+            Self::EqPreset => Group::Equalizer,
+            Self::DolbyAtmos | Self::HeadTracking | Self::LowLatency | Self::Ldac => Group::Sound,
+            Self::WearingPlayPause | Self::WearingCalls | Self::WearingTouchControls => Group::Wearing,
+            Self::Sidetone | Self::SidetoneLevel => Group::Calls,
             Self::VoicePrompts | Self::VoicePromptLanguage => Group::VoicePrompts,
-            Self::LowLatency | Self::Ldac => Group::Connection,
+            // The touch controls of the AVENTHO 300 cannot be changed, so
+            // there is no such group.
+            Self::VoiceAssistant if model == Model::Aventho300 => Group::Device,
+            Self::VoiceAssistant => Group::TouchControls,
             Self::AutoOff | Self::LedBrightness => Group::Device,
         }
     }
@@ -543,13 +560,13 @@ impl SettingId {
             Self::WindNoiseReduction => "Wind noise reduction",
             Self::AdaptiveAnc => "Adaptive noise cancelling",
             Self::EqPreset => "EQ preset",
-            Self::AutoOff => "Auto-off",
+            Self::AutoOff => "Auto power-off",
             Self::VoiceAssistant => "Voice assistant",
             Self::VoicePrompts => "Voice prompts",
-            Self::VoicePromptLanguage => "Voice prompt language",
-            Self::WearingPlayPause => "Wearing detection: playback",
-            Self::WearingCalls => "Wearing detection: calls",
-            Self::WearingTouchControls => "Wearing detection: touch controls",
+            Self::VoicePromptLanguage => "Language",
+            Self::WearingPlayPause => "Auto play/pause",
+            Self::WearingCalls => "Auto answer/end calls",
+            Self::WearingTouchControls => "Disable touch controls when not worn",
             Self::LowLatency => "Low latency mode",
             Self::LedBrightness => "LED brightness",
             Self::Sidetone => "Sidetone",
@@ -560,7 +577,6 @@ impl SettingId {
         }
     }
 
-    /// Human-readable description of this setting.
     /// The ANC mode in which the device applies this setting, if it only
     /// applies it in one. Otherwise, it acknowledges a write but keeps the
     /// previous value.
@@ -572,6 +588,7 @@ impl SettingId {
         }
     }
 
+    /// Human-readable description of this setting.
     pub fn description(&self) -> &'static str {
         match self {
             Self::AncMode => "Active noise cancelling, transparency, or neither.",
@@ -753,6 +770,8 @@ impl SettingValue {
             Self::EqPreset(EqPreset::Neutral) => "Neutral",
             Self::EqPreset(EqPreset::Speech) => "Speech",
             Self::AutoOff(AutoOff::Never) => "Never",
+            Self::AutoOff(AutoOff::After { minutes: 60 }) => "1 hour",
+            Self::AutoOff(AutoOff::After { minutes }) if minutes % 60 == 0 => return format!("{} hours", minutes / 60),
             Self::AutoOff(AutoOff::After { minutes }) => return format!("{minutes} minutes"),
             Self::VoicePromptLanguage(Language::Chinese) => "Chinese",
             Self::VoicePromptLanguage(Language::English) => "English",
@@ -946,6 +965,8 @@ mod test {
     fn test_labels() {
         assert_eq!(SettingValue::AutoOff(AutoOff::After { minutes: 15 }).to_string(), "15min");
         assert_eq!(SettingValue::AutoOff(AutoOff::After { minutes: 15 }).label(), "15 minutes");
+        assert_eq!(SettingValue::AutoOff(AutoOff::After { minutes: 60 }).label(), "1 hour");
+        assert_eq!(SettingValue::AutoOff(AutoOff::After { minutes: 360 }).label(), "6 hours");
     }
 
     #[test]

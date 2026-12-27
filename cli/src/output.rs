@@ -5,7 +5,8 @@ use std::io::Write;
 use serde_json::{json, Map, Value as Json};
 
 use headphones::{
-    Battery, BatteryLevel, Choice, Condition, Description, Error, FieldInfo, PropertyInfo, Record, Value, ValueKind,
+    Battery, BatteryLevel, Choice, Condition, Description, Error, FieldInfo, Interruption, PropertyId, PropertyInfo,
+    Record, Value, ValueKind,
 };
 
 
@@ -36,6 +37,7 @@ pub fn value(kind: &ValueKind, value: &Value) -> Json {
         (_, Value::Float(v)) => json!(v),
         (_, Value::Choice(number)) => json!(number),
         (_, Value::Flags(numbers)) => json!(numbers),
+        (_, Value::Gains(gains)) => json!(gains),
         (_, Value::Text(text)) => json!(text),
         (ValueKind::Record(fields), Value::Record(r)) => record(fields, r),
         (_, Value::Record(r)) => record(&[], r),
@@ -103,7 +105,7 @@ pub fn record_lines(fields: &[FieldInfo], record: &Record) -> Vec<Line> {
     record.values.iter()
         .map(|(id, v)| {
             let field = fields.iter().find(|f| f.id == *id);
-            let label = field.map(|f| f.label.clone()).unwrap_or_else(|| id.to_string());
+            let label = field.map(|f| f.info.title()).unwrap_or_else(|| id.to_string());
 
             match (field.map(|f| &f.kind), v) {
                 (Some(ValueKind::Record(inner)), Value::Record(r)) => Line::Record(label, record_lines(inner, r)),
@@ -203,6 +205,10 @@ pub fn offered(kind: &ValueKind) -> String {
             let at_least = if *min > 0 { format!(", at least {min}") } else { String::new() };
             format!("any of {}{at_least}, separated by commas", names(choices))
         },
+        ValueKind::Gains { bands, min, max, step } => {
+            let step = step.map(|s| format!(" in steps of {s}")).unwrap_or_default();
+            format!("{} gains, {min}..{max} dB{step}, separated by commas", bands.len())
+        },
         ValueKind::Text { min_bytes, max_bytes } => match max_bytes {
             Some(max) => format!("text of {min_bytes} to {max} bytes"),
             None => "text".into(),
@@ -247,15 +253,59 @@ pub fn error_kind(err: &Error) -> &'static str {
     }
 }
 
-/// When a setting can be changed, e.g. `only while anc-mode is anc`, with
-/// the values in the form accepted by `set`. Choices are named by the ones
-/// excluded if they are fewer, e.g. `not while anc-mode is inactive`.
+/// What happens to the connection when changing a setting.
+pub fn interruption(interruption: Interruption) -> &'static str {
+    match interruption {
+        Interruption::Reconnect => "The device disconnects for a moment to apply this change.",
+        Interruption::Restart => "The device restarts to apply this change, and is not available for a while.",
+    }
+}
+
+/// When a condition holds, e.g. `only while anc-mode is anc`, with the values
+/// in the form accepted by `set`. Choices are named by the ones excluded if
+/// they are fewer, e.g. `not while anc-mode is inactive`.
 pub fn condition(description: &Description, condition: &Condition) -> String {
-    let id = &condition.property;
+    match condition {
+        Condition::Is { property, values } => {
+            let (values, excluded) = values_or_excluded(description, property, values);
+            let when = if excluded { "not while" } else { "only while" };
+            format!("{when} {property} is {values}")
+        },
+        condition => format!("only while {}", clause(description, condition)),
+    }
+}
+
+/// A condition as part of a sentence, e.g. `gestures is on and (a is on or b
+/// is on)`.
+fn clause(description: &Description, condition: &Condition) -> String {
+    let join = |conditions: &[Condition], separator: &str| {
+        let clauses: Vec<_> = conditions.iter()
+            .map(|condition| match condition {
+                Condition::Is { .. } => clause(description, condition),
+                condition => format!("({})", clause(description, condition)),
+            })
+            .collect();
+
+        clauses.join(separator)
+    };
+
+    match condition {
+        Condition::Is { property, values } => {
+            let (values, excluded) = values_or_excluded(description, property, values);
+            format!("{property} is {}{values}", if excluded { "not " } else { "" })
+        },
+        Condition::All(conditions) => join(conditions, " and "),
+        Condition::Any(conditions) => join(conditions, " or "),
+    }
+}
+
+/// List of the given values of a property, or of the choices excluded, if
+/// these are fewer. Whether it is the latter is returned as well.
+fn values_or_excluded(description: &Description, id: &PropertyId, values: &[Value]) -> (String, bool) {
     let property = description.property(id);
 
-    let list = |values: Vec<&Value>| {
-        let mut names: Vec<_> = values.into_iter()
+    let list = |values: &[Value]| {
+        let mut names: Vec<_> = values.iter()
             .map(|v| property.map(|p| p.format(v)).unwrap_or_else(|| v.to_string()))
             .collect();
 
@@ -269,15 +319,15 @@ pub fn condition(description: &Description, condition: &Condition) -> String {
     let excluded: Vec<_> = match property.map(|p| &p.kind) {
         Some(ValueKind::Choice(choices)) => choices.iter()
             .map(|c| Value::Choice(c.number))
-            .filter(|v| !condition.values.contains(v))
+            .filter(|v| !values.contains(v))
             .collect(),
         _ => Vec::new(),
     };
 
-    if !excluded.is_empty() && excluded.len() < condition.values.len() {
-        format!("not while {id} is {}", list(excluded.iter().collect()))
+    if !excluded.is_empty() && excluded.len() < values.len() {
+        (list(&excluded), true)
     } else {
-        format!("only while {id} is {}", list(condition.values.iter().collect()))
+        (list(values), false)
     }
 }
 
@@ -395,19 +445,14 @@ mod test {
 
     #[test]
     fn test_condition() {
-        use headphones::{Access, Description, Features, Model, PropertyId};
+        use headphones::{Access, Description, Features, Info, Model};
 
-        let mode = PropertyInfo {
-            id: PropertyId::from_static("anc-mode"),
-            label: "Noise control".into(),
-            description: None,
-            group: None,
-            kind: ValueKind::Choice(choices()),
-            access: Access::SETTING,
-            disconnects: false,
-            advanced: false,
-            writable_when: None,
-        };
+        let mode = PropertyInfo::new(
+            PropertyId::from_static("anc-mode"),
+            Info::new("Noise control"),
+            ValueKind::Choice(choices()),
+            Access::SETTING,
+        );
         let description = Description {
             vendor: "test".into(),
             model: Model::Known("test".into()),
@@ -420,12 +465,16 @@ mod test {
             groups: Vec::new(),
         };
 
-        let when = |values| Condition { property: PropertyId::from_static("anc-mode"), values, reason: String::new() };
+        let when = |values| Condition::Is { property: PropertyId::from_static("anc-mode"), values };
         assert_eq!(condition(&description, &when(vec![Value::Choice(1)])), "only while anc-mode is anc");
         assert_eq!(
             condition(&description, &when(vec![Value::Choice(0), Value::Choice(1)])),
             "only while anc-mode is off or anc",
         );
+
+        let on = |id| Condition::is(PropertyId::from_static(id), Value::Bool(true));
+        let nested = Condition::All(vec![when(vec![Value::Choice(1)]), Condition::Any(vec![on("left"), on("right")])]);
+        assert_eq!(condition(&description, &nested), "only while anc-mode is anc and (left is on or right is on)");
 
         // Named by what is excluded if that is shorter.
         let mut three = choices();

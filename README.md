@@ -67,10 +67,18 @@ $ hpctl set anc-mode aware
 $ hpctl cycle anc-mode        # switch to the next mode, e.g. for key bindings
 $ hpctl eq                    # gains of the custom EQ
 $ hpctl eq -- -2 0 0 1 3      # set the gains, one for each band
+$ hpctl set eq-preset flat    # select a preset
 ```
 Values are named like the vendor names them, e.g. `aware` on the Pixel Buds and `transparency` on beyerdynamic devices.
 Settings only take the values offered by the vendor.
 Use `set --force` to send other values, at your own risk.
+
+What belongs together is a single setting, e.g. on beyerdynamic devices:
+```sh
+$ hpctl set anc-level auto              # adaptive noise cancelling, or 0 to 5 (AMIRON 300)
+$ hpctl set dolby-atmos head-tracking   # or off, fixed (AVENTHO 300)
+$ hpctl set sidetone 3                  # or off, 1 to 5 (AVENTHO 300)
+```
 
 Run actions, e.g. to skip to the next track, or the eartip seal test of the Pixel Buds:
 ```sh

@@ -773,6 +773,45 @@ impl Service {
         Ok(())
     }
 
+    /// Change the strength of the noise cancelling to the given level, or to
+    /// adapt to the surroundings if `None`. Only for models with adaptive ANC,
+    /// use [`SettingValue::AncLevel`] on others.
+    pub async fn set_adaptive_anc_level(&self, level: Option<u8>) -> Result<(), Error> {
+        let Some(level) = level else {
+            return self.set(SettingValue::AdaptiveAnc(true)).await;
+        };
+
+        // The level is accepted while adaptive ANC is on. Changing it first
+        // makes sure that adaptive ANC stays on if it is rejected, e.g. in
+        // another mode.
+        self.set(SettingValue::AncLevel(level)).await?;
+        self.set(SettingValue::AdaptiveAnc(false)).await
+    }
+
+    /// Turn Dolby Atmos and head tracking on or off together, with a single
+    /// command like the app does.
+    pub async fn set_dolby(&self, atmos: bool, head_tracking: bool) -> Result<(), Error> {
+        self.require_setting(SettingId::DolbyAtmos).await?;
+        self.require_setting(SettingId::HeadTracking).await?;
+
+        let mut payload = SettingValue::DolbyAtmos(atmos).encode()?;
+        payload.extend(SettingValue::HeadTracking(head_tracking).encode()?);
+
+        self.write_raw(SettingId::DolbyAtmos.write_command(), payload).await?;
+        Ok(())
+    }
+
+    /// Turn on the sidetone with the given level, or turn it off if `None`.
+    /// Only for models with sidetone levels, use [`SettingValue::Sidetone`] on
+    /// others.
+    pub async fn set_sidetone_level(&self, level: Option<u8>) -> Result<(), Error> {
+        if let Some(level) = level {
+            self.set(SettingValue::SidetoneLevel(level)).await?;
+        }
+
+        self.set(SettingValue::Sidetone(level.is_some())).await
+    }
+
     /// Select the PEQ group of the stored custom EQ on the AMIRON 300. The
     /// EQ preset selects a flat group for the custom EQ.
     async fn select_stored_custom_eq(&self) -> Result<(), Error> {

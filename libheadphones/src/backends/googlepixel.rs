@@ -10,9 +10,7 @@ use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
 
 use googlepixel::extras::{ActionId, MonitorId};
-use googlepixel::generic::{mute_record, volume_record, PARAM_MUTED, PARAM_SOUND};
-use googlepixel::settings::SettingId;
-use googlepixel::states::StateId;
+use googlepixel::generic::{mute_record, volume_record, Property, PARAM_MUTED, PARAM_SOUND};
 
 use tokio_util::sync::CancellationToken;
 
@@ -79,55 +77,29 @@ impl DeviceOps for PixelBuds {
 
     fn get<'a>(&'a self, property: &'a PropertyInfo) -> BoxFuture<'a, Result<Value, Error>> {
         async move {
-            if let Ok(id) = property.id.parse::<StateId>() {
-                let value = self.service.state(id).await.map_err(Error::from)?;
-                return Ok(value.to_value());
-            }
-
-            let id = setting_id(property)?;
-            let value = self.service.get(id).await.map_err(Error::from)?;
-
-            Ok(value.to_value())
+            Ok(self.service.read_property(self.property(property)?).await?)
         }.boxed()
     }
 
     fn get_many<'a>(&'a self, properties: &'a [&'a PropertyInfo]) -> BoxFuture<'a, Vec<Result<Value, Error>>> {
         async move {
-            // Read the settings together, and the states together.
-            let settings: Vec<_> = properties.iter().filter_map(|p| p.id.parse::<SettingId>().ok()).collect();
-            let mut settings = self.service.get_many(&settings).await.into_iter();
+            let properties: Vec<_> = properties.iter().map(|property| self.property(property)).collect();
+            let known: Vec<_> = properties.iter().filter_map(|property| property.as_ref().ok().copied()).collect();
 
-            let states: Vec<_> = properties.iter().filter_map(|p| p.id.parse::<StateId>().ok()).collect();
-            let mut states = self.service.states(&states).await.into_iter();
+            let mut values = self.service.read_properties(&known).await.into_iter();
 
-            let mut values = Vec::with_capacity(properties.len());
-
-            for property in properties {
-                let value = if property.id.parse::<SettingId>().is_ok() {
-                    settings.next().unwrap_or(Err(googlepixel::Error::NoData))
-                        .map(|value| value.to_value())
-                        .map_err(Error::from)
-                } else if property.id.parse::<StateId>().is_ok() {
-                    states.next().unwrap_or(Err(googlepixel::Error::NoData))
-                        .map(|value| value.to_value())
-                        .map_err(Error::from)
-                } else {
-                    Err(Error::UnknownProperty(property.id.clone()))
-                };
-
-                values.push(value);
-            }
-
-            values
+            properties.into_iter()
+                .map(|property| match property {
+                    Ok(_) => values.next().unwrap_or(Err(googlepixel::Error::NoData)).map_err(Error::from),
+                    Err(err) => Err(err),
+                })
+                .collect()
         }.boxed()
     }
 
     fn set<'a>(&'a self, property: &'a PropertyInfo, value: Value) -> BoxFuture<'a, Result<(), Error>> {
         async move {
-            let id = setting_id(property)?;
-            let value = id.from_value(&value).map_err(|_| Error::InvalidValue)?;
-
-            self.service.set(value).await.map_err(Error::from)
+            Ok(self.service.write_property(self.property(property)?, &value).await?)
         }.boxed()
     }
 
@@ -141,19 +113,6 @@ impl DeviceOps for PixelBuds {
     fn details(&self) -> BoxFuture<'_, Result<Record, Error>> {
         async move {
             self.service.details().await.map_err(Error::from)
-        }.boxed()
-    }
-
-    fn equalizer(&self) -> BoxFuture<'_, Result<Vec<f32>, Error>> {
-        async move {
-            let bands = self.service.custom_eq().await.map_err(Error::from)?;
-            Ok(bands.into_iter().map(|band| band.gain).collect())
-        }.boxed()
-    }
-
-    fn set_equalizer<'a>(&'a self, gains: &'a [f32]) -> BoxFuture<'a, Result<(), Error>> {
-        async move {
-            self.service.set_custom_eq(gains).await.map_err(Error::from)
         }.boxed()
     }
 
@@ -215,13 +174,16 @@ impl DeviceOps for PixelBuds {
             let events = self.service.events()?;
 
             let changes = until_error(events)
-                .filter_map(move |event| {
-                    let change = match event {
-                        Ok(event) => described(&description, event.to_change()).map(Ok),
-                        Err(err) => Some(Err(err.into())),
+                .flat_map(move |event| {
+                    let changes: Vec<_> = match event {
+                        Ok(event) => event.to_changes().into_iter()
+                            .filter_map(|change| described(&description, change))
+                            .map(Ok)
+                            .collect(),
+                        Err(err) => vec![Err(err.into())],
                     };
 
-                    std::future::ready(change)
+                    futures::stream::iter(changes)
                 });
 
             Ok(changes.boxed())
@@ -237,14 +199,17 @@ fn described(description: &Description, change: Change) -> Option<Change> {
     }
 }
 
-fn setting_id(property: &PropertyInfo) -> Result<SettingId, Error> {
-    property.id.parse().map_err(|_| Error::UnknownProperty(property.id.clone()))
+impl PixelBuds {
+    /// The property of the vendor crate for a property of the description.
+    fn property(&self, property: &PropertyInfo) -> Result<Property, Error> {
+        Property::from_id(&property.id).ok_or_else(|| Error::UnknownProperty(property.id.clone()))
+    }
 }
-
 
 
 #[cfg(test)]
 mod test {
+    use googlepixel::settings::SettingId;
     use googlepixel::Model;
 
     use super::*;

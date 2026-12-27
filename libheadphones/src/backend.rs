@@ -103,21 +103,10 @@ pub trait DeviceOps: Send + Sync {
         Box::pin(async { Err(Error::Unsupported) })
     }
 
-    /// Gains of the custom EQ, see [`Device::equalizer`]. Must be
-    /// implemented if the description lists this feature.
-    fn equalizer(&self) -> BoxFuture<'_, Result<Vec<f32>, Error>> {
-        Box::pin(async { Err(Error::Unsupported) })
-    }
-
-    /// Store gains of the custom EQ, see [`Device::set_equalizer`]. Must
-    /// reject gains that cannot be sent to the device, e.g. a wrong number.
-    fn set_equalizer<'a>(&'a self, _gains: &'a [f32]) -> BoxFuture<'a, Result<(), Error>> {
-        Box::pin(async { Err(Error::Unsupported) })
-    }
-
-    /// Apply gains of the custom EQ without storing them, see
-    /// [`Device::preview_equalizer`].
-    fn preview_equalizer<'a>(&'a self, _gains: &'a [f32]) -> BoxFuture<'a, Result<(), Error>> {
+    /// Apply a value of a setting without storing it, see
+    /// [`Device::preview`]. Must be implemented if the description has
+    /// properties with [`Access::preview`](crate::Access::preview).
+    fn preview<'a>(&'a self, _property: &'a PropertyInfo, _value: Value) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async { Err(Error::Unsupported) })
     }
 

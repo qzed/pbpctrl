@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use headphones::{Choice, Device, PropertyId, Registry, ValueKind};
+use headphones::{Choice, Device, Prominence, PropertyId, Registry, ValueKind};
 
 
 fn main() -> Result<()> {
@@ -81,6 +81,10 @@ async fn command(device: &Device, args: &[&str], force: bool) -> Result<()> {
                     },
                     ValueKind::Choice(c) => choices(c),
                     ValueKind::Flags { choices: c, min } => format!("at least {min} of: {}", choices(c)),
+                    ValueKind::Gains { bands, min, max, step } => {
+                        let step = step.map(|s| format!(" by {s}")).unwrap_or_default();
+                        format!("{} gains, {min}..{max}{step}", bands.len())
+                    },
                     ValueKind::Text { min_bytes, max_bytes } => match max_bytes {
                         Some(max) => format!("text, {min_bytes}..{max} bytes"),
                         None => format!("text, at least {min_bytes} bytes"),
@@ -91,14 +95,16 @@ async fn command(device: &Device, args: &[&str], force: bool) -> Result<()> {
                     },
                 };
 
-                let group = setting.group.as_deref().unwrap_or_default();
+                let group = setting.info.group.as_deref().unwrap_or_default();
 
                 let flags = [
                     (!setting.access.write, "read-only"),
                     (!setting.access.read, "not readable"),
                     (setting.access.notify, "notifies"),
-                    (setting.advanced, "advanced"),
-                    (setting.disconnects, "disconnects"),
+                    (setting.info.prominence == Prominence::Main, "main"),
+                    (setting.info.prominence == Prominence::Detail, "detail"),
+                    (setting.info.prominence == Prominence::Internal, "internal"),
+                    (setting.interruption.is_some(), "disconnects"),
                 ];
 
                 let flags = flags
@@ -109,7 +115,7 @@ async fn command(device: &Device, args: &[&str], force: bool) -> Result<()> {
                     .join(", ");
 
                 println!("{:<32} {:<14} [{offered}] {group} {flags}", setting.id, value);
-                println!("    {}: {}", setting.label, setting.description.as_deref().unwrap_or("-"));
+                println!("    {}: {}", setting.info.title(), setting.info.description.as_deref().unwrap_or("-"));
             }
         },
         [id, value] => {

@@ -68,8 +68,8 @@ impl ActionId {
     pub fn label(&self) -> &'static str {
         match self {
             Self::TakeAudio => "Switch audio to this device",
-            Self::EartipSealTest => "Eartip seal test",
-            Self::EartipSealTestEnd => "End eartip seal test",
+            Self::EartipSealTest => "Eartip fit test",
+            Self::EartipSealTestEnd => "End eartip fit test",
         }
     }
 
@@ -92,8 +92,8 @@ impl ActionId {
     /// Group this action belongs to.
     pub fn group(&self) -> Group {
         match self {
-            Self::TakeAudio => Group::Connection,
-            Self::EartipSealTest | Self::EartipSealTestEnd => Group::Device,
+            Self::TakeAudio => Group::Source,
+            Self::EartipSealTest | Self::EartipSealTestEnd => Group::Wearing,
         }
     }
 
@@ -104,11 +104,6 @@ impl ActionId {
             Self::EartipSealTest => Some(Self::EartipSealTestEnd),
             Self::TakeAudio | Self::EartipSealTestEnd => None,
         }
-    }
-
-    /// Whether this action is only needed in exceptional cases.
-    pub fn is_internal(&self) -> bool {
-        matches!(self, Self::EartipSealTestEnd)
     }
 }
 
@@ -189,8 +184,7 @@ impl MonitorId {
     /// Group this monitor belongs to.
     pub fn group(&self) -> Group {
         match self {
-            Self::HeadGestures => Group::Controls,
-            Self::MicMute => Group::Calls,
+            Self::HeadGestures | Self::MicMute => Group::Calls,
             Self::Volume => Group::Hearing,
         }
     }

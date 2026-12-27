@@ -4,7 +4,6 @@
 use std::fmt;
 
 use crate::action::{ActionInfo, FieldInfo, MonitorInfo};
-use crate::eq::EqualizerInfo;
 use crate::id::{ActionId, GroupId, MonitorId, PropertyId};
 use crate::property::PropertyInfo;
 
@@ -42,7 +41,8 @@ pub struct Description {
     pub details: Vec<FieldInfo>,
 
     /// Groups of related settings, states, actions, monitors, and details,
-    /// in the order to show them.
+    /// in the order to show them, e.g. as sections. Within a group, show
+    /// properties before actions, both in the order given here.
     pub groups: Vec<GroupInfo>,
 }
 
@@ -79,7 +79,7 @@ impl Description {
 
     /// Properties of the given group, or the ones without group.
     pub fn grouped<'a>(&'a self, group: Option<&'a GroupId>) -> impl Iterator<Item = &'a PropertyInfo> + 'a {
-        self.properties.iter().filter(move |p| p.group.as_ref() == group)
+        self.properties.iter().filter(move |p| p.info.group.as_ref() == group)
     }
 }
 
@@ -92,7 +92,8 @@ pub struct GroupInfo {
     /// Stable ID, e.g. `voice-prompts`.
     pub id: GroupId,
 
-    /// Short human-readable name, e.g. `Voice prompts`.
+    /// Short human-readable name, e.g. `Voice prompts`. May differ between
+    /// models, e.g. `Earbuds` or `Headphones` for the device itself.
     pub label: String,
 
     /// Human-readable description, e.g. for tooltips.
@@ -124,14 +125,11 @@ impl fmt::Display for Model {
 
 
 /// Features available for a device in addition to the properties.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Features {
     /// Battery levels, see `Device::battery`.
     pub battery: bool,
-
-    /// Custom EQ, see `Device::equalizer`.
-    pub equalizer: Option<EqualizerInfo>,
 
     /// Reported changes, see `Device::changes`, and
     /// [`Access::notify`](crate::Access::notify) for which properties are

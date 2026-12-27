@@ -17,22 +17,49 @@ pub mod property {
     /// Name of the device, as shown when connecting to it, as text.
     pub const NAME: PropertyId = PropertyId::from_static("name");
 
+    /// Preset of the EQ, as choices. One of them is named
+    /// [`choice::CUSTOM`](super::choice::CUSTOM) if there is a
+    /// [`CUSTOM_EQ`], which only applies while it is selected.
+    pub const EQ_PRESET: PropertyId = PropertyId::from_static("eq-preset");
+
+    /// Custom EQ, as gains. Changing it selects it as [`EQ_PRESET`].
+    pub const CUSTOM_EQ: PropertyId = PropertyId::from_static("custom-eq");
+
     /// All well-known properties.
-    pub const ALL: [PropertyId; 3] = [ANC_MODE, LOW_LATENCY, NAME];
+    pub const ALL: [PropertyId; 5] = [ANC_MODE, LOW_LATENCY, NAME, EQ_PRESET, CUSTOM_EQ];
 }
 
-/// Well-known groups, in the order frontends should show them.
+/// Names of choices of well-known properties.
+pub mod choice {
+    use crate::ChoiceName;
+
+    /// The custom EQ, for the EQ preset.
+    pub const CUSTOM: ChoiceName = ChoiceName::from_static("custom");
+}
+
+/// Well-known groups. The order to show them is up to the vendor crates, see
+/// [`Description::groups`](crate::Description::groups).
 pub mod group {
     use crate::GroupId;
+
+    /// Which of several connected devices audio is played from.
+    pub const SOURCE: GroupId = GroupId::from_static("source");
 
     /// Noise cancellation and transparency.
     pub const NOISE_CONTROL: GroupId = GroupId::from_static("noise-control");
 
-    /// Audio, e.g. EQ, balance, and spatial audio.
+    /// EQ, i.e. presets and the custom EQ.
+    pub const EQUALIZER: GroupId = GroupId::from_static("equalizer");
+
+    /// Audio, e.g. balance, spatial audio, and codecs.
     pub const SOUND: GroupId = GroupId::from_static("sound");
 
-    /// Touch and gesture controls, and what happens when wearing the device.
-    pub const CONTROLS: GroupId = GroupId::from_static("controls");
+    /// Touch controls and what they do.
+    pub const TOUCH_CONTROLS: GroupId = GroupId::from_static("touch-controls");
+
+    /// Wearing the device: what happens when putting it on or taking it off,
+    /// and how it fits.
+    pub const WEARING: GroupId = GroupId::from_static("wearing");
 
     /// Calls, e.g. sidetone.
     pub const CALLS: GroupId = GroupId::from_static("calls");
@@ -43,10 +70,13 @@ pub mod group {
     /// Voice prompts and their language.
     pub const VOICE_PROMPTS: GroupId = GroupId::from_static("voice-prompts");
 
-    /// Bluetooth connections, e.g. multipoint and codecs.
-    pub const CONNECTION: GroupId = GroupId::from_static("connection");
+    /// Charging case, e.g. its sounds and whether the buds are in it.
+    pub const CASE: GroupId = GroupId::from_static("case");
 
-    /// The device itself, e.g. auto-off, placement in the case, and updates.
+    /// Playback of the connected source, e.g. skipping to the next track.
+    pub const PLAYBACK: GroupId = GroupId::from_static("playback");
+
+    /// The device itself and anything else, e.g. its name and auto-off.
     pub const DEVICE: GroupId = GroupId::from_static("device");
 
     /// Firmware versions in the details.
@@ -58,10 +88,10 @@ pub mod group {
     /// Hardware in the details, e.g. the color and hardware versions.
     pub const HARDWARE: GroupId = GroupId::from_static("hardware");
 
-    /// All well-known groups, in order.
-    pub const ALL: [GroupId; 11] = [
-        NOISE_CONTROL, SOUND, CONTROLS, CALLS, HEARING, VOICE_PROMPTS, CONNECTION, DEVICE,
-        FIRMWARE, SERIAL_NUMBERS, HARDWARE,
+    /// All well-known groups.
+    pub const ALL: [GroupId; 15] = [
+        SOURCE, NOISE_CONTROL, EQUALIZER, SOUND, TOUCH_CONTROLS, WEARING, CALLS, HEARING, VOICE_PROMPTS,
+        CASE, PLAYBACK, DEVICE, FIRMWARE, SERIAL_NUMBERS, HARDWARE,
     ];
 }
 
@@ -70,7 +100,7 @@ pub mod group {
 pub mod detail {
     use crate::action::FieldInfo;
     use crate::id::FieldId;
-    use crate::info::Part;
+    use crate::info::{Info, Part, Prominence};
 
     use super::group;
 
@@ -99,28 +129,24 @@ pub mod detail {
 
     /// Description of the color field, in the hardware group.
     pub fn color_info() -> FieldInfo {
-        FieldInfo { group: Some(group::HARDWARE), ..FieldInfo::text(COLOR, "Color") }
+        text(COLOR, Info::new("Color").group(group::HARDWARE))
     }
 
     /// Description of the firmware version field of a part, in the firmware
     /// group.
     pub fn firmware_info(part: Part) -> FieldInfo {
-        let field = FieldInfo::text(firmware(part), with_part("Firmware version", part));
-        FieldInfo { group: Some(group::FIRMWARE), ..field }
+        text(firmware(part), Info::new("Firmware version").group(group::FIRMWARE).part(part))
     }
 
     /// Description of the serial number field of a part, in the serial
     /// numbers group.
     pub fn serial_number_info(part: Part) -> FieldInfo {
-        let field = FieldInfo::text(serial_number(part), with_part("Serial number", part));
-        FieldInfo { group: Some(group::SERIAL_NUMBERS), ..field }
+        text(serial_number(part), Info::new("Serial number").group(group::SERIAL_NUMBERS).part(part))
     }
 
-    fn with_part(label: &str, part: Part) -> String {
-        match part {
-            Part::Device => label.into(),
-            part => format!("{label} ({})", part.label().to_lowercase()),
-        }
+    /// Field with text that is shown when asking for details.
+    pub fn text(id: FieldId, info: Info) -> FieldInfo {
+        FieldInfo { info: info.prominence(Prominence::Detail), ..FieldInfo::text(id, "") }
     }
 }
 
@@ -156,11 +182,11 @@ mod test {
             .chain([detail::color_info()]);
 
         for field in fields {
-            let group = field.group.expect("detail fields have a group");
+            let group = field.info.group.expect("detail fields have a group");
             assert!(group::ALL.contains(&group), "{}", field.id);
         }
 
-        assert_eq!(detail::firmware_info(Part::Left).label, "Firmware version (left bud)");
-        assert_eq!(detail::serial_number_info(Part::Device).label, "Serial number");
+        assert_eq!(detail::firmware_info(Part::Left).info.title(), "Firmware version (left bud)");
+        assert_eq!(detail::serial_number_info(Part::Device).info.title(), "Serial number");
     }
 }

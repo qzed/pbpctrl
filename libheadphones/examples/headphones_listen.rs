@@ -41,7 +41,7 @@ async fn run() -> Result<()> {
                 Change::Property { id, value } => {
                     let property = store.description().property(&id).context("unknown property")?;
                     let value = value.map(|v| property.format(&v)).unwrap_or("unavailable".into());
-                    println!("{}: {value}", property.label);
+                    println!("{}: {value}", property.info.title());
                 },
                 Change::Battery(battery) => println!("battery: {}", battery_line(&battery)),
             }

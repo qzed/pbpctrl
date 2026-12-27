@@ -85,7 +85,7 @@ pub enum Command {
         id: String,
 
         /// New value, e.g. "anc", "on", "3", or "anc,transparency" for
-        /// several choices
+        /// several choices or gains
         #[arg(allow_hyphen_values = true)]
         value: String,
 
@@ -108,6 +108,9 @@ pub enum Command {
     },
 
     /// Show or change the gains of the custom EQ
+    ///
+    /// Same as reading or changing the setting custom-eq, but with the
+    /// frequencies of the bands. Use "set eq-preset" to select a preset.
     Eq {
         /// New gains in dB, one for each band, from low to high frequencies
         #[arg(allow_negative_numbers = true)]

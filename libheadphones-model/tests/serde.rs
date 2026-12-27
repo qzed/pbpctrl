@@ -4,7 +4,8 @@
 use std::time::Duration;
 
 use headphones_model::{
-    Battery, BatteryLevel, Choice, ChoiceName, FieldId, Part, PropertyId, Record, Unit, Value, ValueKind,
+    Access, Battery, BatteryLevel, Choice, ChoiceName, Condition, EqBandInfo, FieldId, GroupId, Info, Interruption,
+    Part, Prominence, PropertyId, PropertyInfo, Record, Requirement, Unit, Value, ValueKind,
 };
 
 
@@ -49,6 +50,35 @@ fn test_values() {
     // Choices are writable unless marked otherwise.
     let json = serde_json::json!({ "choice": [{ "number": 1, "name": "off", "label": "Off", "description": null }] });
     assert_eq!(serde_json::from_value::<ValueKind>(json).unwrap(), kind);
+}
+
+#[test]
+fn test_property() {
+    let on = Condition::is(PropertyId::from_static("on"), Value::Bool(true));
+
+    let property = PropertyInfo {
+        interruption: Some(Interruption::Reconnect),
+        writable_when: Some(Requirement { condition: on.clone(), reason: "Only while on.".into() }),
+        affects: vec![PropertyId::from_static("eq-preset")],
+        ..PropertyInfo::new(
+            PropertyId::from_static("custom-eq"),
+            Info::new("Custom EQ")
+                .group(GroupId::from_static("equalizer"))
+                .part(Part::Left)
+                .prominence(Prominence::Main)
+                .relevant_when(Condition::Any(vec![on.clone(), Condition::All(vec![on])])),
+            ValueKind::Gains { bands: vec![EqBandInfo::with_frequency(100.0)], min: -6.0, max: 6.0, step: None },
+            Access::SETTING.preview(true),
+        )
+    };
+
+    // How to show it is on the same level as the rest.
+    let json = roundtrip(&property);
+    assert_eq!(json["id"], "custom-eq");
+    assert_eq!(json["label"], "Custom EQ");
+    assert_eq!(json["group"], "equalizer");
+
+    assert_eq!(roundtrip(&Value::Gains(vec![0.5, -1.0])), serde_json::json!({ "gains": [0.5, -1.0] }));
 }
 
 #[test]

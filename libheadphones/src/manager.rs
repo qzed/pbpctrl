@@ -670,6 +670,7 @@ mod test {
 
     use crate::backend::DeviceOps;
     use crate::description::{Description, Features};
+    use crate::info::Info;
     use crate::property::{Access, PropertyInfo};
     use crate::value::ValueKind;
     use crate::Model;
@@ -851,17 +852,12 @@ mod test {
                 model: Model::Known("test".into()),
                 form_factor: None,
                 features: Features::default(),
-                properties: vec![PropertyInfo {
-                    id: ON,
-                    label: self.0.label.lock().unwrap().clone(),
-                    description: None,
-                    group: None,
-                    kind: ValueKind::Switch,
-                    access: Access::SETTING,
-                    disconnects: false,
-                    advanced: false,
-                    writable_when: None,
-                }],
+                properties: vec![PropertyInfo::new(
+                    ON,
+                    Info::new(self.0.label.lock().unwrap().clone()),
+                    ValueKind::Switch,
+                    Access::SETTING,
+                )],
                 actions: Vec::new(),
                 monitors: Vec::new(),
                 details: Vec::new(),
@@ -1051,7 +1047,7 @@ mod test {
         wait(&device, State::Reconnecting).await;
 
         let store = wait(&device, State::Ready).await.store.unwrap();
-        assert_eq!(store.description().properties[0].label, "changed");
+        assert_eq!(store.description().properties[0].info.label, "changed");
         assert!(store.is_connected());
     }
 

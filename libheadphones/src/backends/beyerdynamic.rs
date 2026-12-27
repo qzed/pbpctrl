@@ -139,22 +139,10 @@ impl DeviceOps for Headphones {
         }.boxed()
     }
 
-    fn equalizer(&self) -> BoxFuture<'_, Result<Vec<f32>, Error>> {
+    fn preview<'a>(&'a self, property: &'a PropertyInfo, value: Value) -> BoxFuture<'a, Result<(), Error>> {
         async move {
-            let bands = self.service.custom_eq().await.map_err(Error::from)?;
-            Ok(bands.into_iter().map(|band| band.gain).collect())
-        }.boxed()
-    }
-
-    fn set_equalizer<'a>(&'a self, gains: &'a [f32]) -> BoxFuture<'a, Result<(), Error>> {
-        async move {
-            self.service.set_custom_eq(gains).await.map_err(Error::from)
-        }.boxed()
-    }
-
-    fn preview_equalizer<'a>(&'a self, gains: &'a [f32]) -> BoxFuture<'a, Result<(), Error>> {
-        async move {
-            self.service.preview_custom_eq(gains).await.map_err(Error::from)
+            let property = self.property(property).await?;
+            Ok(self.service.preview_property(property, &value).await?)
         }.boxed()
     }
 

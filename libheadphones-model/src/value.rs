@@ -4,6 +4,7 @@
 use std::fmt;
 
 use crate::action::{FieldInfo, Record};
+use crate::eq::EqBandInfo;
 use crate::{ChoiceName, Error};
 
 
@@ -62,6 +63,10 @@ pub enum ValueKind {
     /// e.g. the modes a gesture switches between.
     Flags { choices: Vec<Choice>, min: usize },
 
+    /// Gains of the bands of an EQ in dB, one for each band, in the given
+    /// range, and in steps from the lowest one if the vendor uses any.
+    Gains { bands: Vec<EqBandInfo>, min: f32, max: f32, step: Option<f32> },
+
     /// Text of the given length in bytes, as UTF-8. The maximum is optional,
     /// e.g. for text reported by the device.
     Text { min_bytes: usize, max_bytes: Option<usize> },
@@ -80,6 +85,7 @@ impl ValueKind {
     /// - the name or number of a choice,
     /// - names or numbers of choices separated by commas for flags, or
     ///   `none`,
+    /// - numbers separated by commas for gains,
     /// - the text itself for text.
     ///
     /// Records cannot be parsed. Does not check whether the value is
@@ -107,6 +113,10 @@ impl ValueKind {
             Self::Flags { choices, .. } => match s {
                 "none" | "" => Value::Flags(Vec::new()),
                 s => Value::Flags(s.split(',').map(|s| choice(choices, s.trim())).collect::<Result<_, _>>()?),
+            },
+            Self::Gains { .. } => {
+                let gains = s.split(',').map(|s| s.trim().parse()).collect::<Result<_, _>>();
+                Value::Gains(gains.map_err(|_| Error::InvalidValue)?)
             },
             Self::Text { .. } => Value::Text(s.into()),
             Self::Record(_) => return Err(Error::InvalidValue),
@@ -165,10 +175,14 @@ impl ValueKind {
             },
             (Self::Int { unit: u, .. }, Value::Int(v)) => format!("{v}{}", unit(u)),
             (Self::Float { step, unit: u, .. }, Value::Float(v)) => format!("{}{}", round(*v, *step), unit(u)),
+            (Self::Gains { .. }, Value::Gains(gains)) => {
+                let gains: Vec<_> = gains.iter().map(|gain| round((*gain).into(), None)).collect();
+                format!("{}{}", gains.join(", "), Unit::Decibel.symbol())
+            },
             (Self::Record(fields), Value::Record(record)) => {
                 let values: Vec<_> = record.values.iter()
                     .map(|(id, value)| match fields.iter().find(|f| f.id == *id) {
-                        Some(field) => format!("{}: {}", field.label, field.kind.label(value)),
+                        Some(field) => format!("{}: {}", field.info.label, field.kind.label(value)),
                         None => format!("{id}: {value}"),
                     })
                     .collect();
@@ -198,6 +212,14 @@ impl ValueKind {
             (Self::Flags { choices, min }, Value::Flags(numbers)) => {
                 let unique = numbers.iter().enumerate().all(|(i, n)| !numbers[..i].contains(n));
                 numbers.len() >= *min && unique && numbers.iter().all(|n| offered(choices, n))
+            },
+            (Self::Gains { bands, min, max, step }, Value::Gains(gains)) => {
+                let offered = |gain: &f32| {
+                    (*min..=*max).contains(gain)
+                        && step.is_none_or(|step| on_step((*gain).into(), (*min).into(), step.into()))
+                };
+
+                gains.len() == bands.len() && gains.iter().all(offered)
             },
             (Self::Text { min_bytes, max_bytes }, Value::Text(text)) => {
                 text.len() >= *min_bytes && max_bytes.is_none_or(|max| text.len() <= max)
@@ -247,7 +269,7 @@ impl ValueKind {
 
 /// Whether the value is a whole number of steps away from the base. Allows
 /// for rounding errors, e.g. of gains given as `f32`.
-pub(crate) fn on_step(value: f64, base: f64, step: f64) -> bool {
+fn on_step(value: f64, base: f64, step: f64) -> bool {
     let steps = (value - base) / step;
     (steps - steps.round()).abs() < 1e-4
 }
@@ -319,6 +341,9 @@ pub enum Value {
     /// Numbers of the choices that are set.
     Flags(Vec<u32>),
 
+    /// Gains of the bands of an EQ in dB, from low to high frequencies.
+    Gains(Vec<f32>),
+
     Text(String),
 
     /// Values of the fields of a record, see [`ValueKind::Record`].
@@ -335,6 +360,10 @@ impl fmt::Display for Value {
             Self::Flags(numbers) => {
                 let numbers: Vec<_> = numbers.iter().map(|n| n.to_string()).collect();
                 write!(f, "{}", numbers.join(","))
+            },
+            Self::Gains(gains) => {
+                let gains: Vec<_> = gains.iter().map(|gain| round((*gain).into(), None)).collect();
+                write!(f, "{}", gains.join(","))
             },
             Self::Text(text) => write!(f, "{text}"),
             Self::Record(record) => {
@@ -391,6 +420,32 @@ mod test {
         assert!(!bud.contains(&Value::Record(Record::new().with(FieldId::from_static("seal"), Value::Choice(3)))));
 
         assert!(bud.parse("{}").is_err());
+    }
+
+    #[test]
+    fn test_gains() {
+        let bands = vec![EqBandInfo::with_frequency(100.0), EqBandInfo::with_frequency(1000.0)];
+        let gains = |step| ValueKind::Gains { bands: bands.clone(), min: -6.0, max: 6.0, step };
+
+        let eq = gains(Some(0.5));
+        assert!(eq.contains(&Value::Gains(vec![-6.0, 2.5])));
+        assert!(!eq.contains(&Value::Gains(vec![0.0, 2.4])));
+        assert!(!eq.contains(&Value::Gains(vec![0.0, 6.5])));
+        assert!(!eq.contains(&Value::Gains(vec![0.0])));
+        assert!(!eq.contains(&Value::Gains(vec![0.0, 0.0, 0.0])));
+
+        assert!(gains(None).contains(&Value::Gains(vec![0.0, 2.4])));
+        assert!(!gains(None).contains(&Value::Gains(vec![0.0, f32::NAN])));
+
+        // Steps not exactly representable as `f32`.
+        assert!(gains(Some(0.1)).contains(&Value::Gains(vec![0.0, 0.3])));
+        assert!(!gains(Some(0.1)).contains(&Value::Gains(vec![0.0, 0.35])));
+
+        let value = Value::Gains(vec![-2.0, 0.5]);
+        assert_eq!(eq.parse("-2, 0.5").unwrap(), value);
+        assert_eq!(eq.format(&value), "-2,0.5");
+        assert_eq!(eq.label(&value), "-2, 0.5 dB");
+        assert!(eq.parse("1,bass").is_err());
     }
 
     #[test]

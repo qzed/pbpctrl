@@ -154,52 +154,25 @@ impl Device {
         self.inner.ops.details().await
     }
 
-    /// Gains of the stored custom EQ in dB, one for each band of
-    /// [`EqualizerInfo::bands`]. Fails with [`Error::Unsupported`] if the
-    /// device has no custom EQ, see [`Features::equalizer`]. The gains only
-    /// apply while the custom EQ is selected, see
-    /// [`EqualizerInfo::selected_by`].
+    /// Apply a value without storing it, e.g. gains of the custom EQ while the
+    /// user moves a slider. Fails with [`Error::Unsupported`] if the property
+    /// does not support this, see [`Access::preview`](crate::Access::preview).
+    /// Otherwise, works as [`Device::set`].
     ///
-    /// [`EqualizerInfo::bands`]: crate::EqualizerInfo::bands
-    /// [`EqualizerInfo::selected_by`]: crate::EqualizerInfo::selected_by
-    /// [`Features::equalizer`]: crate::Features::equalizer
-    pub async fn equalizer(&self) -> Result<Vec<f32>, Error> {
-        self.describe().await?.features.equalizer.as_ref().ok_or(Error::Unsupported)?;
-        self.inner.ops.equalizer().await
-    }
-
-    /// Store the gains of the custom EQ, one for each band of
-    /// [`EqualizerInfo::bands`], and select it where needed. Only accepts
-    /// gains offered by the vendor, see [`EqualizerInfo::accepts`]. Fails
-    /// with [`Error::InvalidValue`] otherwise.
-    ///
-    /// [`EqualizerInfo::bands`]: crate::EqualizerInfo::bands
-    /// [`EqualizerInfo::accepts`]: crate::EqualizerInfo::accepts
-    pub async fn set_equalizer(&self, gains: &[f32]) -> Result<(), Error> {
-        self.check_gains(gains).await?;
-        self.inner.ops.set_equalizer(gains).await
-    }
-
-    /// Apply gains of the custom EQ without storing them, e.g. while the
-    /// user moves a slider. Only available if
-    /// [`EqualizerInfo::preview`] is set. The vendor crate may have further
-    /// requirements, e.g. that the custom EQ is selected.
-    ///
-    /// [`EqualizerInfo::preview`]: crate::EqualizerInfo::preview
-    pub async fn preview_equalizer(&self, gains: &[f32]) -> Result<(), Error> {
-        self.check_gains(gains).await?;
-        self.inner.ops.preview_equalizer(gains).await
-    }
-
-    async fn check_gains(&self, gains: &[f32]) -> Result<(), Error> {
+    /// The value may be lost when changing other settings, so store it with
+    /// [`Device::set`] in the end.
+    pub async fn preview(&self, id: &PropertyId, value: Value) -> Result<(), Error> {
         let description = self.describe().await?;
-        let info = description.features.equalizer.as_ref().ok_or(Error::Unsupported)?;
+        let property = writable(&description, id)?;
 
-        if info.accepts(gains) {
-            Ok(())
-        } else {
-            Err(Error::InvalidValue)
+        if !property.access.preview {
+            return Err(Error::Unsupported);
         }
+        if !property.kind.accepts(&value) {
+            return Err(Error::InvalidValue);
+        }
+
+        self.inner.ops.preview(property, value).await
     }
 
     /// Changes reported by the device, e.g. of properties with
@@ -284,6 +257,7 @@ impl std::fmt::Debug for Device {
 mod test {
     use futures::future::BoxFuture;
 
+    use crate::info::Info;
     use crate::property::Access;
     use crate::value::ValueKind;
     use crate::{Description, Model};
@@ -305,16 +279,8 @@ mod test {
         }
 
         fn describe(&self) -> BoxFuture<'_, Result<Description, Error>> {
-            let property = |id, access| PropertyInfo {
-                id: PropertyId::from_static(id),
-                label: id.into(),
-                description: None,
-                group: None,
-                kind: ValueKind::Switch,
-                access,
-                disconnects: false,
-                advanced: false,
-                writable_when: None,
+            let property = |id, access| {
+                PropertyInfo::new(PropertyId::from_static(id), Info::new(id), ValueKind::Switch, access)
             };
 
             let description = Description {
@@ -325,7 +291,7 @@ mod test {
                 properties: vec![
                     property("on", Access::SETTING),
                     property("broken", Access::SETTING),
-                    property("reported", Access { read: false, write: false, notify: true }),
+                    property("reported", Access { read: false, ..Access::STATE.notify(true) }),
                 ],
                 actions: Vec::new(),
                 monitors: Vec::new(),
@@ -367,5 +333,6 @@ mod test {
 
         assert!(matches!(device.get(&ids[0]).await, Err(Error::NotReadable(_))));
         assert!(matches!(device.set(&ids[0], Value::Bool(true)).await, Err(Error::ReadOnly(_))));
+        assert!(matches!(device.preview(&ids[1], Value::Bool(true)).await, Err(Error::Unsupported)));
     }
 }

@@ -15,7 +15,8 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 use headphones::{
     known, ActionId, Battery, CancellationToken, Connection, Description, Device, Driver, Error, FieldInfo,
-    Found, GroupId, Model, MonitorId, PropertyId, PropertyInfo, Record, Registry, Store, Value, ValueKind,
+    Found, GroupId, Info, Model, MonitorId, Prominence, PropertyId, PropertyInfo, Record, Registry, Store, Value,
+    ValueKind,
 };
 
 use cli::{Args, Command, SourceCommand, TestCommand};
@@ -309,8 +310,8 @@ async fn cmd_info(ctx: &Ctx, device: &Device) -> Result<()> {
 
     for (id, label) in groups {
         let lines: Vec<_> = description.details.iter()
-            .filter(|field| field.group.as_ref() == id)
-            .filter_map(|field| Some((field.label.clone(), field.kind.label(details.get(&field.id)?))))
+            .filter(|field| field.info.group.as_ref() == id)
+            .filter_map(|field| Some((field.info.title(), field.kind.label(details.get(&field.id)?))))
             .collect();
 
         if !lines.is_empty() {
@@ -367,8 +368,8 @@ async fn cmd_properties(ctx: &Ctx, device: &Device, kind: Kind, group: Option<St
 
     let properties: Vec<_> = description.properties.iter()
         .filter(|p| p.is_setting() == (kind == Kind::Settings))
-        .filter(|p| all || !p.advanced)
-        .filter(|p| group.is_none() || p.group == group)
+        .filter(|p| all || p.info.prominence < Prominence::Internal)
+        .filter(|p| group.is_none() || p.info.group == group)
         .collect();
 
     let readable: Vec<_> = properties.iter().filter(|p| p.access.read).map(|p| p.id.clone()).collect();
@@ -424,7 +425,7 @@ async fn cmd_properties(ctx: &Ctx, device: &Device, kind: Kind, group: Option<St
 
     for (id, label) in groups {
         let rows: Vec<_> = properties.iter().zip(&values)
-            .filter(|(p, _)| p.group.as_ref() == id)
+            .filter(|(p, _)| p.info.group.as_ref() == id)
             .map(|(property, value)| {
                 let value = match value {
                     Some(Ok(value)) => output::show(&property.kind, value),
@@ -443,7 +444,7 @@ async fn cmd_properties(ctx: &Ctx, device: &Device, kind: Kind, group: Option<St
                         .and_then(|(_, v)| v.as_ref()?.as_ref().ok().cloned())
                 };
 
-                if let Some(reason) = property.blocked_by(current) {
+                if let Some(reason) = property.blocked_by(&current) {
                     offered = format!("{offered} (blocked: {reason})");
                 }
 
@@ -509,36 +510,46 @@ async fn cmd_describe(ctx: &Ctx, device: &Device, id: &str) -> Result<()> {
         return print_line(out);
     }
 
-    let group = |group: &Option<GroupId>| group.as_ref().map(|id| {
-        let label = description.group(id).map(|g| g.label.clone()).unwrap_or_else(|| id.to_string());
-        ("Group".to_string(), label)
-    });
+    // Where and when to show it.
+    let shown = |info: &Info| {
+        let group = info.group.as_ref().map(|id| {
+            description.group(id).map(|g| g.label.clone()).unwrap_or_else(|| id.to_string())
+        });
+
+        let relevant = info.relevant_when.as_ref().map(|c| output::condition(&description, c));
+        let internal = (info.prominence == Prominence::Internal).then(|| "advanced, e.g. for debugging".into());
+
+        [("Group", group), ("Relevant", relevant), ("Note", internal)].into_iter()
+            .filter_map(|(label, value)| Some((label.to_string(), value?)))
+            .collect::<Vec<_>>()
+    };
 
     let mut lines = Vec::new();
 
-    let (label, text) = if let Some(property) = &property {
+    let info = if let Some(property) = &property {
         let kind = if property.is_setting() { "setting" } else { "value" };
         lines.push(("Type".to_string(), kind.to_string()));
-        lines.extend(group(&property.group));
+        lines.extend(shown(&property.info));
         lines.push(("Access".into(), output::access(property)));
         lines.push(("Values".into(), output::offered(&property.kind)));
 
-        if let Some(condition) = &property.writable_when {
-            let when = output::condition(&description, condition);
-            lines.push(("Writable".into(), format!("{when}. {}", condition.reason)));
+        if let Some(required) = &property.writable_when {
+            let when = output::condition(&description, &required.condition);
+            lines.push(("Writable".into(), format!("{when}. {}", required.reason)));
         }
 
-        if property.disconnects {
-            lines.push(("Note".into(), "changing it disconnects the device".into()));
+        if let Some(interruption) = property.interruption {
+            lines.push(("Note".into(), output::interruption(interruption).into()));
         }
-        if property.advanced {
-            lines.push(("Note".into(), "advanced, e.g. for debugging".into()));
+        if !property.affects.is_empty() {
+            let ids: Vec<_> = property.affects.iter().map(|id| id.as_str()).collect();
+            lines.push(("Note".into(), format!("changing it may also change {}", ids.join(", "))));
         }
 
-        (&property.label, &property.description)
+        &property.info
     } else if let Some(action) = &action {
         lines.push(("Type".into(), "action".into()));
-        lines.extend(group(&action.group));
+        lines.extend(shown(&action.info));
         lines.extend(fields("Parameter", &action.params));
         lines.extend(fields("Result", &action.result));
 
@@ -546,20 +557,20 @@ async fn cmd_describe(ctx: &Ctx, device: &Device, id: &str) -> Result<()> {
             lines.push(("Note".into(), "runs until done or stopped via Ctrl-C".into()));
         }
 
-        (&action.label, &action.description)
+        &action.info
     } else if let Some(monitor) = &monitor {
         lines.push(("Type".into(), "monitor".into()));
-        lines.extend(group(&monitor.group));
+        lines.extend(shown(&monitor.info));
         lines.extend(fields("Parameter", &monitor.params));
         lines.extend(fields("Field", &monitor.fields));
 
-        (&monitor.label, &monitor.description)
+        &monitor.info
     } else {
         anyhow::bail!("unknown setting, value, action, or monitor: {id}");
     };
 
-    print_line(format!("{id}: {label}"))?;
-    if let Some(text) = text {
+    print_line(format!("{id}: {}", info.title()))?;
+    if let Some(text) = &info.description {
         print_line(format!("  {text}"))?;
     }
     print_line("")?;
@@ -587,7 +598,8 @@ fn fields(kind: &str, fields: &[FieldInfo]) -> Vec<(String, String)> {
                 .map(|v| format!(", default: {}", field.kind.format(v)))
                 .unwrap_or_default();
 
-            (kind.to_string(), format!("{} ({}): {}{default}", field.id, field.label, output::offered(&field.kind)))
+            let offered = output::offered(&field.kind);
+            (kind.to_string(), format!("{} ({}): {offered}{default}", field.id, field.info.label))
         })
         .collect()
 }
@@ -650,23 +662,30 @@ async fn cmd_set(device: &Device, id: &str, value: &str, force: bool) -> Result<
 
     // Refuse what cannot be changed right now, e.g. a level that only
     // applies in another mode, unless forced.
-    if let Some(condition) = &property.writable_when
+    if let Some(required) = &property.writable_when
         && !force
     {
-        // If it cannot be read, leave it to the device.
-        let current = match device.get(&condition.property).await {
-            Ok(value) => Some(value),
-            Err(err) if err.is_connection_lost() => return Err(err.into()),
-            Err(_) => None,
-        };
+        // If something cannot be read, leave it to the device.
+        let ids: Vec<_> = required.condition.properties().into_iter().cloned().collect();
+        let values = device.get_many(&ids).await?;
 
-        if let Some(reason) = property.blocked_by(|_| current) {
+        let mut current = Vec::new();
+        for (id, value) in ids.into_iter().zip(values) {
+            match value {
+                Ok(value) => current.push((id, value)),
+                Err(err) if err.is_connection_lost() => return Err(err.into()),
+                Err(_) => {},
+            }
+        }
+
+        let current = |id: &PropertyId| current.iter().find(|(i, _)| i == id).map(|(_, v)| v.clone());
+        if let Some(reason) = property.blocked_by(&current) {
             return Err(Error::Blocked { id, reason: reason.into() }.into());
         }
     }
 
-    if property.disconnects {
-        eprintln!("The device disconnects to apply this change.");
+    if let Some(interruption) = property.interruption {
+        eprintln!("{}", output::interruption(interruption));
     }
 
     let result = if force {
@@ -688,8 +707,12 @@ async fn cmd_cycle(ctx: &Ctx, device: &Device, id: &str, reverse: bool) -> Resul
 
     let next = match (&property.kind, &current) {
         (ValueKind::Switch | ValueKind::Bool, Value::Bool(on)) => Value::Bool(!on),
-        (ValueKind::Choice(choices), Value::Choice(number)) if !choices.is_empty() => {
+        (ValueKind::Choice(choices), Value::Choice(number)) => {
+            // Some may only be reported by the device.
+            let choices: Vec<_> = choices.iter().filter(|c| !c.read_only).collect();
             let n = choices.len();
+            anyhow::ensure!(n > 0, "{id} has no choices");
+
             let next = match choices.iter().position(|c| c.number == *number) {
                 Some(i) if reverse => (i + n - 1) % n,
                 Some(i) => (i + 1) % n,
@@ -700,8 +723,8 @@ async fn cmd_cycle(ctx: &Ctx, device: &Device, id: &str, reverse: bool) -> Resul
         _ => anyhow::bail!("{id} is no switch or choice, use \"set\" instead"),
     };
 
-    if property.disconnects {
-        eprintln!("The device disconnects to apply this change.");
+    if let Some(interruption) = property.interruption {
+        eprintln!("{}", output::interruption(interruption));
     }
 
     device.set(&id, next.clone()).await?;
@@ -715,55 +738,69 @@ async fn cmd_cycle(ctx: &Ctx, device: &Device, id: &str, reverse: bool) -> Resul
 
 async fn cmd_eq(ctx: &Ctx, device: &Device, gains: &[f32], preview: bool) -> Result<()> {
     let description = device.describe().await?;
-    let info = description.features.equalizer.as_ref().context("the device has no custom EQ")?;
+    let property = description.property(&known::property::CUSTOM_EQ).context("the device has no custom EQ")?;
+
+    let ValueKind::Gains { bands, min, max, step } = &property.kind else {
+        anyhow::bail!("unexpected type of {}", property.id);
+    };
 
     if !gains.is_empty() {
-        if !info.accepts(gains) {
-            let step = info.step.map(|s| format!(" in steps of {s}")).unwrap_or_default();
-            anyhow::bail!("expected {} gains from {} to {} dB{step}", info.bands.len(), info.min, info.max);
+        let value = Value::Gains(gains.to_vec());
+
+        if !property.kind.accepts(&value) {
+            let step = step.map(|s| format!(" in steps of {s}")).unwrap_or_default();
+            anyhow::bail!("expected {} gains from {min} to {max} dB{step}", bands.len());
         }
 
         if preview {
-            anyhow::ensure!(info.preview, "the device cannot apply gains without storing them");
-            device.preview_equalizer(gains).await?;
+            anyhow::ensure!(property.access.preview, "the device cannot apply gains without storing them");
+            device.preview(&property.id, value).await?;
         } else {
-            device.set_equalizer(gains).await?;
+            device.set(&property.id, value).await?;
         }
 
         return Ok(());
     }
 
-    let current = device.equalizer().await?;
+    let Value::Gains(current) = device.get(&property.id).await? else {
+        anyhow::bail!("unexpected value of {}", property.id);
+    };
 
-    // Whether the custom EQ is selected, if it can be selected and read.
-    let selected = match &info.selected_by {
-        Some((id, value)) => match description.property(id) {
-            Some(property) if property.access.read => Some((property, value, device.get(id).await? == *value)),
-            _ => None,
+    // The preset, and whether it is the custom EQ, if it can be read.
+    let preset = match description.property(&known::property::EQ_PRESET) {
+        Some(preset) if preset.access.read => {
+            let value = device.get(&preset.id).await?;
+            let custom = preset.kind.choice_named(&known::choice::CUSTOM).map(|c| Value::Choice(c.number));
+            Some((preset, preset.format(&value), custom == Some(value)))
         },
-        None => None,
+        _ => None,
     };
 
     if ctx.json {
-        let bands: Vec<_> = info.bands.iter().zip(&current)
+        let bands: Vec<_> = bands.iter().zip(&current)
             .map(|(band, gain)| json!({ "label": band.label, "frequency": band.frequency, "gain": gain }))
             .collect();
 
         return print_line(json!({
             "bands": bands,
-            "min": info.min,
-            "max": info.max,
-            "step": info.step,
-            "selected": selected.map(|(_, _, selected)| selected),
+            "min": min,
+            "max": max,
+            "step": step,
+            "preset": preset.map(|(_, name, _)| name),
         }));
     }
 
-    for (band, gain) in info.bands.iter().zip(&current) {
+    for (band, gain) in bands.iter().zip(&current) {
         print_line(format!("{:<14} {gain:+.1} dB", band.label))?;
     }
 
-    if let Some((property, value, false)) = selected {
-        eprintln!("Note: the custom EQ only applies while {} is {}.", property.id, property.format(value));
+    // On some devices, presets replace the custom EQ, and are what it shows.
+    if let Some((preset, name, false)) = preset {
+        if preset.affects.contains(&property.id) {
+            eprintln!("These are the gains of the preset {name}.");
+        } else {
+            eprintln!("Note: the custom EQ only applies while {} is {}.", preset.id, known::choice::CUSTOM);
+        }
     }
 
     Ok(())
@@ -772,8 +809,9 @@ async fn cmd_eq(ctx: &Ctx, device: &Device, gains: &[f32], preview: bool) -> Res
 async fn cmd_actions(ctx: &Ctx, device: &Device, all: bool) -> Result<()> {
     let description = device.describe().await?;
 
-    let actions: Vec<_> = description.actions.iter().filter(|a| all || !a.advanced).collect();
-    let monitors: Vec<_> = description.monitors.iter().filter(|m| all || !m.advanced).collect();
+    let is_shown = |info: &Info| all || info.prominence < Prominence::Internal;
+    let actions: Vec<_> = description.actions.iter().filter(|a| is_shown(&a.info)).collect();
+    let monitors: Vec<_> = description.monitors.iter().filter(|m| is_shown(&m.info)).collect();
 
     if ctx.json {
         return print_line(json!({
@@ -787,9 +825,9 @@ async fn cmd_actions(ctx: &Ctx, device: &Device, all: bool) -> Result<()> {
         return Ok(());
     }
 
-    let actions: Vec<_> = actions.iter().map(|a| (a.id.as_str(), a.label.as_str())).collect();
+    let actions: Vec<_> = actions.iter().map(|a| (a.id.as_str(), a.info.label.as_str())).collect();
     let monitors: Vec<_> = cli_monitors(&description).map(|m| (m.id, m.label))
-        .chain(monitors.iter().map(|m| (m.id.as_str(), m.label.as_str())))
+        .chain(monitors.iter().map(|m| (m.id.as_str(), m.info.label.as_str())))
         .collect();
 
     let sections = [("Actions", actions), ("Monitors", monitors)];
@@ -988,8 +1026,8 @@ impl Watch {
 
         property.access.notify
             && self.kind.is_none_or(|k| k == kind)
-            && (self.all || !property.advanced)
-            && (group.is_none() || property.group == *group)
+            && (self.all || property.info.prominence < Prominence::Internal)
+            && (group.is_none() || property.info.group == *group)
     }
 
     /// Whether to watch the battery levels, which are part of the status if

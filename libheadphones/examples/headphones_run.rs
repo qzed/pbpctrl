@@ -59,7 +59,8 @@ async fn command(device: &Device, args: &[String], stop: CancellationToken) -> R
     match args {
         [] => {
             for action in &description.actions {
-                println!("action {} ({}): {}", action.id, action.label, action.description.as_deref().unwrap_or("-"));
+                let info = &action.info;
+                println!("action {} ({}): {}", action.id, info.label, info.description.as_deref().unwrap_or("-"));
                 print_fields("param", &action.params);
                 print_fields("result", &action.result);
                 if let Some(recovery) = &action.recovery {
@@ -67,7 +68,8 @@ async fn command(device: &Device, args: &[String], stop: CancellationToken) -> R
                 }
             }
             for monitor in &description.monitors {
-                println!("monitor {} ({}): {}", monitor.id, monitor.label, monitor.description.as_deref().unwrap_or("-"));
+                let info = &monitor.info;
+                println!("monitor {} ({}): {}", monitor.id, info.label, info.description.as_deref().unwrap_or("-"));
                 print_fields("param", &monitor.params);
                 print_fields("field", &monitor.fields);
             }
@@ -113,14 +115,14 @@ fn parse_params(params: &[FieldInfo], args: &[String]) -> Result<Record> {
 fn print_fields(kind: &str, fields: &[FieldInfo]) {
     for field in fields {
         let default = field.default.as_ref().map(|v| format!(" (default: {})", field.kind.format(v))).unwrap_or_default();
-        println!("    {kind} {}: {}{default}", field.id, field.label);
+        println!("    {kind} {}: {}{default}", field.id, field.info.title());
     }
 }
 
 fn print_record(fields: &[FieldInfo], record: &Record) {
     let values: Vec<_> = record.values.iter()
         .map(|(id, value)| match fields.iter().find(|f| f.id == *id) {
-            Some(field) => format!("{}: {}", field.label, field.kind.label(value)),
+            Some(field) => format!("{}: {}", field.info.title(), field.kind.label(value)),
             None => format!("{id}: {value}"),
         })
         .collect();

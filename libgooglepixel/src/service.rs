@@ -528,9 +528,7 @@ impl Service {
     /// Bands of the custom EQ.
     pub async fn custom_eq(&self) -> Result<Vec<EqBand>, Error> {
         let bands = self.call_setting(self.maestro().read_setting(raw::id::CurrentUserEq)).await?;
-        let gains = [bands.low_bass(), bands.bass(), bands.mid(), bands.treble(), bands.upper_treble()];
-
-        Ok(EQ_BANDS.iter().zip(gains).map(|(name, gain)| EqBand { name, gain }).collect())
+        Ok(EQ_BANDS.iter().zip(eq_gains(&bands)).map(|(name, gain)| EqBand { name, gain }).collect())
     }
 
     /// Change the gains of the custom EQ, in dB, one for each band of
@@ -575,6 +573,11 @@ impl Service {
         tokio::time::timeout(self.timeout, request).await
             .map_err(|_| Error::NoResponse)?
     }
+}
+
+/// Gains of the custom EQ, in the order of [`EQ_BANDS`].
+fn eq_gains(bands: &EqBands) -> [f32; EQ_BANDS.len()] {
+    [bands.low_bass(), bands.bass(), bands.mid(), bands.treble(), bands.upper_treble()]
 }
 
 /// First item of a subscription: the current state, which the buds send
@@ -645,6 +648,7 @@ struct SubscriptionState {
 
     /// The buds report each change of a setting twice.
     settings: Vec<SettingValue>,
+    custom_eq: Option<[f32; EQ_BANDS.len()]>,
 }
 
 impl Subscriptions {
@@ -732,6 +736,13 @@ impl SubscriptionState {
                 let Some(value) = value.value_oneof.map(raw::SettingValue::from) else {
                     return;
                 };
+
+                if let raw::SettingValue::CurrentUserEq(bands) = &value {
+                    let gains = eq_gains(bands);
+                    if self.custom_eq.replace(gains) != Some(gains) {
+                        self.pending.push_back(Event::CustomEq(gains));
+                    }
+                }
 
                 for id in SettingId::for_raw(value.id()) {
                     if let Some(value) = id.decode(&value) {

@@ -12,12 +12,14 @@
 //! - [`property`]: Settings and states.
 //! - [`value`]: Generic value model of properties and records.
 //! - [`action`]: Actions and monitors, which produce records.
-//! - [`info`]: Battery levels and device details.
-//! - [`eq`]: Custom EQ.
+//! - [`condition`]: Conditions on the values of properties.
+//! - [`info`]: How to show settings and other things, and battery levels.
+//! - [`eq`]: Bands of an EQ.
 //! - [`change`]: Changes reported by a device.
 
 pub mod action;
 pub mod change;
+pub mod condition;
 pub mod description;
 pub mod eq;
 pub mod id;
@@ -30,10 +32,11 @@ mod error;
 
 pub use action::{ActionInfo, FieldInfo, MonitorInfo, Record};
 pub use description::{Description, Features, FormFactor, GroupInfo, Model};
-pub use eq::{EqBandInfo, EqualizerInfo};
+pub use eq::EqBandInfo;
 pub use error::Error;
 pub use change::Change;
+pub use condition::{Condition, Requirement};
 pub use id::{ActionId, ChoiceName, FieldId, GroupId, Id, InvalidId, MonitorId, PropertyId};
-pub use info::{Battery, BatteryLevel, ChargingState, Part};
-pub use property::{Access, Condition, PropertyInfo};
+pub use info::{Battery, BatteryLevel, ChargingState, Info, Part, Prominence};
+pub use property::{Access, Interruption, PropertyInfo};
 pub use value::{Choice, Unit, Value, ValueKind};

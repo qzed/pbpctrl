@@ -5,12 +5,12 @@
 //! with the same value types as settings, so that frontends can show them
 //! without knowing what they are.
 //!
-//! Both can be stopped with a
-//! `CancellationToken`. They then restore the
+//! Both can be stopped with a `CancellationToken`. They then restore the
 //! normal operation of the device, e.g. end a test, before they finish.
 
+use crate::info::Info;
 use crate::value::{Value, ValueKind};
-use crate::{ActionId, Error, FieldId, GroupId, MonitorId};
+use crate::{ActionId, Error, FieldId, MonitorId};
 
 
 /// Description of a command a device runs, e.g. skipping to the next track
@@ -22,15 +22,8 @@ pub struct ActionInfo {
     /// same ID have the same meaning.
     pub id: ActionId,
 
-    /// Short human-readable name, e.g. `Next track`.
-    pub label: String,
-
-    /// Human-readable description, e.g. what the user needs to do.
-    pub description: Option<String>,
-
-    /// ID of the group this belongs to, see
-    /// [`Description::groups`](crate::Description::groups).
-    pub group: Option<GroupId>,
+    #[cfg_attr(feature = "serde", serde(flatten))]
+    pub info: Info,
 
     /// Parameters, see `Device::run`.
     pub params: Vec<FieldInfo>,
@@ -46,10 +39,6 @@ pub struct ActionInfo {
     /// this one has not completed, e.g. because the connection has been
     /// lost. Run it after connecting again.
     pub recovery: Option<ActionId>,
-
-    /// Whether this is only relevant for diagnostics or setup, and should not
-    /// be shown by default.
-    pub advanced: bool,
 }
 
 
@@ -61,15 +50,8 @@ pub struct MonitorInfo {
     /// Stable ID, e.g. `head-gestures`.
     pub id: MonitorId,
 
-    /// Short human-readable name, e.g. `Head gestures`.
-    pub label: String,
-
-    /// Human-readable description, e.g. what the user needs to do.
-    pub description: Option<String>,
-
-    /// ID of the group this belongs to, see
-    /// [`Description::groups`](crate::Description::groups).
-    pub group: Option<GroupId>,
+    #[cfg_attr(feature = "serde", serde(flatten))]
+    pub info: Info,
 
     /// Parameters, see `Device::monitor`. A parameter with the ID of a
     /// field is the state to start with, e.g. whether the microphone is
@@ -79,10 +61,6 @@ pub struct MonitorInfo {
 
     /// Fields of the reported records.
     pub fields: Vec<FieldInfo>,
-
-    /// Whether this is only relevant for diagnostics or setup, and should not
-    /// be shown by default.
-    pub advanced: bool,
 }
 
 
@@ -94,16 +72,8 @@ pub struct FieldInfo {
     /// Stable ID, e.g. `left-fit`.
     pub id: FieldId,
 
-    /// Short human-readable name, e.g. `Fit score`.
-    pub label: String,
-
-    /// Human-readable description, e.g. for tooltips.
-    pub description: Option<String>,
-
-    /// Group this field belongs to, if any, e.g. `firmware` for a firmware
-    /// version in the details. See
-    /// [`Description::groups`](crate::Description::groups).
-    pub group: Option<GroupId>,
+    #[cfg_attr(feature = "serde", serde(flatten))]
+    pub info: Info,
 
     /// Type of the values and the values offered.
     pub kind: ValueKind,
@@ -127,7 +97,7 @@ pub struct Record {
 impl FieldInfo {
     /// Field without description and default.
     pub fn new(id: FieldId, label: impl Into<String>, kind: ValueKind) -> Self {
-        Self { id, label: label.into(), description: None, group: None, kind, default: None }
+        Self { id, info: Info::new(label), kind, default: None }
     }
 
     /// Field with a record of the given fields, e.g. the results for one bud.
@@ -212,14 +182,7 @@ mod test {
     use super::*;
 
     fn param(id: &'static str, default: Option<Value>) -> FieldInfo {
-        FieldInfo {
-            id: FieldId::from_static(id),
-            label: id.into(),
-            description: None,
-            group: None,
-            kind: ValueKind::Switch,
-            default,
-        }
+        FieldInfo { default, ..FieldInfo::new(FieldId::from_static(id), id, ValueKind::Switch) }
     }
 
     fn id(name: &'static str) -> FieldId {

@@ -15,7 +15,8 @@
 //! Some settings can only be changed under some condition, see
 //! [`PropertyInfo::writable_when`]. [`Store::blocked`] tells whether that
 //! holds for the current values, e.g. to disable a control, and
-//! [`Store::watch_blocked`] watches it.
+//! [`Store::watch_blocked`] watches it. Others are only of use under some
+//! condition, e.g. to hide a control otherwise, see [`Store::is_relevant`].
 
 use std::sync::Arc;
 
@@ -25,7 +26,7 @@ use tokio::sync::{broadcast, watch};
 use crate::change::Change;
 use crate::description::Description;
 use crate::device::Device;
-use crate::info::{Battery, Part};
+use crate::info::{Battery, Info, Part};
 use crate::property::PropertyInfo;
 use crate::value::Value;
 use crate::{Error, PropertyId};
@@ -125,7 +126,14 @@ impl Store {
     /// changed, or if the value it depends on is not known.
     pub fn blocked(&self, id: &PropertyId) -> Option<String> {
         let property = self.inner.description.property(id)?;
-        property.blocked_by(|id| self.get(id)).map(Into::into)
+        property.blocked_by(&|id| self.get(id)).map(Into::into)
+    }
+
+    /// Whether something in the description, e.g. a property or action, is of
+    /// use given the last known values, see [`Info::relevant_when`]. Check
+    /// again when a value has changed.
+    pub fn is_relevant(&self, info: &Info) -> bool {
+        info.is_relevant(&|id| self.get(id))
     }
 
     /// Watch why a setting cannot be changed right now, starting with the
@@ -230,19 +238,7 @@ impl Store {
             .map(|s| s.info.id.clone())
             .collect();
 
-        let values = device.get_many(&readable).await?;
-        for (id, value) in readable.into_iter().zip(values) {
-            let value = match value {
-                Ok(value) => Some(value),
-                Err(err) if err.is_connection_lost() => return Err(err),
-                Err(err) => {
-                    tracing::debug!("failed to read {id}: {err}");
-                    None
-                },
-            };
-
-            self.update(&id, value);
-        }
+        self.read(device, &readable).await?;
 
         if description.features.battery {
             self.update_battery(device.battery().await?);
@@ -267,8 +263,9 @@ impl Store {
     }
 
     /// Change a setting, see [`Device::set`], and update its value in the
-    /// store. Fails with [`Error::Blocked`] without changing it if it cannot
-    /// be changed right now, see [`Self::blocked`].
+    /// store, and the ones of properties that may change along with it, see
+    /// [`PropertyInfo::affects`]. Fails with [`Error::Blocked`] without
+    /// changing it if it cannot be changed right now, see [`Self::blocked`].
     pub async fn set(&self, device: &Device, id: &PropertyId, value: Value) -> Result<(), Error> {
         if let Some(reason) = self.blocked(id) {
             return Err(Error::Blocked { id: id.clone(), reason });
@@ -276,6 +273,39 @@ impl Store {
 
         device.set(id, value.clone()).await?;
         self.update(id, Some(value));
+
+        let affected: Vec<_> = self.inner.description.property(id).into_iter()
+            .flat_map(|p| &p.affects)
+            .filter(|id| self.slot(id).is_some_and(|s| s.info.access.read))
+            .cloned()
+            .collect();
+
+        // The setting has been changed, so only log errors.
+        if !affected.is_empty() && let Err(err) = self.read(device, &affected).await {
+            tracing::debug!("failed to read properties affected by {id}: {err}");
+        }
+
+        Ok(())
+    }
+
+    /// Read the given properties and update their values. Values that cannot
+    /// be read are not known. Fails if the connection is lost.
+    async fn read(&self, device: &Device, ids: &[PropertyId]) -> Result<(), Error> {
+        let values = device.get_many(ids).await?;
+
+        for (id, value) in ids.iter().zip(values) {
+            let value = match value {
+                Ok(value) => Some(value),
+                Err(err) if err.is_connection_lost() => return Err(err),
+                Err(err) => {
+                    tracing::debug!("failed to read {id}: {err}");
+                    None
+                },
+            };
+
+            self.update(id, value);
+        }
+
         Ok(())
     }
 
@@ -303,10 +333,10 @@ impl Store {
 
         // Settings that depend on this value.
         let dependent = self.inner.values.iter()
-            .filter(|s| s.info.writable_when.as_ref().is_some_and(|c| c.property == *id));
+            .filter(|s| s.info.writable_when.as_ref().is_some_and(|r| r.condition.depends_on(id)));
 
         for slot in dependent {
-            let blocked = slot.info.blocked_by(|_| value.clone()).map(String::from);
+            let blocked = slot.info.blocked_by(&|id| self.get(id)).map(String::from);
             slot.blocked.send_if_modified(|old| {
                 let changed = *old != blocked;
                 if changed {
@@ -384,7 +414,8 @@ mod test {
 
     use crate::backend::{ChangeStream, DeviceOps};
     use crate::description::Features;
-    use crate::property::{Access, Condition};
+    use crate::condition::{Condition, Requirement};
+    use crate::property::Access;
     use crate::value::ValueKind;
     use crate::Model;
 
@@ -410,35 +441,30 @@ mod test {
         }
 
         fn describe(&self) -> BoxFuture<'_, Result<Description, Error>> {
-            let property = |id, access| PropertyInfo {
-                id: PropertyId::from_static(id),
-                label: id.into(),
-                description: None,
-                group: None,
-                kind: ValueKind::Switch,
-                access,
-                disconnects: false,
-                advanced: false,
-                writable_when: None,
+            let property = |id, access| {
+                PropertyInfo::new(PropertyId::from_static(id), Info::new(id), ValueKind::Switch, access)
             };
 
             let description = Description {
                 vendor: "test".into(),
                 model: Model::Known("test".into()),
                 form_factor: None,
-                features: Features { changes: true, battery: self.battery.is_some(), ..Default::default() },
+                features: Features { changes: true, battery: self.battery.is_some() },
                 properties: vec![
-                    property("on", Access::SETTING.notify(true)),
-                    property("broken", Access::SETTING),
-                    property("reported", Access { read: false, write: false, notify: true }),
-                    property("write-only", Access { read: false, write: true, notify: false }),
                     PropertyInfo {
-                        writable_when: Some(Condition {
-                            property: PropertyId::from_static("on"),
-                            values: vec![Value::Bool(true)],
+                        affects: vec![PropertyId::from_static("copy")],
+                        ..property("on", Access::SETTING.notify(true))
+                    },
+                    property("copy", Access::STATE),
+                    property("broken", Access::SETTING),
+                    property("reported", Access { read: false, ..Access::STATE.notify(true) }),
+                    property("write-only", Access { read: false, ..Access::SETTING }),
+                    PropertyInfo {
+                        writable_when: Some(Requirement {
+                            condition: Condition::is(PropertyId::from_static("on"), Value::Bool(true)),
                             reason: "Only while on.".into(),
                         }),
-                        ..property("level", Access { read: false, write: true, notify: true })
+                        ..property("level", Access { read: false, ..Access::SETTING.notify(true) })
                     },
                 ],
                 actions: Vec::new(),
@@ -497,7 +523,7 @@ mod test {
 
         let store = Store::for_device(&device).await.unwrap();
         let ids: Vec<_> = store.properties().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, ["on", "broken", "reported", "level"]);
+        assert_eq!(ids, ["on", "copy", "broken", "reported", "level"]);
         assert_eq!(store.get(&id("on")), None);
         assert!(!store.is_connected());
 
@@ -514,6 +540,7 @@ mod test {
 
         connected.wait_for(|c| *c).await.unwrap();
         assert_eq!(changes.next().await, Some(property("on", Some(false))));
+        assert_eq!(changes.next().await, Some(property("copy", Some(false))));
         assert_eq!(*on.borrow_and_update(), Some(Value::Bool(false)));
         assert_eq!(store.get(&id("broken")), None);
         assert_eq!(store.get(&id("reported")), None);
@@ -525,9 +552,10 @@ mod test {
         assert_eq!(changes.next().await, Some(property("reported", Some(true))));
         assert!(!on.has_changed().unwrap());
 
-        // Setting updates the value right away.
+        // Setting updates the value right away, and the ones it affects.
         store.set(&device, &id("on"), Value::Bool(true)).await.unwrap();
         assert_eq!(changes.next().await, Some(property("on", Some(true))));
+        assert_eq!(changes.next().await, Some(property("copy", Some(true))));
         assert_eq!(*on.borrow_and_update(), Some(Value::Bool(true)));
 
         // The values are kept when the connection is lost.

@@ -21,7 +21,7 @@ pub mod manager;
 pub mod registry;
 pub mod store;
 
-pub use headphones_model::{action, change, description, eq, id, info, property, value};
+pub use headphones_model::{action, change, condition, description, eq, id, info, property, value};
 pub use headphones_model::*;
 
 pub use backend::{Backend, ChangeStream, Connection, DeviceOps, Driver, RecordStream};

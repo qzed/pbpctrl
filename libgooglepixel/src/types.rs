@@ -56,6 +56,10 @@ pub enum Event {
     /// e.g. the hold gesture of both buds, all of them are reported.
     Setting(SettingValue),
 
+    /// The gains of the custom EQ have changed, in dB, one for each band of
+    /// [`EQ_BANDS`].
+    CustomEq([f32; EQ_BANDS.len()]),
+
     /// Battery levels have changed.
     Battery(Battery),
 
@@ -73,6 +77,34 @@ pub const EQ_BANDS: [&str; 5] = ["low bass", "bass", "mid", "treble", "upper tre
 
 /// Gains offered for the bands of the custom EQ, in dB.
 pub const EQ_GAIN_RANGE: std::ops::RangeInclusive<f32> = -6.0..=6.0;
+
+/// Preset of the EQ. The buds only store gains, so presets are up to the app.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EqPreset {
+    /// Name, in kebab case.
+    pub name: &'static str,
+
+    /// Short human-readable name.
+    pub label: &'static str,
+
+    /// Gains in dB, one for each band of [`EQ_BANDS`].
+    pub gains: [f32; EQ_BANDS.len()],
+}
+
+/// Known presets.
+// TODO: Add the ones of the Pixel Buds app, whose gains are not known yet.
+pub const EQ_PRESETS: &[EqPreset] = &[
+    EqPreset { name: "flat", label: "Flat", gains: [0.0; EQ_BANDS.len()] },
+];
+
+impl EqPreset {
+    /// Whether the given gains are the ones of this preset, apart from
+    /// rounding.
+    pub fn matches(&self, gains: &[f32]) -> bool {
+        self.gains.len() == gains.len()
+            && self.gains.iter().zip(gains).all(|(a, b)| (a - b).abs() < 0.01)
+    }
+}
 
 /// Band of the custom EQ.
 #[derive(Debug, Clone, Copy, PartialEq)]
