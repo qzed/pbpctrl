@@ -5,9 +5,11 @@
 //! see [`on_main()`]. Its objects never leave that thread.
 
 mod central;
+mod events;
 mod link;
 mod sdp;
 
+pub use events::Events;
 pub use link::Stream;
 
 use std::fmt::Display;
@@ -163,20 +165,15 @@ impl Session {
 
     pub async fn paired_devices(&self) -> Result<Vec<Device>> {
         on_main(|| {
-            // SAFETY: We are on the main thread.
-            let devices = unsafe { IOBluetoothDevice::pairedDevices() };
-
-            devices.iter()
-                .flat_map(|devices| devices.iter())
-                .filter_map(|device| device.downcast::<IOBluetoothDevice>().ok())
-                .filter_map(|device| {
-                    // SAFETY: The returned pointer is either null or valid as
-                    // long as the device is.
-                    let address = unsafe { device.getAddress().as_ref() }?;
-                    Some(Device { address: Address::new(address.data) })
-                })
+            paired_devices().iter()
+                .filter_map(|device| address(device))
+                .map(|address| Device { address })
                 .collect()
         }).await
+    }
+
+    pub async fn events(&self) -> Result<Events> {
+        Events::new().await
     }
 
     pub fn device(&self, address: Address) -> Result<Device> {
@@ -255,6 +252,25 @@ impl Device {
 
         unreachable!()
     }
+}
+
+/// Get all paired devices. Has to be called on the main thread.
+fn paired_devices() -> Vec<Retained<IOBluetoothDevice>> {
+    // SAFETY: We are on the main thread.
+    let devices = unsafe { IOBluetoothDevice::pairedDevices() };
+
+    devices.iter()
+        .flat_map(|devices| devices.iter())
+        .filter_map(|device| device.downcast::<IOBluetoothDevice>().ok())
+        .collect()
+}
+
+/// Get the address of a device. Has to be called on the main thread.
+fn address(device: &IOBluetoothDevice) -> Option<Address> {
+    // SAFETY: We are on the main thread. The returned pointer is either null or valid
+    // as long as the device is.
+    let address = unsafe { device.getAddress().as_ref() }?;
+    Some(Address::new(address.data))
 }
 
 /// Get the device for an address. Has to be called on the main thread.

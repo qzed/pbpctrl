@@ -1277,6 +1277,7 @@ dependencies = [
  "bluer",
  "dispatch2",
  "futures",
+ "futures-core",
  "objc2",
  "objc2-core-bluetooth",
  "objc2-core-foundation",

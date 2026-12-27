@@ -129,8 +129,9 @@ where
 
 /// Wait until Bluetooth is turned on. Returns immediately if it already is.
 ///
-/// Use this if [`Session::new()`] fails with [`Error::PoweredOff`]. On macOS, this also
-/// asks the user for permission, if they have not decided yet.
+/// Use this if [`Session::new()`] fails with [`Error::PoweredOff`], or once
+/// [`Session::events()`] has ended, and create a new session after that. On macOS, this
+/// also asks the user for permission, if they have not decided yet.
 pub async fn wait_powered_on() -> Result<()> {
     platform::wait_powered_on().await
 }
@@ -156,6 +157,45 @@ impl Session {
     /// Get a device by its address. Does not check whether the device exists.
     pub fn device(&self, address: Address) -> Result<Device> {
         self.0.device(address).map(Device)
+    }
+
+    /// Get notified when devices are connected to or disconnected from this system,
+    /// by this or any other program, or by the device itself.
+    ///
+    /// This starts with [`Event::Connected`] for each device that is already
+    /// connected. So there is no need to check for these separately.
+    pub async fn events(&self) -> Result<Events> {
+        self.0.events().await.map(Events)
+    }
+}
+
+
+/// Change reported by [`Session::events()`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Event {
+    /// The device has been connected.
+    ///
+    /// Not all of its services may be available yet. This also includes devices that
+    /// are not paired, or that do not support RFCOMM.
+    Connected(Address),
+
+    /// The device has been disconnected.
+    Disconnected(Address),
+}
+
+/// Stream of events, see [`Session::events()`].
+///
+/// [`Event::Connected`] and [`Event::Disconnected`] always alternate for each device.
+/// Ends once Bluetooth has been turned off, see [`wait_powered_on()`].
+#[derive(Debug)]
+pub struct Events(platform::Events);
+
+impl futures_core::Stream for Events {
+    type Item = Event;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Event>> {
+        self.0.poll_next(cx)
     }
 }
 
@@ -275,11 +315,15 @@ mod test {
         check::<Stream>();
         check::<Error>();
 
+        fn check_events<T: Send + Unpin>() {}
+        check_events::<Events>();
+
         check_future(|device| async move { device.info().await });
         check_future(|device| async move { device.connect(Target::Channel(1)).await });
 
-        fn check_function<T: Send>(_: impl FnOnce() -> T) {}
-        check_function(wait_closed);
-        check_function(wait_powered_on);
+        fn check_session<T: Send>(_: impl FnOnce(Session) -> T) {}
+        check_session(|session| async move { session.events().await });
+        check_session(|_| wait_closed());
+        check_session(|_| wait_powered_on());
     }
 }

@@ -1,17 +1,20 @@
 //! Linux implementation, based on BlueZ.
 
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bluer::{AdapterEvent, AdapterProperty, ErrorKind, InternalErrorKind, SessionEvent};
+use bluer::{AdapterEvent, AdapterProperty, DeviceEvent, DeviceProperty, ErrorKind, InternalErrorKind, SessionEvent};
 use bluer::rfcomm::{Profile, ProfileHandle, ReqError, Role, SocketAddr};
 
 use futures::StreamExt;
 use futures::future::try_join;
+use futures::stream::{self, BoxStream, SelectAll};
 
 use uuid::Uuid;
 
-use crate::{Address, DeviceInfo, Error, Result, Target};
+use crate::{Address, DeviceInfo, Error, Event, Result, Target};
 
 
 pub use bluer::rfcomm::Stream;
@@ -111,6 +114,154 @@ impl Session {
     pub fn device(&self, address: Address) -> Result<Device> {
         let device = self.adapter.device(bluer::Address(address.bytes())).map_err(error)?;
         Ok(Device { session: self.session.clone(), device })
+    }
+
+    pub async fn events(&self) -> Result<Events> {
+        Events::new(self.adapter.clone()).await
+    }
+}
+
+
+/// Changes reported by the system.
+enum Change {
+    Added(bluer::Address),
+    Removed(bluer::Address),
+    Connected(bluer::Address, bool),
+
+    /// The adapter has been turned off or removed.
+    End,
+}
+
+/// Collects the changes of all devices, as these are reported separately.
+struct Watcher {
+    adapter: bluer::Adapter,
+    changes: SelectAll<BoxStream<'static, Change>>,
+    connected: HashSet<bluer::Address>,
+    events: VecDeque<Event>,
+    ended: bool,
+}
+
+impl Watcher {
+    async fn new(adapter: bluer::Adapter) -> Result<Self> {
+        // Subscribe first, so that we do not miss any devices.
+        let changes = adapter.events().await.map_err(error)?
+            .filter_map(|event| async move {
+                match event {
+                    AdapterEvent::DeviceAdded(address) => Some(Change::Added(address)),
+                    AdapterEvent::DeviceRemoved(address) => Some(Change::Removed(address)),
+                    event => (is_powered(&event) == Some(false)).then_some(Change::End),
+                }
+            })
+            .chain(stream::iter([Change::End]));
+
+        let mut watcher = Self {
+            adapter,
+            changes: SelectAll::new(),
+            connected: HashSet::new(),
+            events: VecDeque::new(),
+            ended: false,
+        };
+
+        watcher.changes.push(changes.boxed());
+
+        // This may have changed since the session has been created.
+        if !watcher.adapter.is_powered().await.map_err(error)? {
+            return Err(Error::PoweredOff);
+        }
+
+        for address in watcher.adapter.device_addresses().await.map_err(error)? {
+            watcher.watch(address).await;
+        }
+
+        Ok(watcher)
+    }
+
+    /// Start watching a device.
+    async fn watch(&mut self, address: bluer::Address) {
+        // This only fails if the device has been removed in the meantime.
+        if let Err(err) = self.try_watch(address).await {
+            tracing::debug!(%address, "failed to watch device: {err}");
+        }
+    }
+
+    async fn try_watch(&mut self, address: bluer::Address) -> bluer::Result<()> {
+        let device = self.adapter.device(address)?;
+
+        let changes = device.events().await?
+            .filter_map(move |event| async move {
+                match event {
+                    DeviceEvent::PropertyChanged(DeviceProperty::Connected(connected)) => {
+                        Some(Change::Connected(address, connected))
+                    }
+                    _ => None,
+                }
+            });
+
+        self.changes.push(changes.boxed());
+
+        let connected = device.is_connected().await?;
+        self.update(address, connected);
+
+        Ok(())
+    }
+
+    fn update(&mut self, address: bluer::Address, connected: bool) {
+        if connected && self.connected.insert(address) {
+            self.events.push_back(Event::Connected(Address::new(address.0)));
+        } else if !connected && self.connected.remove(&address) {
+            self.events.push_back(Event::Disconnected(Address::new(address.0)));
+        }
+    }
+
+    async fn next(&mut self) -> Option<Event> {
+        loop {
+            if let Some(event) = self.events.pop_front() {
+                return Some(event);
+            }
+
+            if self.ended {
+                return None;
+            }
+
+            match self.changes.next().await? {
+                Change::Added(address) => self.watch(address).await,
+                Change::Removed(address) => self.update(address, false),
+                Change::Connected(address, connected) => self.update(address, connected),
+                Change::End => {
+                    self.ended = true;
+
+                    // The system may not report these in time.
+                    for address in std::mem::take(&mut self.connected) {
+                        self.events.push_back(Event::Disconnected(Address::new(address.0)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub struct Events(BoxStream<'static, Event>);
+
+impl Events {
+    async fn new(adapter: bluer::Adapter) -> Result<Self> {
+        let watcher = Watcher::new(adapter).await?;
+
+        let events = stream::unfold(watcher, |mut watcher| async move {
+            let event = watcher.next().await?;
+            Some((event, watcher))
+        });
+
+        Ok(Self(events.boxed()))
+    }
+
+    pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Event>> {
+        self.0.poll_next_unpin(cx)
+    }
+}
+
+impl std::fmt::Debug for Events {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Events").finish_non_exhaustive()
     }
 }
 
