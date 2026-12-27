@@ -109,10 +109,14 @@ impl DeviceOps for Headphones {
         &'a self,
         action: &'a ActionInfo,
         _params: Record,
-        _stop: CancellationToken,
+        stop: CancellationToken,
     ) -> BoxFuture<'a, Result<Record, Error>> {
         async move {
-            Ok(self.service.run_action(&action.id).await?)
+            // There is nothing to restore, this only waits for the response.
+            tokio::select! {
+                result = self.service.run_action(&action.id) => Ok(result?),
+                () = stop.cancelled() => Err(Error::Cancelled),
+            }
         }.boxed()
     }
 
@@ -155,3 +159,40 @@ impl Headphones {
     }
 }
 
+
+#[cfg(test)]
+mod test {
+    use std::time::Duration;
+
+    use beyerdynamic::controls::MediaControl;
+    use tokio::io::AsyncReadExt;
+    use tokio::time::timeout;
+
+    use super::*;
+
+    /// Media controls take effect right away, but the response may take several
+    /// seconds, which must not hold up stopping.
+    #[tokio::test(start_paused = true)]
+    async fn test_stop_action() {
+        let (local, mut remote) = tokio::io::duplex(1024);
+        let (mut client, service) = beyerdynamic::connect(local, Transport::Spp);
+        let headphones = Headphones { service };
+
+        let action = MediaControl::NextTrack.info();
+        let stop = CancellationToken::new();
+
+        let stopped = async {
+            assert!(remote.read(&mut [0; 64]).await.unwrap() > 0);
+            stop.cancel();
+            std::future::pending::<()>().await;
+        };
+
+        tokio::select! {
+            result = timeout(Duration::from_secs(1), headphones.run(&action, Record::new(), stop.clone())) => {
+                assert!(matches!(result, Ok(Err(Error::Cancelled))), "{result:?}");
+            },
+            res = client.run() => panic!("client terminated: {res:?}"),
+            () = stopped => unreachable!(),
+        }
+    }
+}

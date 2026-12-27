@@ -34,5 +34,5 @@ anyhow = "1.0.98"
 beyerdynamic = { path = "../libbeyerdynamic" }
 googlepixel = { path = "../libgooglepixel" }
 serde_json = "1.0"
-tokio = { version = "1.44.2", features = ["macros", "signal", "test-util"] }
+tokio = { version = "1.44.2", features = ["io-util", "macros", "signal", "test-util"] }
 tracing-subscriber = "0.3.19"

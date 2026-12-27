@@ -235,6 +235,7 @@ impl Manager {
     /// Cancel `stop` and wait until this has completed to disconnect from all
     /// devices, e.g. before exiting. Actions and monitors that are running are
     /// stopped, and restore the normal operation of their device before that.
+    /// Changes of settings that have been started are completed as well.
     /// Dropping the future also disconnects, but does not wait for any of this.
     ///
     /// Continues while Bluetooth is turned off, and tries again after errors,
@@ -273,13 +274,21 @@ impl Manager {
         result
     }
 
-    /// Restore the normal operation of all connected devices.
+    /// Complete changes, and restore the normal operation of all connected
+    /// devices.
     async fn shut_down(&self) {
-        let devices: Vec<_> = self.devices().iter()
-            .filter_map(|managed| Some(managed.inner.connected.lock().unwrap().as_ref()?.device.clone()))
-            .collect();
+        let devices = self.devices();
 
-        if timeout(STOP_TIMEOUT, join_all(devices.iter().map(Device::shut_down))).await.is_err() {
+        let shut_down = devices.iter().map(|managed| async move {
+            let connected = managed.inner.connected.lock().unwrap().clone();
+            let store = managed.inner.store.lock().unwrap().clone();
+
+            if let (Some(connected), Some(store)) = (connected, store) {
+                tokio::join!(store.wait_for_changes(), connected.device.shut_down());
+            }
+        });
+
+        if timeout(STOP_TIMEOUT, join_all(shut_down)).await.is_err() {
             tracing::warn!("timed out restoring the devices");
         }
     }
@@ -1561,6 +1570,10 @@ mod test {
         stop_delay: Mutex<Duration>,
         stop_fails: Mutex<bool>,
 
+        /// Time it takes to change a setting, which has no effect if the
+        /// connection is closed until then.
+        set_delay: Mutex<Duration>,
+
         /// Whether the device does not respond when changing a setting, and how
         /// starting a monitor fails the next time.
         set_fails: Mutex<bool>,
@@ -1785,9 +1798,18 @@ mod test {
         }
 
         fn set<'a>(&'a self, _property: &'a PropertyInfo, value: Value) -> BoxFuture<'a, Result<(), Error>> {
-            *self.0.value.lock().unwrap() = value == Value::Bool(true);
             let fails = *self.0.set_fails.lock().unwrap() || *self.0.silent.lock().unwrap();
-            async move { if fails { Err(Error::NoResponse) } else { Ok(()) } }.boxed()
+            let delay = *self.0.set_delay.lock().unwrap();
+
+            async move {
+                sleep(delay).await;
+                if !self.is_open() {
+                    return Err(Error::ConnectionLost(None));
+                }
+
+                *self.0.value.lock().unwrap() = value == Value::Bool(true);
+                if fails { Err(Error::NoResponse) } else { Ok(()) }
+            }.boxed()
         }
 
         /// The test runs until it is stopped or the connection is lost.
@@ -2622,6 +2644,31 @@ mod test {
             assert!(records.next().await.is_none());
             assert!(matches!(action.await.unwrap(), Err(Error::Cancelled)));
         }
+    }
+
+    /// Stopping the manager waits for changes, also for the last one if it is
+    /// still waiting for an earlier one.
+    #[tokio::test(start_paused = true)]
+    async fn test_stop_while_changing() {
+        let fake = Fake::default();
+        fake.power(true);
+        let manager = fake.manager();
+        let stop = CancellationToken::new();
+        let task = run(&manager, &stop);
+        manager.watch_bluetooth().wait_for(is_on).await.unwrap();
+        fake.event(rfcomm::Event::Connected(HEADPHONES));
+        let device = first_device(&manager).await;
+        wait(&device, ready).await;
+
+        *fake.0.set_delay.lock().unwrap() = Duration::from_secs(1);
+        let first = device.set(&ON, Value::Bool(false));
+        sleep(Duration::from_millis(100)).await;
+        let last = device.set(&ON, Value::Bool(true));
+
+        stop.cancel();
+        task.await.unwrap().unwrap();
+        assert!(matches!(tokio::join!(first, last), (Ok(()), Ok(()))));
+        assert!(*fake.0.value.lock().unwrap());
     }
 
     /// Monitoring continues once the device is connected again.

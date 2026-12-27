@@ -110,7 +110,7 @@ impl ActionStatus {
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FieldInfo {
-    /// Stable ID, e.g. `left-fit`.
+    /// Stable ID, e.g. `fit`.
     pub id: FieldId,
 
     #[cfg_attr(feature = "serde", serde(flatten))]
