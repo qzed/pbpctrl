@@ -1,7 +1,8 @@
 //! High-level access to information, settings, and events.
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -95,6 +96,48 @@ impl Error {
             | Self::Race(airoha::race::Error::Disconnected)
             | Self::Peq(airoha::peq::Error::Race(airoha::race::Error::Disconnected))
         )
+    }
+
+    /// Whether the device did not respond in time. The connection may still
+    /// work.
+    pub fn is_timeout(&self) -> bool {
+        matches!(
+            self,
+            Self::Gaia(gaia::Error::Timeout)
+            | Self::Race(airoha::race::Error::Timeout)
+            | Self::Peq(airoha::peq::Error::Race(airoha::race::Error::Timeout))
+        )
+    }
+}
+
+/// Used when reading several values, to not wait for each of them if the
+/// device does not respond any more.
+#[derive(Debug, Default)]
+pub(crate) struct Silence {
+    /// Number of consecutive reads without response.
+    count: u32,
+}
+
+impl Silence {
+    /// Number of reads without response after which others are not tried.
+    const LIMIT: u32 = 2;
+
+    /// Read something, or fail as if it timed out if the last ones did.
+    pub async fn read<T>(&mut self, read: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+        if self.count >= Self::LIMIT {
+            return Err(Error::Gaia(gaia::Error::Timeout));
+        }
+
+        let result = read.await;
+
+        match &result {
+            Err(err) if err.is_timeout() => self.count += 1,
+            // Not even asked.
+            Err(Error::Unsupported) => {},
+            _ => self.count = 0,
+        }
+
+        result
     }
 }
 
@@ -224,7 +267,11 @@ struct State {
     model: OnceCell<Model>,
     feature_version: OnceCell<u8>,
     registered: OnceCell<()>,
-    anc_mode_written: Mutex<Option<Instant>>,
+
+    /// When the ANC mode has last been written. Held while reading or writing
+    /// it, except on the AVENTHO 300, as reading it too early cancels the
+    /// switch, see [`ANC_MODE_SETTLE_TIME`].
+    anc_mode_written: tokio::sync::Mutex<Option<Instant>>,
 
     /// Held while changing a single touch control slot, which reads and
     /// writes all of them.
@@ -725,22 +772,34 @@ impl Service {
     pub async fn get(&self, id: SettingId) -> Result<SettingValue, Error> {
         self.require_setting(id).await?;
 
-        if id == SettingId::AncMode {
-            let written = *self.state.anc_mode_written.lock().unwrap();
+        let read = self.read(id.read_command(), |p| id.decode(p));
 
-            if let Some(written) = written
-                && self.model().await? != Model::Aventho300
-            {
+        if id == SettingId::AncMode && self.model().await? != Model::Aventho300 {
+            let written = self.state.anc_mode_written.lock().await;
+
+            if let Some(written) = *written {
                 tokio::time::sleep_until(written + ANC_MODE_SETTLE_TIME).await;
             }
+
+            return read.await;
         }
 
-        self.read(id.read_command(), |p| id.decode(p)).await
+        read.await
     }
 
     /// Read several settings, in the given order. Settings sharing a
     /// command, e.g. the functions of the wearing detection, are read once.
+    /// If the device does not respond any more, the remaining ones fail
+    /// without asking for them.
     pub async fn get_many(&self, ids: &[SettingId]) -> Vec<Result<SettingValue, Error>> {
+        self.get_many_until(ids, &mut Silence::default()).await
+    }
+
+    pub(crate) async fn get_many_until(
+        &self,
+        ids: &[SettingId],
+        silence: &mut Silence,
+    ) -> Vec<Result<SettingValue, Error>> {
         let mut read: Vec<(u8, Bytes)> = Vec::new();
         let mut results = Vec::with_capacity(ids.len());
 
@@ -749,7 +808,7 @@ impl Service {
             let shared = SettingId::for_read_command(command).count() > 1;
 
             if !shared {
-                results.push(self.get(*id).await);
+                results.push(silence.read(self.get(*id)).await);
                 continue;
             }
 
@@ -760,7 +819,7 @@ impl Service {
 
             let payload = match read.iter().find(|(c, _)| *c == command) {
                 Some((_, payload)) => Ok(payload.clone()),
-                None => self.read_raw(command).await.inspect(|p| read.push((command, p.clone()))),
+                None => silence.read(self.read_raw(command)).await.inspect(|p| read.push((command, p.clone()))),
             };
 
             let value = payload.and_then(|payload| {
@@ -887,6 +946,17 @@ impl Service {
         let mut notifications = self.handle.notifications()?;
         self.register_notifications().await?;
 
+        let settles = self.model().await? != Model::Aventho300;
+
+        // Also set before sending the command, in case that we get dropped or
+        // the response is lost.
+        let mut written = None;
+        if settles {
+            let mut guard = self.state.anc_mode_written.lock().await;
+            *guard = Some(Instant::now());
+            written = Some(guard);
+        }
+
         let notified = async {
             let command = CommandId::new(FEATURE, id.read_command());
 
@@ -923,19 +993,21 @@ impl Service {
             })?;
 
             if current != value {
+                if let Some(written) = &mut written {
+                    **written = None;
+                }
                 return Err(Error::NotApplied { current });
             }
         }
-
-        let written = Instant::now();
-        *self.state.anc_mode_written.lock().unwrap() = Some(written);
 
         // Return once the device reports the new mode, so that whatever comes
         // next, e.g. changing the level of the new mode via another
         // connection, sees it. Waiting does not read the mode, which would
         // cancel the switch.
-        if self.model().await? != Model::Aventho300 {
-            tokio::time::sleep_until(written + ANC_MODE_SETTLE_TIME).await;
+        if let Some(written) = &mut written {
+            let now = Instant::now();
+            **written = Some(now);
+            tokio::time::sleep_until(now + ANC_MODE_SETTLE_TIME).await;
         }
 
         Ok(())
@@ -1157,6 +1229,63 @@ mod test {
         let (result, _) = tokio::join!(service.get(SettingId::AncMode), respond(&mut device, 0x60, &[0x02]));
         assert_eq!(result.unwrap(), SettingValue::AncMode(AncMode::Anc));
         assert!(settled.elapsed() < Duration::from_millis(100));
+    }
+
+    /// Reading the mode too early cancels the switch, so this also has to wait
+    /// while the command has not been acknowledged yet.
+    #[tokio::test(start_paused = true)]
+    async fn test_anc_mode_read_while_writing() {
+        let (service, mut device) = setup();
+        let value = SettingValue::AncMode(AncMode::Anc);
+
+        let read = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            service.get(SettingId::AncMode).await
+        };
+
+        let device_side = async {
+            respond(&mut device, 0x00, &[0x02]).await;
+            receive(&mut device, 0x01).await;
+            receive(&mut device, 0x61).await;
+
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            device.send(packet(PacketKind::Response, 0x61, &[0x02])).await.unwrap();
+            let acknowledged = Instant::now();
+
+            respond(&mut device, 0x60, &[0x02]).await;
+            assert!(acknowledged.elapsed() >= ANC_MODE_SETTLE_TIME);
+        };
+
+        let (written, read, ()) = tokio::join!(service.set(value), read, device_side);
+        written.unwrap();
+        assert_eq!(read.unwrap(), value);
+
+        // Also if changing it is aborted after sending the command.
+        let start = Instant::now();
+        let set = tokio::time::timeout(Duration::from_millis(100), service.set(value));
+        let (result, _) = tokio::join!(set, receive(&mut device, 0x61));
+        assert!(result.is_err());
+
+        let (read, _) = tokio::join!(service.get(SettingId::AncMode), respond(&mut device, 0x60, &[0x02]));
+        read.unwrap();
+        assert!(start.elapsed() >= ANC_MODE_SETTLE_TIME);
+    }
+
+    /// Does not wait for each value if the device does not respond at all.
+    #[tokio::test(start_paused = true)]
+    async fn test_read_many_silent() {
+        use crate::generic::Property;
+
+        let (service, mut device) = setup();
+        let _ = tokio::join!(service.model(), respond(&mut device, 0x00, &[0x02]));
+
+        let properties = Property::supported(Model::Amiron300, SettingId::supported(Model::Amiron300));
+        let start = Instant::now();
+        let values = service.read_properties(&properties).await;
+
+        assert_eq!(values.len(), properties.len());
+        assert!(values.iter().all(|v| v.as_ref().is_err_and(|err| err.is_timeout())));
+        assert!(start.elapsed() <= Silence::LIMIT * gaia::client::DEFAULT_TIMEOUT);
     }
 
     #[tokio::test(start_paused = true)]

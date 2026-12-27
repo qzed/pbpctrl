@@ -15,7 +15,8 @@ use headphones_model::{
 
 use num_enum::FromPrimitive;
 
-use crate::controls::{Action, Gesture, MediaControl, PlayStatus, Side, Slot, VoicePrompts};
+use crate::controls::{Action, Gesture, MediaControl, PlayStatus, Side, Slot, TouchControls, VoicePrompts};
+use crate::service::Silence;
 use crate::settings::{AutoOff, Group, InvalidValue, Language, LedBrightness, SettingId, SettingValue, Values};
 use crate::types::{self, AncMode, EqPreset, Model};
 use crate::{eq, Error, Event, Service};
@@ -71,13 +72,16 @@ impl Service {
     }
 
     /// Read several properties, in the given order. Properties stored
-    /// together, e.g. touch control slots, are read once.
+    /// together, e.g. touch control slots, are read once. If the device does
+    /// not respond any more, the remaining ones fail without asking for them.
     pub async fn read_properties(&self, properties: &[Property]) -> Vec<Result<Value, Error>> {
-        let settings: Vec<_> = properties.iter().flat_map(Property::settings).copied().collect();
-        let mut settings = self.get_many(&settings).await.into_iter();
+        let mut silence = Silence::default();
 
-        let mut touch_controls = None;
-        let mut voice_prompts = None;
+        let settings: Vec<_> = properties.iter().flat_map(Property::settings).copied().collect();
+        let mut settings = self.get_many_until(&settings, &mut silence).await.into_iter();
+
+        let mut touch_controls: Option<TouchControls> = None;
+        let mut voice_prompts: Option<VoicePrompts> = None;
 
         let mut values = Vec::with_capacity(properties.len());
 
@@ -88,35 +92,31 @@ impl Service {
                     property.combine_results(results)
                 },
                 Property::TouchControl(slot) => {
-                    if touch_controls.is_none() {
-                        touch_controls = self.reachable_touch_controls().await.ok();
-                    }
-
                     let action = match &touch_controls {
                         Some(controls) => Ok(controls.get(slot)),
-                        None => self.reachable_touch_controls().await.map(|controls| controls.get(slot)),
+                        None => silence.read(self.reachable_touch_controls()).await
+                            .map(|read| touch_controls.insert(read).get(slot)),
                     };
 
                     action.and_then(|action| action.ok_or(Error::Unreachable))
                         .map(|action| Value::Choice(u8::from(action).into()))
                 },
                 Property::VoicePrompt(ty) => {
-                    if voice_prompts.is_none() {
-                        voice_prompts = self.voice_prompts().await.ok();
-                    }
-
                     let on = match &voice_prompts {
                         Some(prompts) => Ok(prompts.get(ty)),
-                        None => self.voice_prompts().await.map(|prompts| prompts.get(ty)),
+                        None => silence.read(self.voice_prompts()).await
+                            .map(|read| voice_prompts.insert(read).get(ty)),
                     };
 
                     on.and_then(|on| on.ok_or(Error::Unsupported)).map(Value::Bool)
                 },
-                Property::CustomEq => self.custom_eq().await
+                Property::CustomEq => silence.read(self.custom_eq()).await
                     .map(|bands| Value::Gains(bands.into_iter().map(|band| band.gain).collect())),
-                Property::Name => self.name().await.map(Value::Text),
-                Property::PlayStatus => self.play_status().await.map(|status| Value::Choice(u8::from(status).into())),
-                Property::AdaptiveAncLevel => self.adaptive_anc_level().await.map(|level| Value::Int(level.into())),
+                Property::Name => silence.read(self.name()).await.map(Value::Text),
+                Property::PlayStatus => silence.read(self.play_status()).await
+                    .map(|status| Value::Choice(u8::from(status).into())),
+                Property::AdaptiveAncLevel => silence.read(self.adaptive_anc_level()).await
+                    .map(|level| Value::Int(level.into())),
             };
 
             values.push(value);
@@ -698,13 +698,12 @@ impl From<Error> for generic::Error {
             Error::InvalidValue => return Self::InvalidValue,
             Error::Unreachable => return Self::Unavailable,
             err if err.is_connection_lost() => Class::Lost,
-            Error::Gaia(gaia::Error::Timeout) => Class::NoResponse,
+            err if err.is_timeout() => Class::NoResponse,
             Error::Gaia(gaia::Error::Rejected(_))
             | Error::NotApplied { .. }
             | Error::RequiresMode { .. }
             | Error::Peq(airoha::peq::Error::NoPartner) => Class::Rejected,
             Error::Race(race) | Error::Peq(airoha::peq::Error::Race(race)) => match race {
-                R::Timeout => Class::NoResponse,
                 R::Status { .. } => Class::Rejected,
                 _ => Class::Other,
             },
