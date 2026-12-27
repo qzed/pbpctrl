@@ -171,7 +171,7 @@ impl Service {
         self.media_control(control).await
     }
 
-    /// Battery levels with the remaining times, if reported.
+    /// Battery levels with the remaining times, if these can be read.
     pub async fn battery_levels(&self) -> Result<generic::Battery, Error> {
         let battery = self.battery().await?;
         let remaining = optional(self.remaining_time().await)?;
@@ -203,7 +203,7 @@ impl Service {
 
         let mut details = Record::new();
 
-        if let Some(versions) = detail(self.firmware().await)? {
+        if let Some(versions) = optional(self.firmware().await)? {
             let versions = match versions {
                 F::Headset { version } => vec![(Part::Device, Some(version))],
                 F::Earbuds { left, right, case } => vec![(Part::Left, left), (Part::Right, right), (Part::Case, case)],
@@ -216,7 +216,7 @@ impl Service {
             }
         }
 
-        if let Some(serials) = detail(self.serial_numbers().await)? {
+        if let Some(serials) = optional(self.serial_numbers().await)? {
             let serials = match serials {
                 S::Headset { serial } => vec![(Part::Device, Some(serial))],
                 S::Earbuds { left, right } => vec![(Part::Left, left), (Part::Right, right)],
@@ -229,7 +229,7 @@ impl Service {
             }
         }
 
-        if let Some(color) = detail(self.color().await)? {
+        if let Some(color) = optional(self.color().await)? {
             details.push(COLOR, Value::Text(color.color.to_string()));
         }
 
@@ -652,24 +652,18 @@ fn mode_label(mode: AncMode) -> String {
     SettingValue::AncMode(mode).label().to_lowercase()
 }
 
-/// A detail, unless the device does not provide it or sent something that
-/// cannot be decoded, which should not prevent showing the others.
-fn detail<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
-    match result {
-        Err(err @ Error::InvalidPayload { .. }) => {
-            tracing::warn!("skipping detail: {err}");
-            Ok(None)
-        },
-        result => optional(result),
-    }
-}
-
-/// Treat information the device does not provide as missing.
+/// Treat information that the device does not provide, or that cannot be read,
+/// as missing, which should not prevent showing the rest. Only fails if the
+/// connection has been lost.
 fn optional<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(Error::Unsupported) => Ok(None),
-        Err(err) => Err(err),
+        Err(err) if err.is_connection_lost() => Err(err),
+        Err(err) => {
+            tracing::warn!("skipping optional information: {err}");
+            Ok(None)
+        },
     }
 }
 
@@ -690,19 +684,18 @@ impl From<Error> for generic::Error {
         let class = match &err {
             Error::Unsupported => return Self::Unsupported,
             Error::InvalidValue => return Self::InvalidValue,
-            Error::Gaia(gaia::Error::Disconnected | gaia::Error::Aborted | gaia::Error::Io(_)) => Class::Lost,
+            err if err.is_connection_lost() => Class::Lost,
             Error::Gaia(gaia::Error::Timeout) => Class::NoResponse,
             Error::Gaia(gaia::Error::Rejected(_))
             | Error::NotApplied { .. }
             | Error::RequiresMode { .. }
             | Error::Peq(airoha::peq::Error::NoPartner) => Class::Rejected,
             Error::Race(race) | Error::Peq(airoha::peq::Error::Race(race)) => match race {
-                R::Disconnected => Class::Lost,
                 R::Timeout => Class::NoResponse,
                 R::Status { .. } => Class::Rejected,
-                R::InvalidResponse { .. } | R::InvalidRequest => Class::Other,
+                _ => Class::Other,
             },
-            Error::InvalidPayload { .. } | Error::Peq(_) => Class::Other,
+            Error::Gaia(_) | Error::InvalidPayload { .. } | Error::Peq(_) => Class::Other,
         };
 
         match class {

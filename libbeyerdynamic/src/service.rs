@@ -82,6 +82,19 @@ pub enum Error {
     RequiresMode { required: AncMode },
 }
 
+impl Error {
+    /// Whether the connection has been lost, so that no other operation can
+    /// succeed either.
+    pub fn is_connection_lost(&self) -> bool {
+        matches!(
+            self,
+            Self::Gaia(gaia::Error::Disconnected | gaia::Error::Aborted | gaia::Error::Io(_))
+            | Self::Race(airoha::race::Error::Disconnected)
+            | Self::Peq(airoha::peq::Error::Race(airoha::race::Error::Disconnected))
+        )
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1011,6 +1024,31 @@ mod test {
         assert!(matches!(result, Err(Error::Unsupported)));
         let result = service.feature_version().await;
         assert!(matches!(result, Err(Error::Unsupported)));
+    }
+
+    /// The battery levels do not depend on the remaining times.
+    #[tokio::test]
+    async fn test_battery_levels() {
+        let (service, mut device) = setup();
+
+        let device_side = async {
+            respond(&mut device, 0x06, &[0x5f, 0x5a, 0x19]).await;
+            respond(&mut device, 0x41, &[0x01]).await;
+        };
+        let (battery, _) = tokio::join!(service.battery_levels(), device_side);
+
+        let battery = battery.unwrap();
+        assert_eq!(battery.levels[0].percent, Some(95));
+        assert!(battery.levels.iter().all(|l| l.remaining.is_none()));
+
+        // Fails if the connection is lost, even if only while reading these.
+        let device_side = async {
+            respond(&mut device, 0x06, &[0x5f, 0x5a, 0x19]).await;
+            receive(&mut device, 0x41).await;
+            drop(device);
+        };
+        let (battery, _) = tokio::join!(service.battery_levels(), device_side);
+        assert!(battery.unwrap_err().is_connection_lost());
     }
 
     #[tokio::test]
