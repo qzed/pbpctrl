@@ -98,7 +98,7 @@ impl Service {
                             .map(|read| touch_controls.insert(read).get(slot)),
                     };
 
-                    action.and_then(|action| action.ok_or(Error::Unreachable))
+                    action.and_then(|action| action.ok_or(Error::Unavailable))
                         .map(|action| Value::Choice(u8::from(action).into()))
                 },
                 Property::VoicePrompt(ty) => {
@@ -696,7 +696,7 @@ impl From<Error> for generic::Error {
         let class = match &err {
             Error::Unsupported => return Self::Unsupported,
             Error::InvalidValue => return Self::InvalidValue,
-            Error::Unreachable => return Self::Unavailable,
+            Error::Unavailable => return Self::Unavailable,
             err if err.is_connection_lost() => Class::Lost,
             err if err.is_timeout() => Class::NoResponse,
             Error::Gaia(gaia::Error::Rejected(_))

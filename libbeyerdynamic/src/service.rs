@@ -75,7 +75,7 @@ pub enum Error {
     Unsupported,
 
     /// Not possible while a bud cannot be reached, e.g. in the closed case.
-    Unreachable,
+    Unavailable,
 
     /// The device did not apply the value and kept the given one, e.g. the
     /// AMIRON 300 does not switch the ANC mode while a bud is not worn.
@@ -152,7 +152,7 @@ impl fmt::Display for Error {
             Self::Race(e) => write!(f, "{e}"),
             Self::Peq(e) => write!(f, "{e}"),
             Self::Unsupported => write!(f, "not supported by this model or connection"),
-            Self::Unreachable => write!(f, "a bud cannot be reached"),
+            Self::Unavailable => write!(f, "a bud cannot be reached"),
             Self::NotApplied { current } => write!(f, "the device did not apply the value, it is still {current}"),
             Self::RequiresMode { required } => write!(f, "only applied while the ANC mode is {required}"),
         }
@@ -276,6 +276,10 @@ struct State {
     /// Held while changing a single touch control slot, which reads and
     /// writes all of them.
     touch_controls: tokio::sync::Mutex<()>,
+
+    /// Held while changing or previewing the custom EQ and while changing the
+    /// EQ preset, which take several steps depending on each other.
+    eq: tokio::sync::Mutex<()>,
 }
 
 impl Service {
@@ -477,7 +481,7 @@ impl Service {
     /// Fails with [`Error::Unsupported`] if the device does not have the
     /// slot.
     ///
-    /// Also fails with [`Error::Unreachable`] if one of the buds cannot be
+    /// Also fails with [`Error::Unavailable`] if one of the buds cannot be
     /// reached, no matter which one the slot belongs to: The actions of both
     /// are written at once, and the ones of that bud are not known.
     pub async fn set_touch_control(&self, slot: Slot, action: Action) -> Result<(), Error> {
@@ -490,7 +494,7 @@ impl Service {
 
         let battery = self.battery().await?;
         if !Side::ALL.into_iter().all(|side| battery.is_reachable(side)) {
-            return Err(Error::Unreachable);
+            return Err(Error::Unavailable);
         }
 
         self.set_touch_controls(&controls).await
@@ -558,6 +562,8 @@ impl Service {
     pub async fn preview_custom_eq(&self, gains: &[f32]) -> Result<(), Error> {
         self.require_model(Model::Amiron300).await?;
 
+        let _guard = self.state.eq.lock().await;
+
         let curve = self.airoha_curve(gains).await?;
         self.apply_airoha_curve(&curve).await
     }
@@ -576,6 +582,8 @@ impl Service {
     /// hold different or incomplete curves until the next successful call.
     /// Nothing is changed if only one bud is connected.
     pub async fn set_custom_eq(&self, gains: &[f32]) -> Result<(), Error> {
+        let _guard = self.state.eq.lock().await;
+
         match self.model().await? {
             Model::Aventho300 => self.set_custom_eq_qualcomm(gains).await,
             Model::Amiron300 => self.set_custom_eq_airoha(gains).await,
@@ -604,7 +612,7 @@ impl Service {
             self.eq_call(eq::cmd::SET_GAINS, Bytes::from(payload)).await?;
         }
 
-        self.set(SettingValue::EqPreset(EqPreset::Custom)).await
+        self.set_setting(SettingValue::EqPreset(EqPreset::Custom)).await
     }
 
     async fn set_custom_eq_airoha(&self, gains: &[f32]) -> Result<(), Error> {
@@ -846,6 +854,11 @@ impl Service {
     /// curve if a RACE channel is available (see [`Service::with_race`]), like
     /// the beyerdynamic app does. Without it, the buds play a flat curve.
     pub async fn set(&self, value: SettingValue) -> Result<(), Error> {
+        let _guard = match value {
+            SettingValue::EqPreset(_) => Some(self.state.eq.lock().await),
+            _ => None,
+        };
+
         self.set_setting(value).await?;
 
         if value == SettingValue::EqPreset(EqPreset::Custom)
@@ -1520,7 +1533,7 @@ mod test {
             respond(&mut device, 0x06, &[0xff, 0x5a, 0x19]).await;
         };
         let (result, ()) = tokio::join!(service.set_touch_control(right, Action::PlayPause), device_side);
-        assert!(matches!(result, Err(Error::Unreachable)));
+        assert!(matches!(result, Err(Error::Unavailable)));
         assert!(device.next().now_or_never().is_none());
 
         // Both buds can be reached.
@@ -1610,16 +1623,27 @@ mod test {
 
             let ui_frame = port.outgoing.recv().await.unwrap();
             let coefficients = port.outgoing.recv().await.unwrap();
+
+            // The preset is only changed after that, as the curve would replace
+            // it otherwise.
+            let early = tokio::time::timeout(Duration::from_millis(20), device.next()).await;
+            assert!(early.is_err());
             port.incoming.send(race::Frame::new(FrameKind::Response, 0x0e03, &[0x00][..])).unwrap();
+            respond(&mut device, 0x45, &[0x00]).await;
 
             (ui_frame, coefficients)
         };
 
-        let (result, (ui_frame, coefficients)) = tokio::join!(
+        let (result, preset, (ui_frame, coefficients)) = tokio::join!(
             service.preview_custom_eq(&[6.0, 0.0, 0.0, 0.0, -1.5]),
+            async {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                service.set(SettingValue::EqPreset(crate::types::EqPreset::Off)).await
+            },
             fake,
         );
         result.unwrap();
+        preset.unwrap();
 
         // UI data with the new gains and a rescale value of 0, twice.
         assert_eq!(ui_frame.command, 0x0e2b);
