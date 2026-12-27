@@ -214,10 +214,9 @@ impl Handle {
         // SAFETY: We are on the main thread. The delegate implements the correct
         // protocol and is removed from the channel before it is released.
         //
-        // Note: According to its documentation, this returns an owned reference.
-        // The bindings do not consider this, so we may leak the (closed) channel.
-        // As the system holds on to it either way, prefer this over the risk of
-        // releasing it too often.
+        // Note: According to its documentation, this returns an owned reference, which
+        // we would have to release. This is not the case (as of macOS 27.3): the system
+        // releases the channel some time after it has been closed.
         let mut channel = None;
         let status = unsafe {
             device.openRFCOMMChannelAsync_withChannelID_delegate(Some(&mut channel), id, Some(&delegate))
