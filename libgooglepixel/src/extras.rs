@@ -463,7 +463,8 @@ impl Service {
         };
 
         let result = tokio::select! {
-            res = tokio::time::timeout(SWITCH_TIMEOUT, switch) => res.unwrap_or(Err(Error::NoResponse)),
+            // If they do not respond at all, ending this fails below.
+            res = tokio::time::timeout(SWITCH_TIMEOUT, switch) => res.unwrap_or(Err(Error::NotSwitched)),
             _ = stop.cancelled() => Err(Error::Cancelled),
         };
 
@@ -996,5 +997,58 @@ mod test {
 
         let result = HeadGestureResult { gesture: 2, event: None };
         assert_eq!(HeadGesture::from_result(&result), HeadGesture { kind: HeadGestureKind::Shake, count: None });
+    }
+
+    /// The other device keeps playing although the buds have accepted to switch.
+    #[tokio::test(start_paused = true)]
+    async fn test_not_switched() {
+        let (service, buds) = Buds::connect();
+
+        let playing = types::QuietModeStatusEvent { quiet: true };
+        let (result, ()) = tokio::join!(
+            service.take_audio(CancellationToken::new()),
+            buds.report(fake::QUIET_MODE, &playing),
+        );
+        assert!(matches!(result, Err(Error::NotSwitched)));
+        assert!(*buds.switching_allowed.lock().unwrap());
+    }
+
+    /// The override of a change made by another device is not sent after ending,
+    /// also if that happens right after receiving it.
+    #[tokio::test(start_paused = true)]
+    async fn test_override_before_end() {
+        // Repeated, as what is handled first is random.
+        for _ in 0..30 {
+            let (service, buds) = Buds::connect();
+            let stop = CancellationToken::new();
+            let mut muted = Box::pin(service.mic_mute(true, stop.clone()).await.unwrap());
+            assert!(matches!(muted.next().await, Some(Ok(true))));
+
+            let state = types::MicMuteState { call_controllable: false, muted: false, reason: 1 };
+            *buds.mic_mute.lock().unwrap() = state;
+            let state = types::TransientState { value_oneof: Some(types::transient_state::ValueOneof::MicMute(state)) };
+            let change = SettingsRsp { value_oneof: Some(settings_rsp::ValueOneof::TransientState(state)) };
+            buds.report(fake::SETTINGS, &change).await;
+            tokio::time::sleep(LATENCY * 2).await;
+
+            stop.cancel();
+            assert!(muted.next().await.is_none());
+            tokio::time::sleep(END_TIMEOUT).await;
+            assert!(!buds.mic_mute.lock().unwrap().call_controllable);
+        }
+    }
+
+    /// The buds stop detecting head gestures and do not respond when ending it,
+    /// so that has to be done later on.
+    #[tokio::test(start_paused = true)]
+    async fn test_ended_and_silent() {
+        let (service, buds) = Buds::connect();
+        let mut gestures = Box::pin(service.head_gestures(CancellationToken::new()).await.unwrap());
+
+        let (result, ()) = tokio::join!(gestures.next(), async {
+            buds.end(fake::HEAD_GESTURES, Status::Ok).await;
+            *buds.silent.lock().unwrap() = true;
+        });
+        assert!(matches!(result, Some(Err(Error::NoResponse))));
     }
 }

@@ -74,6 +74,10 @@ pub enum Error {
     /// works.
     Ended,
 
+    /// Audio has not been switched to this device, although the buds have
+    /// accepted that, e.g. because the other device keeps playing.
+    NotSwitched,
+
     /// The operation has been stopped before it completed.
     Cancelled,
 }
@@ -111,6 +115,7 @@ impl fmt::Display for Error {
             Self::Unavailable => write!(f, "not available right now"),
             Self::InvalidValue => write!(f, "invalid value"),
             Self::Ended => write!(f, "the buds stopped reporting"),
+            Self::NotSwitched => write!(f, "the buds did not switch audio to this device"),
             Self::Cancelled => write!(f, "cancelled"),
         }
     }
@@ -1033,7 +1038,12 @@ mod test {
             assert_eq!(info.fatp_config.unwrap().left, serial);
         }
 
-        buds.disconnect().await;
+        // Lost while asking the other bud.
+        let (info, ()) = tokio::join!(service.hardware_info(), async {
+            tokio::time::sleep(LATENCY / 2).await;
+            buds.disconnect().await;
+        });
+        assert!(info.unwrap_err().is_connection_lost());
         assert!(service.hardware_info().await.unwrap_err().is_connection_lost());
     }
 

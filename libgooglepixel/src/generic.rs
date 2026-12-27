@@ -279,6 +279,7 @@ impl From<Error> for generic::Error {
                 Status::Cancelled | Status::Internal | Status::DataLoss | Status::Ok => Self::backend(err),
                 _ => Self::rejected(err),
             },
+            Error::NotSwitched => Self::rejected(err),
             Error::NoData | Error::Ended => Self::backend(err),
         }
     }
