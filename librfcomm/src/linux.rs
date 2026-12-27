@@ -111,6 +111,12 @@ impl Session {
             }
         }
 
+        // The system forgets the devices of an adapter while that is removed, but does
+        // not report this as error. Check this last, as it may happen at any time.
+        if !self.adapter.is_powered().await.map_err(error)? {
+            return Err(Error::PoweredOff);
+        }
+
         Ok(devices)
     }
 

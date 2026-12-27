@@ -164,12 +164,19 @@ impl Session {
     }
 
     pub async fn paired_devices(&self) -> Result<Vec<Device>> {
-        on_main(|| {
+        let devices = on_main(|| {
             paired_devices().iter()
                 .filter_map(|device| address(device))
                 .map(|address| Device { address })
                 .collect()
-        }).await
+        }).await?;
+
+        // Check this last, as it may happen at any time.
+        if !Central::new().is_powered_on().await? {
+            return Err(Error::PoweredOff);
+        }
+
+        Ok(devices)
     }
 
     pub async fn events(&self) -> Result<Events> {

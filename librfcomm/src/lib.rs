@@ -148,7 +148,8 @@ impl Session {
         platform::Session::new().await.map(Self)
     }
 
-    /// Get all devices paired with this system.
+    /// Get all devices paired with this system. Fails if Bluetooth has been turned off in
+    /// the meantime, as the system may not know them then.
     pub async fn paired_devices(&self) -> Result<Vec<Device>> {
         let devices = self.0.paired_devices().await?;
         Ok(devices.into_iter().map(Device).collect())
