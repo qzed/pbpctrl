@@ -1,4 +1,6 @@
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::task::Poll;
 
 use futures::{Sink, SinkExt, Stream, StreamExt};
@@ -27,6 +29,9 @@ pub struct Client<S> {
     /// `queue_rx`, used by callers via `ClientHandle` to initiate new calls.
     queue_tx: mpsc::UnboundedSender<CallRequest>,
 
+    /// Counter for call IDs, see [`ClientHandle::next_call_id`].
+    call_ids: Arc<AtomicU32>,
+
     /// Pending RPC calls, waiting for a response.
     pending: Vec<Call>,
 }
@@ -47,6 +52,7 @@ where
             io_tx,
             queue_rx,
             queue_tx,
+            call_ids: Default::default(),
             pending: Vec::new(),
         }
     }
@@ -54,6 +60,7 @@ where
     pub fn handle(&self) -> ClientHandle {
         ClientHandle {
             queue_tx: self.queue_tx.clone(),
+            call_ids: self.call_ids.clone(),
         }
     }
 
@@ -348,16 +355,23 @@ where
     }
 
     fn find_and_remove_call(&mut self, uid: CallUid) -> Option<Call> {
-        let index = self.pending.iter().position(|call| call.uid == uid);
-
-        match index {
-            Some(index) => Some(self.pending.remove(index)),
-            None => None,
-        }
+        self.find_call(uid).map(|index| self.pending.remove(index))
     }
 
     fn find_call_mut(&mut self, uid: CallUid) -> Option<&mut Call> {
-        self.pending.iter_mut().find(|call| call.uid == uid)
+        self.find_call(uid).map(|index| &mut self.pending[index])
+    }
+
+    /// Index of the pending call with the given ID. Peers that do not support
+    /// call IDs always send [`LEGACY_CALL_ID`], which is used for the oldest
+    /// call of the method.
+    fn find_call(&self, uid: CallUid) -> Option<usize> {
+        let find = |matches: &dyn Fn(&CallUid) -> bool| self.pending.iter().position(|call| matches(&call.uid));
+
+        find(&|other| *other == uid).or_else(|| {
+            let is_legacy = uid.call == LEGACY_CALL_ID;
+            is_legacy.then(|| find(&|other| CallUid { call: uid.call, ..*other } == uid))?
+        })
     }
 
     async fn send_client_error(&mut self, uid: CallUid, status: Status) -> Result<(), Error> {
@@ -388,12 +402,32 @@ where
 }
 
 
+/// Call ID of peers that do not support call IDs.
+const LEGACY_CALL_ID: u32 = 0;
+
+/// Call ID of messages that the peer sends without being asked.
+const OPEN_CALL_ID: u32 = u32::MAX;
+
+
 #[derive(Debug, Clone)]
 pub struct ClientHandle {
     queue_tx: mpsc::UnboundedSender<CallRequest>,
+    call_ids: Arc<AtomicU32>,
 }
 
 impl ClientHandle {
+    /// Get an ID for a new call. These are unique, as a response may still
+    /// arrive after its call has been cancelled, and would be mistaken for the
+    /// one of the next call to the same method otherwise.
+    pub fn next_call_id(&self) -> u32 {
+        loop {
+            let id = self.call_ids.fetch_add(1, Ordering::Relaxed);
+            if ![LEGACY_CALL_ID, OPEN_CALL_ID].contains(&id) {
+                return id;
+            }
+        }
+    }
+
     pub fn call_unary<M1, M2>(&mut self, request: Request<M1>) -> Result<UnaryResponse<M2>, Error>
     where
         M1: Message,
@@ -878,14 +912,14 @@ where
         }
     }
 
-    pub fn call(&self, handle: &mut ClientHandle, channel_id: u32, call_id: u32, message: M1)
+    pub fn call(&self, handle: &mut ClientHandle, channel_id: u32, message: M1)
         -> Result<UnaryResponse<M2>, Error>
     {
         let req = Request {
             channel_id,
             service_id: self.path.service().hash(),
             method_id: self.path.method().hash(),
-            call_id,
+            call_id: handle.next_call_id(),
             message,
         };
 
@@ -928,14 +962,14 @@ where
         }
     }
 
-    pub fn call(&self, handle: &mut ClientHandle, channel_id: u32, call_id: u32, message: M1)
+    pub fn call(&self, handle: &mut ClientHandle, channel_id: u32, message: M1)
         -> Result<StreamResponse<M2>, Error>
     {
         let req = Request {
             channel_id,
             service_id: self.path.service().hash(),
             method_id: self.path.method().hash(),
-            call_id,
+            call_id: handle.next_call_id(),
             message,
         };
 
@@ -954,5 +988,96 @@ where
         };
 
         handle.open_server_stream(req)
+    }
+}
+
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    use crate::protocol::codec::Codec;
+
+    const CHANNEL: u32 = 19;
+
+    fn read(mut handle: ClientHandle) -> UnaryResponse<()> {
+        let rpc = UnaryRpc::<(), ()>::new("maestro_pw.Maestro/ReadSetting");
+        rpc.call(&mut handle, CHANNEL, ()).unwrap()
+    }
+
+    #[test]
+    fn test_call_ids() {
+        let (queue_tx, _queue_rx) = mpsc::unbounded();
+        let handle = ClientHandle { queue_tx, call_ids: Arc::new(AtomicU32::new(u32::MAX - 1)) };
+
+        // Does not use the special ones when wrapping around.
+        assert_eq!([handle.next_call_id(), handle.next_call_id(), handle.clone().next_call_id()], [u32::MAX - 1, 1, 2]);
+    }
+
+    /// Late responses of cancelled calls are not used for later ones.
+    #[tokio::test]
+    async fn test_cancelled() {
+        let (local, remote) = tokio::io::duplex(4096);
+        let mut client = Client::new(Codec::new().wrap(local));
+        let mut device = Codec::new().wrap(remote);
+
+        let first = read(client.handle());
+        let mut second = read(client.handle());
+
+        let respond = async {
+            let request = |packet: Option<Result<RpcPacket, _>>| packet.unwrap().unwrap();
+            let requests = [request(device.next().await), request(device.next().await)];
+            assert_ne!(requests[0].call_id, requests[1].call_id);
+
+            drop(first);
+            assert_eq!(request(device.next().await).r#type, i32::from(PacketType::ClientError));
+
+            for (packet, status) in requests.into_iter().zip([Status::Internal, Status::Ok]) {
+                let response = RpcPacket { r#type: PacketType::Response.into(), status: status as _, ..packet };
+                device.send(response).await.unwrap();
+            }
+
+            std::future::pending::<()>().await;
+        };
+
+        tokio::select! {
+            res = second.result() => res.unwrap(),
+            res = client.run() => panic!("client terminated: {res:?}"),
+            () = respond => unreachable!(),
+        }
+    }
+
+    /// Peers that do not support call IDs respond in order.
+    #[tokio::test]
+    async fn test_legacy_call_id() {
+        let (local, remote) = tokio::io::duplex(4096);
+        let mut client = Client::new(Codec::new().wrap(local));
+        let mut device = Codec::new().wrap(remote);
+
+        let (mut first, mut second) = (read(client.handle()), read(client.handle()));
+
+        let respond = async {
+            for status in [Status::Ok, Status::Internal] {
+                let packet = device.next().await.unwrap().unwrap();
+                let response = RpcPacket {
+                    r#type: PacketType::Response.into(),
+                    call_id: LEGACY_CALL_ID,
+                    status: status as _,
+                    ..packet
+                };
+                device.send(response).await.unwrap();
+            }
+
+            std::future::pending::<()>().await;
+        };
+
+        tokio::select! {
+            (first, second) = async { (first.result().await, second.result().await) } => {
+                first.unwrap();
+                assert_eq!(second.unwrap_err().code(), Status::Internal);
+            },
+            res = client.run() => panic!("client terminated: {res:?}"),
+            () = respond => unreachable!(),
+        }
     }
 }

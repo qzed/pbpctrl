@@ -29,7 +29,7 @@ impl MultipointService {
     /// This host is in quiet mode if the buds are currently playing audio from
     /// another connected host. The current state is sent on subscribing.
     pub fn subscribe_to_quiet_mode_status(&mut self) -> Result<StreamResponse<QuietModeStatusEvent>, Error> {
-        self.rpc_sub_quiet_mode_status.call(&mut self.client, self.channel_id, 0, ())
+        self.rpc_sub_quiet_mode_status.call(&mut self.client, self.channel_id, ())
     }
 
     /// Set whether the buds should switch to another connected host.
@@ -51,7 +51,7 @@ impl MultipointService {
             allow_switching: allowed,
         };
 
-        self.rpc_force_multipoint_switch.call(&mut self.client, self.channel_id, 0, msg)?
+        self.rpc_force_multipoint_switch.call(&mut self.client, self.channel_id, msg)?
             .result().await
     }
 }

@@ -6,7 +6,7 @@ use crate::pwrpc::client::{ClientHandle, ServerStreamRpc, StreamResponse, UnaryR
 use crate::pwrpc::Error;
 
 
-/// Service for testing the eartip seal.
+/// Service for testing the eartip fit.
 ///
 /// Note: Each bud needs to be tested separately via its respective channel. The
 /// test requires the OTTS mode setting to be enabled and audio to be playing.
@@ -33,16 +33,16 @@ impl EartipFitTestService {
     }
 
     pub async fn start_test(&mut self) -> Result<(), Error> {
-        self.rpc_start_test.call(&mut self.client, self.channel_id, 0, StartEartipFitTestMsg {})?
+        self.rpc_start_test.call(&mut self.client, self.channel_id, StartEartipFitTestMsg {})?
             .result().await
     }
 
     pub async fn end_test(&mut self) -> Result<(), Error> {
-        self.rpc_end_test.call(&mut self.client, self.channel_id, 0, EndEartipFitTestMsg {})?
+        self.rpc_end_test.call(&mut self.client, self.channel_id, EndEartipFitTestMsg {})?
             .result().await
     }
 
     pub fn subscribe_to_results(&mut self) -> Result<StreamResponse<EartipFitTestResult>, Error> {
-        self.rpc_sub_results.call(&mut self.client, self.channel_id, 0, SubscribeToEartipFitTestResultsMsg {})
+        self.rpc_sub_results.call(&mut self.client, self.channel_id, SubscribeToEartipFitTestResultsMsg {})
     }
 }

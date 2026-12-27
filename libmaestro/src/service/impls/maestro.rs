@@ -43,21 +43,21 @@ impl MaestroService {
     }
 
     pub async fn get_software_info(&mut self) -> Result<SoftwareInfo, Error> {
-        self.rpc_get_software_info.call(&mut self.client, self.channel_id, 0, ())?
+        self.rpc_get_software_info.call(&mut self.client, self.channel_id, ())?
             .result().await
     }
 
     pub async fn get_hardware_info(&mut self) -> Result<HardwareInfo, Error> {
-        self.rpc_get_hardware_info.call(&mut self.client, self.channel_id, 0, ())?
+        self.rpc_get_hardware_info.call(&mut self.client, self.channel_id, ())?
             .result().await
     }
 
     pub fn subscribe_to_runtime_info(&mut self) -> Result<StreamResponse<RuntimeInfo>, Error> {
-        self.rpc_sub_runtime_info.call(&mut self.client, self.channel_id, 0, ())
+        self.rpc_sub_runtime_info.call(&mut self.client, self.channel_id, ())
     }
 
     pub async fn write_setting_raw(&mut self, setting: WriteSettingMsg) -> Result<(), Error> {
-        self.rpc_write_setting.call(&mut self.client, self.channel_id, 0, setting)?
+        self.rpc_write_setting.call(&mut self.client, self.channel_id, setting)?
             .result().await
     }
 
@@ -74,7 +74,7 @@ impl MaestroService {
     }
 
     pub async fn read_setting_raw(&mut self, setting: ReadSettingMsg) -> Result<SettingsRsp, Error> {
-        self.rpc_read_setting.call(&mut self.client, self.channel_id, 0, setting)?
+        self.rpc_read_setting.call(&mut self.client, self.channel_id, setting)?
             .result().await
     }
 
@@ -154,11 +154,11 @@ impl MaestroService {
 
     /// Subscribe to changes of both settings and transient state.
     pub fn subscribe_to_settings_changes(&mut self) -> Result<StreamResponse<SettingsRsp>, Error> {
-        self.rpc_sub_settings_changes.call(&mut self.client, self.channel_id, 0, ())
+        self.rpc_sub_settings_changes.call(&mut self.client, self.channel_id, ())
     }
 
     pub fn subscribe_to_oobe_actions(&mut self) -> Result<StreamResponse<OobeActionRsp>, Error> {
-        self.rpc_sub_oobe_actions.call(&mut self.client, self.channel_id, 0, ())
+        self.rpc_sub_oobe_actions.call(&mut self.client, self.channel_id, ())
     }
 
     // TODO:
