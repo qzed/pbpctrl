@@ -267,6 +267,20 @@ struct Turns {
     last: watch::Sender<u64>,
 }
 
+/// What to do with values that the device does not send in time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Silent {
+    /// Keep them, as there is no sign that they have changed.
+    Keep,
+
+    /// They are not known any more, as they may have changed. Kept if the device
+    /// does not send any, as it is connected again then.
+    Outdated,
+
+    /// Same, but none of them are kept.
+    Changed,
+}
+
 /// What is needed to update the snapshot correctly while several things are
 /// going on at the same time.
 struct Tracking {
@@ -368,7 +382,8 @@ impl Store {
     /// syncing, usually [`Error::ConnectionLost`], or [`Error::NoResponse`] if
     /// the device does not respond when reading the values. The values are
     /// kept afterwards, to be updated when syncing with the device again after
-    /// connecting. Failing to read some of them does not end syncing.
+    /// connecting. Failing to read some of them does not end syncing, these are
+    /// not known then.
     ///
     /// The device must be the one the description is from. Only sync with one
     /// connection at a time. Can be aborted by dropping the future.
@@ -407,7 +422,7 @@ impl Store {
         };
 
         // Apply changes while reading the values, as this may take a while.
-        let mut refresh = Some(self.read_all(device).boxed());
+        let mut refresh = Some(self.read_all(device, Silent::Outdated).boxed());
         let mut missed = false;
 
         loop {
@@ -442,7 +457,7 @@ impl Store {
             // Not while still reading, as this may have been before the change.
             if missed && refresh.is_none() {
                 missed = false;
-                refresh = Some(self.read_all(device).boxed());
+                refresh = Some(self.read_all(device, Silent::Outdated).boxed());
             }
         }
     }
@@ -474,20 +489,20 @@ impl Store {
         }
 
         let number = self.inner.refreshes.fetch_add(1, Ordering::Relaxed) + 1;
-        self.read_all(device).await?;
+        self.read_all(device, Silent::Keep).await?;
         *refreshed = number;
 
         Ok(())
     }
 
     /// Read all values and the battery levels.
-    async fn read_all(&self, device: &Device) -> Result<(), Error> {
+    async fn read_all(&self, device: &Device, silent: Silent) -> Result<(), Error> {
         let all: Vec<_> = self.inner.description.properties.iter()
             .filter(|p| p.access.read)
             .map(|p| p.id.clone())
             .collect();
 
-        self.read(device, &all).await?;
+        self.read(device, &all, silent).await?;
         self.read_battery(device).await
     }
 
@@ -504,33 +519,54 @@ impl Store {
     /// step of a control. Also discards previews that are still waiting, of this
     /// setting and of those that change along with it.
     ///
-    /// Dropping the future while waiting discards the change. After that, it is
-    /// completed in the background, so that the store matches the device. Has
-    /// to be called from a Tokio runtime.
-    pub async fn set(&self, device: &Device, id: &PropertyId, value: Value) -> Result<(), Error> {
-        let index = self.writable(id, &value)?;
-        let turns = &self.inner.turns[index];
-
-        let change = Pending::new(self, index, value.clone());
-        let turn = turns.wait(&turns.last_change, change.number).await?;
-
-        // This may have changed while waiting.
-        self.writable(id, &value)?;
-
+    /// The value is pending, and takes its place in the order of the changes,
+    /// once this returns. It does not matter in which order the futures are
+    /// polled, e.g. by separate tasks.
+    ///
+    /// The change is only made while the future is polled. Dropping it while
+    /// waiting discards the change. After that, it is completed in the
+    /// background, so that the store matches the device. The future has to be
+    /// polled on a Tokio runtime.
+    pub fn set(
+        &self,
+        device: &Device,
+        id: &PropertyId,
+        value: Value,
+    ) -> impl Future<Output = Result<(), Error>> + Send + use<> {
+        let change = self.writable(id, &value).map(|index| Pending::new(self, index, value.clone()));
         let (store, device, id) = (self.clone(), device.clone(), id.clone());
-        complete(async move {
-            let (result, outdated) = store.apply_setting(&device, &id, &change, value).await;
-            drop(turn);
 
-            // The result is known already, so only log errors.
-            if !outdated.is_empty() && let Err(err) = store.read(&device, &outdated).await {
-                tracing::debug!("failed to read properties after changing {id}: {err}");
-            }
+        async move {
+            let change = change?;
+            let turns = &store.inner.turns[change.index];
+            let turn = turns.wait(&turns.last_change, change.number).await?;
 
-            // Shown until its actual value is known.
-            drop(change);
-            result
-        }).await
+            // This may have changed while waiting.
+            store.writable(&id, &value)?;
+
+            complete(store.clone().make_change(device, id, change, value, turn)).await
+        }
+    }
+
+    async fn make_change(
+        self,
+        device: Device,
+        id: PropertyId,
+        change: Pending,
+        value: Value,
+        turn: OwnedMutexGuard<()>,
+    ) -> Result<(), Error> {
+        let (result, outdated) = self.apply_setting(&device, &id, &change, value).await;
+        drop(turn);
+
+        // The result is known already, so only log errors.
+        if !outdated.is_empty() && let Err(err) = self.read(&device, &outdated, Silent::Changed).await {
+            tracing::debug!("failed to read properties after changing {id}: {err}");
+        }
+
+        // Shown until its actual value is known.
+        drop(change);
+        result
     }
 
     /// Apply a value without storing it, e.g. while the user moves a slider,
@@ -541,24 +577,32 @@ impl Store {
     /// Can be called for each step of a slider: only the latest value is
     /// applied after the current one, and the others fail with
     /// [`Error::Cancelled`]. Same for previews that are still waiting when
-    /// calling [`Self::set`], so that they do not replace that value. Has to be
-    /// called from a Tokio runtime.
-    pub async fn preview(&self, device: &Device, id: &PropertyId, value: Value) -> Result<(), Error> {
-        let index = self.previewable(id, &value)?;
-        let turns = &self.inner.turns[index];
+    /// calling [`Self::set`], so that they do not replace that value. The order
+    /// is the one in which this is called, and the future has to be polled on a
+    /// Tokio runtime, as for [`Self::set`].
+    pub fn preview(
+        &self,
+        device: &Device,
+        id: &PropertyId,
+        value: Value,
+    ) -> impl Future<Output = Result<(), Error>> + Send + use<> {
+        let turn = self.previewable(id, &value).map(|index| (index, self.inner.turns[index].next()));
+        let (store, device, id) = (self.clone(), device.clone(), id.clone());
 
-        let number = turns.next();
-        let turn = turns.wait(&turns.last, number).await?;
+        async move {
+            let (index, number) = turn?;
+            let turns = &store.inner.turns[index];
+            let turn = turns.wait(&turns.last, number).await?;
 
-        // This may have changed while waiting.
-        self.previewable(id, &value)?;
+            // This may have changed while waiting.
+            store.previewable(&id, &value)?;
 
-        let (device, id) = (device.clone(), id.clone());
-        complete(async move {
-            let result = device.preview_unblocked(&id, value).await;
-            drop(turn);
-            result
-        }).await
+            complete(async move {
+                let result = device.preview_unblocked(&id, value).await;
+                drop(turn);
+                result
+            }).await
+        }
     }
 
     /// The index of a setting, if it can be changed to the given value right
@@ -647,11 +691,10 @@ impl Store {
     }
 
     /// Read the given properties and update their values, except for those
-    /// that are set, reported, or read again in the meantime. Those that the
-    /// device does not send in time are kept, others that cannot be read are
-    /// not known. Only fails if the connection is lost, or if the device does
-    /// not send any of them in time.
-    async fn read(&self, device: &Device, ids: &[PropertyId]) -> Result<(), Error> {
+    /// that are set, reported, or read again in the meantime. Those that cannot
+    /// be read are not known. Only fails if the connection is lost, or if the
+    /// device does not send any of them in time.
+    async fn read(&self, device: &Device, ids: &[PropertyId], silent: Silent) -> Result<(), Error> {
         let start = self.lock().tick();
         let mut values = Vec::with_capacity(ids.len());
         let mut responded = ids.is_empty();
@@ -662,24 +705,28 @@ impl Store {
             }
 
             if matches!(value, Err(Error::NoResponse)) {
-                continue;
+                if silent == Silent::Keep {
+                    continue;
+                }
+            } else {
+                responded = true;
             }
 
             let value = Error::if_known(value)?;
-            responded = true;
 
             if let Some(index) = index(&self.inner.description, id) {
                 values.push((index, value));
             }
         }
 
-        if !responded {
-            return Err(Error::NoResponse);
+        let result = if responded { Ok(()) } else { Err(Error::NoResponse) };
+        if !responded && silent != Silent::Changed {
+            return result;
         }
 
         let mut tracking = self.lock();
         if tracking.is_replaced(device) {
-            return Ok(());
+            return result;
         }
 
         values.retain(|(index, _)| tracking.times[*index] < start);
@@ -694,7 +741,7 @@ impl Store {
             }
         });
 
-        Ok(())
+        result
     }
 
     /// Read the battery levels, unless they are reported in the meantime. Only
@@ -1247,6 +1294,49 @@ mod test {
         assert!(!store.snapshot().is_current());
     }
 
+    /// Values that may have changed are not known if the device does not send
+    /// them, instead of being shown as if they were up to date.
+    #[tokio::test]
+    async fn test_silent_value() {
+        let fake = Arc::new(Fake { on: Mutex::new(true), ..Default::default() });
+        let device = Device::new("test", fake.clone());
+        let store = store(&device).await;
+
+        let _sender = connect(&fake);
+        let task = sync(&store, &device).await;
+        assert_eq!(get(&store, "copy"), Some(true));
+
+        // Kept if there is no sign that they have changed.
+        *fake.silent.lock().unwrap() = true;
+        store.refresh(&device).await.unwrap();
+        assert_eq!(get(&store, "copy"), Some(true));
+
+        // They may have while not connected.
+        task.abort();
+        let _ = task.await;
+        assert_eq!(get(&store, "copy"), Some(true));
+        let _sender = connect(&fake);
+        let _task = sync(&store, &device).await;
+        assert_eq!(get(&store, "copy"), None);
+        assert_eq!(get(&store, "on"), Some(true));
+
+        // Known again once it responds.
+        *fake.silent.lock().unwrap() = false;
+        store.refresh(&device).await.unwrap();
+        assert_eq!(get(&store, "copy"), Some(true));
+
+        // Not known if it changes along with a setting, also if there is no
+        // other value to read.
+        *fake.silent.lock().unwrap() = true;
+        store.set(&device, &id("on"), Value::Bool(false)).await.unwrap();
+        assert_eq!(get(&store, "on"), Some(false));
+        assert_eq!(get(&store, "copy"), None);
+
+        *fake.silent.lock().unwrap() = false;
+        store.refresh(&device).await.unwrap();
+        assert_eq!(get(&store, "copy"), Some(false));
+    }
+
     /// Changes are applied while the values are read.
     #[tokio::test(start_paused = true)]
     async fn test_change_while_refreshing() {
@@ -1317,7 +1407,7 @@ mod test {
             tokio::time::sleep(Duration::from_secs(1)).await;
             *fake.on.lock().unwrap() = true;
             *fake.delay.lock().unwrap() = Duration::ZERO;
-            store.read(&device, &copy).await.unwrap();
+            store.read(&device, &copy, Silent::Keep).await.unwrap();
             assert_eq!(get(&store, "copy"), Some(true));
 
             let level = BatteryLevel { part: Part::Left, percent: Some(50), charging: None, remaining: None };
@@ -1326,7 +1416,7 @@ mod test {
             battery
         };
 
-        let (first, second, newer) = tokio::join!(store.read(&device, &copy), store.read_battery(&device), newer);
+        let (first, second, newer) = tokio::join!(store.read(&device, &copy, Silent::Keep), store.read_battery(&device), newer);
         first.unwrap();
         second.unwrap();
         assert_eq!(get(&store, "copy"), Some(true));
@@ -1464,6 +1554,45 @@ mod test {
         assert!(*fake.on.lock().unwrap());
         assert_eq!(get(&store, "on"), Some(true));
         assert_eq!(get(&store, "copy"), Some(true));
+    }
+
+    /// The order is the one of the calls, however the futures are polled, and
+    /// the value is pending right away.
+    #[tokio::test(start_paused = true)]
+    async fn test_order_of_calls() {
+        let fake = Arc::new(Fake::default());
+        let device = Device::new("test", fake.clone());
+        let store = store(&device).await;
+        store.refresh(&device).await.unwrap();
+
+        *fake.set_delay.lock().unwrap() = Duration::from_secs(1);
+        let pending = |id| store.snapshot().property(&id).unwrap().pending.clone();
+
+        let first = store.set(&device, &id("on"), Value::Bool(true));
+        assert_eq!(pending(id("on")), Some(Value::Bool(true)));
+        let second = store.set(&device, &id("on"), Value::Bool(false));
+        assert_eq!(pending(id("on")), Some(Value::Bool(false)));
+
+        let (second, first) = tokio::join!(second, first);
+        assert!(matches!((first, second), (Err(Error::Cancelled), Ok(()))));
+        assert_eq!(*fake.sent.lock().unwrap(), [("set", Value::Bool(false))]);
+        assert_eq!(pending(id("on")), None);
+
+        // Same for previews, which are also discarded by a later change.
+        fake.sent.lock().unwrap().clear();
+        let preview = |on| store.preview(&device, &id("write-only"), Value::Bool(on));
+        let (first, second) = (preview(true), preview(false));
+        let (second, first) = tokio::join!(second, first);
+        assert!(matches!((first, second), (Err(Error::Cancelled), Ok(()))));
+
+        let first = preview(true);
+        let second = store.set(&device, &id("write-only"), Value::Bool(true));
+        assert!(matches!(first.await, Err(Error::Cancelled)));
+
+        // Discarded without being polled.
+        drop(second);
+        assert_eq!(pending(id("write-only")), None);
+        assert_eq!(*fake.sent.lock().unwrap(), [("preview", Value::Bool(false))]);
     }
 
     /// Only the latest value is set if the device is still busy. It is shown
