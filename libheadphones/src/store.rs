@@ -982,6 +982,7 @@ mod test {
                     info: Info::new("Monitor"),
                     params: Vec::new(),
                     fields: Vec::new(),
+                    recovery: None,
                 }],
                 details: Vec::new(),
                 groups: Vec::new(),

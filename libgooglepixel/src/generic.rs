@@ -152,6 +152,8 @@ impl Service {
                 return Ok(self.test_eartip_fit(sound, stop).await?.to_record());
             },
             ActionId::EartipFitTestEnd => self.end_eartip_fit_test().await?,
+            ActionId::HeadGesturesEnd => self.end_head_gestures().await?,
+            ActionId::MicMuteEnd => self.end_mic_mute().await?,
         }
 
         Ok(Record::new())
@@ -273,10 +275,11 @@ impl From<Error> for generic::Error {
             Error::Rpc(ref rpc) => match rpc.code() {
                 _ if err.is_connection_lost() => Self::connection_lost(err),
                 Status::DeadlineExceeded => Self::NoResponse,
+                Status::Unavailable => Self::Unavailable,
                 Status::Cancelled | Status::Internal | Status::DataLoss | Status::Ok => Self::backend(err),
                 _ => Self::rejected(err),
             },
-            Error::NoData => Self::backend(err),
+            Error::NoData | Error::Ended => Self::backend(err),
         }
     }
 }
@@ -775,7 +778,7 @@ impl ActionId {
 
                 (params, result)
             },
-            Self::TakeAudio | Self::TakeAudioEnd | Self::EartipFitTestEnd => (Vec::new(), Vec::new()),
+            _ => (Vec::new(), Vec::new()),
         };
 
         ActionInfo {
@@ -784,7 +787,9 @@ impl ActionId {
                 prominence: match self {
                     Self::TakeAudio => Prominence::Main,
                     Self::EartipFitTest => Prominence::Normal,
-                    Self::TakeAudioEnd | Self::EartipFitTestEnd => Prominence::Internal,
+                    Self::TakeAudioEnd | Self::EartipFitTestEnd | Self::HeadGesturesEnd | Self::MicMuteEnd => {
+                        Prominence::Internal
+                    },
                 },
                 relevant_when: match self {
                     Self::TakeAudio => Some(Condition::is(StateId::OtherDevicePlaying.id(), Value::Bool(true))),
@@ -796,7 +801,7 @@ impl ActionId {
             result,
             duration: match self {
                 Self::EartipFitTest => Some(Duration::from_secs(40)),
-                Self::TakeAudio | Self::TakeAudioEnd | Self::EartipFitTestEnd => None,
+                _ => None,
             },
             recovery: self.recovery().map(|id| id.id()),
         }
@@ -864,6 +869,7 @@ impl MonitorId {
                 .prominence(Prominence::Detail),
             params,
             fields,
+            recovery: self.recovery().map(|id| id.id()),
         }
     }
 }

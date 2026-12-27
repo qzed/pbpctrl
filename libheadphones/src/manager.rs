@@ -1607,6 +1607,7 @@ mod test {
                         ..FieldInfo::new(FIELD, "Field", ValueKind::Switch)
                     }],
                     fields: vec![FieldInfo::new(FIELD, "Field", ValueKind::Switch)],
+                    recovery: Some(TEST_END),
                 }],
                 details: Vec::new(),
                 groups: Vec::new(),

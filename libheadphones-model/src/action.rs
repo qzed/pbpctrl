@@ -65,6 +65,11 @@ pub struct MonitorInfo {
 
     /// Fields of the reported records.
     pub fields: Vec<FieldInfo>,
+
+    /// ID of an action that restores the normal operation of the device if
+    /// that has not been possible when stopping, e.g. because the connection
+    /// has been lost. Run it after connecting again.
+    pub recovery: Option<ActionId>,
 }
 
 
@@ -237,6 +242,7 @@ mod test {
             info: Info::new("Monitor"),
             params: vec![param("on", Some(Value::Bool(false))), param("other", Some(Value::Bool(false)))],
             fields: vec![param("on", None), param("field", None)],
+            recovery: None,
         };
 
         let given = Record::new().with(id("other"), Value::Bool(true));

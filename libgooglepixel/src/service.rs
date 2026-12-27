@@ -70,6 +70,10 @@ pub enum Error {
     /// The value cannot be sent to the buds.
     InvalidValue,
 
+    /// The buds stopped reporting something, although the connection still
+    /// works.
+    Ended,
+
     /// The operation has been stopped before it completed.
     Cancelled,
 }
@@ -79,9 +83,15 @@ impl Error {
     /// connected again.
     pub fn is_connection_lost(&self) -> bool {
         match self {
-            Self::Rpc(err) => matches!(err.code(), Status::Aborted | Status::Unavailable),
+            Self::Rpc(err) => err.is_connection_lost(),
             _ => false,
         }
+    }
+
+    /// Whether the buds could not be reached: the connection has been lost, or
+    /// they did not respond.
+    pub fn is_unreachable(&self) -> bool {
+        matches!(self, Self::NoResponse) || self.is_connection_lost()
     }
 }
 
@@ -100,6 +110,7 @@ impl fmt::Display for Error {
             Self::Unsupported => write!(f, "not supported by the buds"),
             Self::Unavailable => write!(f, "not available right now"),
             Self::InvalidValue => write!(f, "invalid value"),
+            Self::Ended => write!(f, "the buds stopped reporting"),
             Self::Cancelled => write!(f, "cancelled"),
         }
     }
@@ -229,8 +240,8 @@ impl Service {
     /// Hardware info, including serial numbers and hardware configurations.
     ///
     /// Each bud only knows its own configuration and potentially the one of
-    /// the case, so this also asks the other bud, if connected, and fills in
-    /// what is missing.
+    /// the case, so this also asks the other bud and fills in what is missing.
+    /// That may not be possible, e.g. if it is in the closed case.
     pub async fn hardware_info(&self) -> Result<HardwareInfo, Error> {
         let mut info = self.call(self.maestro().get_hardware_info()).await?;
 
@@ -239,14 +250,21 @@ impl Service {
             _ => Peer::LeftBtCore,
         };
 
-        let mut service = MaestroService::new(self.handle.clone(), self.channel_for(other)?);
-        match tokio::time::timeout(OTHER_BUD_TIMEOUT, service.get_hardware_info()).await {
+        let read = async {
+            let mut service = MaestroService::new(self.handle.clone(), self.channel_for(other)?);
+
+            tokio::time::timeout(OTHER_BUD_TIMEOUT, service.get_hardware_info()).await
+                .map_err(|_| Error::NoResponse)?
+                .map_err(Error::from)
+        };
+
+        match read.await {
             Ok(other) => {
-                let other = other?;
                 info.fatp_config = merge_hardware_config(info.fatp_config, other.fatp_config);
                 info.smt_config = merge_hardware_config(info.smt_config, other.smt_config);
             },
-            Err(_) => tracing::debug!(?other, "other bud did not respond"),
+            Err(err) if err.is_connection_lost() => return Err(err),
+            Err(err) => tracing::debug!(?other, "failed to get hardware info of the other bud: {err}"),
         }
 
         Ok(info)
@@ -273,9 +291,15 @@ impl Service {
     /// Whether another connected device is playing, starting with the
     /// current status. Shared like [`Self::subscribe_to_runtime_info`].
     pub fn subscribe_to_quiet_mode_status(&self) -> Result<Subscription<QuietModeStatusEvent>, Error> {
-        self.state.quiet_mode_status.subscribe(|| {
-            MultipointService::new(self.handle.clone(), self.channel).subscribe_to_quiet_mode_status()
-        })
+        self.state.quiet_mode_status.subscribe(|| self.multipoint().subscribe_to_quiet_mode_status())
+    }
+
+    fn quiet_mode_updates(&self) -> Result<Updates<QuietModeStatusEvent>, Error> {
+        self.state.quiet_mode_status.updates(|| self.multipoint().subscribe_to_quiet_mode_status())
+    }
+
+    pub(crate) fn multipoint(&self) -> MultipointService {
+        MultipointService::new(self.handle.clone(), self.channel)
     }
 
     /// Current sound levels, starting with the current ones. Shared like
@@ -303,24 +327,29 @@ impl Service {
         Ok(*model)
     }
 
-    /// Changes reported by the buds. Starts with the current battery levels,
-    /// placement, and low latency mode, and then only reports changes. Ends
-    /// when the buds stop reporting, usually because the connection has been
-    /// lost.
+    /// Changes reported by the buds. Starts with the current battery levels and
+    /// the states that are reported, see [`StateId::notifies`], and then only
+    /// reports changes. Ends when the buds stop reporting, usually because the
+    /// connection has been lost.
     ///
     /// If only the changes of settings end, subscribes to them again and
-    /// reports [`Event::Missed`].
+    /// reports [`Event::Missed`]. Same for whether another device is playing,
+    /// but without that event, as this is reported when subscribing again.
     pub fn events(&self) -> Result<impl Stream<Item = Result<Event, Error>> + Unpin + use<>, Error> {
         let runtime = self.subscribe_to_runtime_info()?;
 
         let service = self.clone();
-        let settings = SettingsChanges::subscribe(move || {
+        let settings = Resubscribing::subscribe(move || {
             service.state.settings_changes.updates(|| service.maestro().subscribe_to_settings_changes())
         })?;
+
+        let service = self.clone();
+        let quiet_mode = Resubscribing::subscribe(move || service.quiet_mode_updates())?;
 
         let state = Subscriptions {
             runtime,
             settings,
+            quiet_mode,
             state: SubscriptionState::default(),
         };
 
@@ -625,8 +654,7 @@ fn eq_gains(bands: &EqBands) -> [f32; EQ_BANDS.len()] {
 /// First item of a subscription: the current state, which the buds send
 /// right after subscribing.
 async fn first<T>(mut subscription: Subscription<T>) -> Result<T, Error> {
-    subscription.next().await
-        .unwrap_or_else(|| Err(Error::Rpc(maestro::pwrpc::Error::aborted("stream terminated without item"))))
+    subscription.next().await.unwrap_or(Err(Error::Ended))
 }
 
 /// Used when reading several values, to not wait for each of them if the
@@ -707,48 +735,49 @@ fn weekly_percent(summary: &DosimeterSummary) -> f32 {
 
 struct Subscriptions {
     runtime: Subscription<RuntimeInfo>,
-    settings: SettingsChanges,
+    settings: Resubscribing<SettingsRsp>,
+    quiet_mode: Resubscribing<QuietModeStatusEvent>,
     state: SubscriptionState,
 }
 
-/// Changes of settings, subscribed to again if the subscription ends.
-struct SettingsChanges {
-    subscribe: Box<dyn FnMut() -> Result<Updates<SettingsRsp>, Error> + Send>,
-    state: SettingsState,
+/// Items of a shared subscription, subscribed to again if that ends.
+struct Resubscribing<T> {
+    subscribe: Box<dyn FnMut() -> Result<Updates<T>, Error> + Send>,
+    state: ResubscribingState<T>,
 
     /// Time to wait before subscribing again.
     delay: Duration,
 }
 
-enum SettingsState {
-    Subscribed { updates: Updates<SettingsRsp>, since: Instant },
+enum ResubscribingState<T> {
+    Subscribed { updates: Updates<T>, since: Instant },
 
     /// Subscribe again at the given time.
     Ended(Instant),
 
-    /// The buds do not report changes of settings.
+    /// The buds do not report this.
     Unsupported,
 }
 
-impl SettingsChanges {
+impl<T> Resubscribing<T> {
     fn subscribe(
-        mut subscribe: impl FnMut() -> Result<Updates<SettingsRsp>, Error> + Send + 'static,
+        mut subscribe: impl FnMut() -> Result<Updates<T>, Error> + Send + 'static,
     ) -> Result<Self, Error> {
         let updates = subscribe()?;
 
         Ok(Self {
             subscribe: Box::new(subscribe),
-            state: SettingsState::Subscribed { updates, since: Instant::now() },
+            state: ResubscribingState::Subscribed { updates, since: Instant::now() },
             delay: RESUBSCRIBE_DELAY,
         })
     }
 
-    /// The next change. Never completes if there will not be any. Can be
-    /// aborted without losing any.
-    async fn next(&mut self) -> Update<SettingsRsp> {
+    /// The next item. Never completes if there will not be any. Can be aborted
+    /// without losing any.
+    async fn next(&mut self) -> Update<T> {
         loop {
             match &mut self.state {
-                SettingsState::Subscribed { updates, since } => {
+                ResubscribingState::Subscribed { updates, since } => {
                     let err = match updates.next().await {
                         Some(Ok(update)) => return update,
                         Some(Err(err)) => Some(err),
@@ -758,41 +787,41 @@ impl SettingsChanges {
                     if let Some(Error::Rpc(err)) = &err
                         && matches!(err.code(), Status::NotFound | Status::Unimplemented)
                     {
-                        tracing::debug!("the buds do not report changes of settings: {err}");
-                        self.state = SettingsState::Unsupported;
+                        tracing::debug!("the buds do not support a subscription: {err}");
+                        self.state = ResubscribingState::Unsupported;
                         continue;
                     }
 
                     // If the connection has been lost, the runtime info
                     // reports it before subscribing again.
-                    tracing::debug!(?err, "the buds stopped reporting changes of settings");
+                    tracing::debug!(?err, "the buds ended a subscription");
                     if since.elapsed() >= RESUBSCRIBE_DELAY_MAX {
                         self.delay = RESUBSCRIBE_DELAY;
                     }
                     self.retry();
                 },
-                SettingsState::Ended(retry) => {
+                ResubscribingState::Ended(retry) => {
                     tokio::time::sleep_until(*retry).await;
 
                     match (self.subscribe)() {
                         Ok(updates) => {
-                            self.state = SettingsState::Subscribed { updates, since: Instant::now() };
+                            self.state = ResubscribingState::Subscribed { updates, since: Instant::now() };
                             return Update::Missed;
                         },
                         Err(err) => {
-                            tracing::debug!("failed to subscribe to changes of settings: {err}");
+                            tracing::debug!("failed to subscribe again: {err}");
                             self.retry();
                         },
                     }
                 },
-                SettingsState::Unsupported => std::future::pending().await,
+                ResubscribingState::Unsupported => std::future::pending().await,
             }
         }
     }
 
     /// Subscribe again later, waiting longer each time.
     fn retry(&mut self) {
-        self.state = SettingsState::Ended(Instant::now() + self.delay);
+        self.state = ResubscribingState::Ended(Instant::now() + self.delay);
         self.delay = (self.delay * 2).min(RESUBSCRIBE_DELAY_MAX);
     }
 }
@@ -826,10 +855,14 @@ impl Subscriptions {
                     Update::Item(rsp) => self.state.on_settings(rsp),
                     Update::Missed => self.state.on_missed(),
                 },
+                update = self.quiet_mode.next() => match update {
+                    Update::Item(status) => self.state.on_quiet_mode(status),
+                    // Followed by the current status.
+                    Update::Missed => {},
+                },
             }
         }
     }
-
 }
 
 impl SubscriptionState {
@@ -848,6 +881,10 @@ impl SubscriptionState {
             self.on_state(StateId::RightInCase, right.map(StateValue::RightInCase));
             self.on_state(StateId::LowLatency, Some(StateValue::LowLatency(placement.low_latency_mode)));
         }
+    }
+
+    fn on_quiet_mode(&mut self, status: QuietModeStatusEvent) {
+        self.on_state(StateId::OtherDevicePlaying, Some(StateValue::OtherDevicePlaying(status.quiet)));
     }
 
     /// Report that changes of settings may have been missed. The last reports
@@ -946,7 +983,7 @@ mod test {
 
     use maestro::service::settings::{GestureControl, RegularActionTarget};
 
-    use crate::fake::{Buds, LATENCY};
+    use crate::fake::{self, Buds, LATENCY};
 
     /// The hold gestures of both buds are written at once.
     #[tokio::test(start_paused = true)]
@@ -961,6 +998,61 @@ mod test {
 
         assert!(matches!(results, (Ok(()), Ok(()))));
         assert_eq!(*buds.hold.lock().unwrap(), GestureControl { left: action, right: action });
+    }
+
+    /// Another device that starts or stops playing is reported.
+    #[tokio::test(start_paused = true)]
+    async fn test_quiet_mode() {
+        let (service, buds) = Buds::connect();
+        let mut events = service.events().unwrap();
+
+        let mut report = async |quiet| {
+            tokio::task::yield_now().await;
+            buds.report(fake::QUIET_MODE, &QuietModeStatusEvent { quiet }).await;
+            events.next().await.unwrap().unwrap()
+        };
+
+        assert_eq!(report(true).await, Event::State(StateValue::OtherDevicePlaying(true)));
+        assert_eq!(report(false).await, Event::State(StateValue::OtherDevicePlaying(false)));
+
+        // Subscribes again, which reports the current status.
+        buds.end(fake::QUIET_MODE, Status::Internal).await;
+        assert!(tokio::time::timeout(RESUBSCRIBE_DELAY * 2, events.next()).await.is_err());
+        buds.report(fake::QUIET_MODE, &QuietModeStatusEvent { quiet: true }).await;
+        assert_eq!(events.next().await.unwrap().unwrap(), Event::State(StateValue::OtherDevicePlaying(true)));
+    }
+
+    /// The other bud only adds details, so it does not matter if it fails.
+    #[tokio::test(start_paused = true)]
+    async fn test_hardware_info() {
+        let (service, buds) = Buds::connect();
+
+        for (other, serial) in [(Ok(()), "left"), (Err(Status::Unavailable), ""), (Err(Status::Aborted), "")] {
+            *buds.other_bud.lock().unwrap() = other;
+            let info = service.hardware_info().await.unwrap();
+            assert_eq!(info.fatp_config.unwrap().left, serial);
+        }
+
+        buds.disconnect().await;
+        assert!(service.hardware_info().await.unwrap_err().is_connection_lost());
+    }
+
+    /// The buds ending a subscription does not mean that the connection has
+    /// been lost.
+    #[tokio::test(start_paused = true)]
+    async fn test_ended() {
+        let (service, buds) = Buds::connect();
+        let end = async |status| buds.end(fake::QUIET_MODE, status).await;
+
+        let (state, ()) = tokio::join!(service.state(StateId::OtherDevicePlaying), end(Status::Ok));
+        assert!(matches!(state, Err(Error::Ended)));
+
+        let (state, ()) = tokio::join!(service.state(StateId::OtherDevicePlaying), end(Status::Aborted));
+        let err = state.unwrap_err();
+        assert!(matches!(err, Error::Rpc(_)) && !err.is_unreachable());
+
+        let (state, ()) = tokio::join!(service.state(StateId::OtherDevicePlaying), buds.disconnect());
+        assert!(state.unwrap_err().is_connection_lost());
     }
 
     /// The response to an aborted request is not used for the next one.
@@ -1104,7 +1196,7 @@ mod test {
             Ok(failed(Status::Internal)),
             Ok(futures::stream::iter([item()]).boxed()),
         ];
-        let mut changes = SettingsChanges::subscribe(move || subscriptions.pop().unwrap()).unwrap();
+        let mut changes = Resubscribing::subscribe(move || subscriptions.pop().unwrap()).unwrap();
         assert!(matches!(changes.next().await, Update::Item(_)));
 
         // Subscribes again when it ends, waiting longer each time.
@@ -1119,10 +1211,10 @@ mod test {
         assert!(tokio::time::timeout(Duration::from_secs(1), changes.next()).await.is_err());
 
         // Not if the buds do not support it.
-        changes.state = SettingsState::Ended(Instant::now());
+        changes.state = ResubscribingState::Ended(Instant::now());
         assert_eq!(changes.next().await, Update::Missed);
         assert!(tokio::time::timeout(RESUBSCRIBE_DELAY_MAX * 2, changes.next()).await.is_err());
-        assert!(matches!(changes.state, SettingsState::Unsupported));
+        assert!(matches!(changes.state, ResubscribingState::Unsupported));
     }
 
     #[test]

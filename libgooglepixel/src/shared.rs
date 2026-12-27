@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex, Weak};
 
 use futures::{Stream, StreamExt};
 use maestro::pwrpc::client::StreamResponse;
-use maestro::pwrpc::Status;
 use tokio::sync::broadcast;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
@@ -62,7 +61,7 @@ struct Hub<T> {
 #[derive(Debug, Clone)]
 enum Item<T> {
     Value(T),
-    Error(Status, String),
+    Error(maestro::pwrpc::Error),
     End,
 }
 
@@ -153,7 +152,7 @@ async fn forward<T>(
             },
             Some(Err(err)) => {
                 done.cancel();
-                let _ = sender.send(Item::Error(err.code(), err.message().into()));
+                let _ = sender.send(Item::Error(err));
                 break;
             },
             None => {
@@ -179,10 +178,7 @@ where
 
         let update = match receiver.recv().await {
             Ok(Item::Value(value)) => Update::Item(value),
-            Ok(Item::Error(code, message)) => {
-                let err = Error::Rpc(maestro::pwrpc::Error::new(code, message));
-                return Some((Err(err), None));
-            },
+            Ok(Item::Error(err)) => return Some((Err(err.into()), None)),
             Ok(Item::End) | Err(broadcast::error::RecvError::Closed) => return None,
             Err(broadcast::error::RecvError::Lagged(n)) => {
                 tracing::warn!("missed {n} items of a subscription");
