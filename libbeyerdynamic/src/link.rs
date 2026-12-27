@@ -46,13 +46,20 @@ where
         (link, handle)
     }
 
-    /// Send RACE frames queued via the handle.
+    /// Send RACE frames queued via the handle. Each one is written on its own,
+    /// like GAIA packets, see [`gaia::Client`].
     fn poll_send_race(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
         loop {
+            match Pin::new(&mut self.inner).poll_flush(cx) {
+                Poll::Ready(Ok(())) => {},
+                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Pending => return Ok(()),
+            }
+
             if self.pending.is_none() {
                 match self.outgoing.poll_recv(cx) {
                     Poll::Ready(Some(frame)) => self.pending = Some(frame),
-                    Poll::Ready(None) | Poll::Pending => break,
+                    Poll::Ready(None) | Poll::Pending => return Ok(()),
                 }
             }
 
@@ -64,11 +71,6 @@ where
                 Poll::Ready(Err(e)) => return Err(e),
                 Poll::Pending => return Ok(()),
             }
-        }
-
-        match Pin::new(&mut self.inner).poll_flush(cx) {
-            Poll::Ready(Err(e)) => Err(e),
-            _ => Ok(()),
         }
     }
 }
@@ -167,5 +169,58 @@ mod test {
         link.send(command).await.unwrap();
 
         drop(remote_task.await.unwrap());
+    }
+
+    /// Reports each write, and is busy for a moment after it.
+    struct Writes {
+        written: mpsc::UnboundedSender<Vec<u8>>,
+        busy: bool,
+    }
+
+    impl AsyncWrite for Writes {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            self.busy = !self.busy;
+            if !self.busy {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+
+            self.written.send(buf.to_vec()).unwrap();
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// RACE frames are written on their own, also after a GAIA packet that has
+    /// not been written yet.
+    #[tokio::test]
+    async fn test_separate_writes() {
+        let (written, mut writes) = mpsc::unbounded_channel();
+        let (reader, _remote) = tokio::io::duplex(1024);
+        let writer = Writes { written, busy: false };
+        let (mut link, race) = Link::new(tokio::io::join(reader, writer), Codec::new(4));
+
+        let packet = Packet::command(VendorId(0x2e50), CommandId::new(0x11, 0x01), Bytes::new());
+        link.feed(packet).await.unwrap();
+        race.send(0x0a00, &[0x01][..]).unwrap();
+        race.send(0x0a01, &[0x02][..]).unwrap();
+
+        let check = async {
+            assert_eq!(writes.recv().await.unwrap()[0], 0xff);
+            assert_eq!(writes.recv().await.unwrap(), [0x05, 0x5a, 0x03, 0x00, 0x00, 0x0a, 0x01]);
+            assert_eq!(writes.recv().await.unwrap(), [0x05, 0x5a, 0x03, 0x00, 0x01, 0x0a, 0x02]);
+        };
+
+        tokio::select! {
+            packet = link.next() => panic!("received {packet:?}"),
+            () = check => {},
+        }
     }
 }

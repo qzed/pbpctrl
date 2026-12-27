@@ -23,7 +23,7 @@
 //!   sidetone-level          1 to 5
 //!   dolby-atmos             on, off
 //!   head-tracking           on, off
-//!   ldac                    on, off (restarts the device)
+//!   ldac                    on, off (disconnects the device for a moment)
 
 mod common;
 
@@ -31,7 +31,6 @@ use anyhow::{Context, Result, bail};
 
 use beyerdynamic::Service;
 use beyerdynamic::settings::{AutoOff, Language, LedBrightness, SettingId, SettingValue};
-use beyerdynamic::types::Model;
 use beyerdynamic::types::{AncMode, EqPreset};
 
 
@@ -68,14 +67,14 @@ async fn run() -> Result<()> {
 async fn write(service: &Service, value: SettingValue) -> Result<()> {
     let id = value.id();
 
+    // Cannot be read any more if the device disconnects.
+    let model = service.model().await?;
+
     println!("Changing {id} to {value}");
     service.set(value).await?;
 
-    let restarts = id == SettingId::Ldac
-        || (id == SettingId::VoicePromptLanguage && service.model().await? == Model::Aventho300);
-
-    if restarts {
-        println!("The device restarts now");
+    if id.disconnects(model) {
+        println!("The device disconnects now");
         return Ok(());
     }
 

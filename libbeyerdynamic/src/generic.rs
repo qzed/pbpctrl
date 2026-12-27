@@ -519,6 +519,9 @@ impl Property {
                 )
             },
             Self::Name => PropertyInfo {
+                // Refused if one of the buds cannot be reached, see
+                // `Service::set_name`.
+                writable_when: (model == Model::Amiron300).then(both_buds),
                 interruption: (model == Model::Amiron300).then_some(Interruption::Reconnect),
                 ..property(
                     info("Name", "Name of the device, as shown when connecting to it.", Group::Device),
@@ -1130,6 +1133,8 @@ mod test {
         // The name is limited to what the app allows, and restarts the AMIRON 300.
         let name = Property::Name.info(Model::Amiron300);
         assert_eq!(name.interruption, Some(Interruption::Reconnect));
+        assert_eq!(name.writable_when.unwrap().condition, Condition::both_buds());
+        assert_eq!(Property::Name.info(Model::Aventho300).writable_when, None);
         assert!(!name.kind.contains(&Value::Text("x".repeat(31))));
 
         // The levels of the AMIRON 300 can only be changed in their mode.

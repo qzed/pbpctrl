@@ -94,7 +94,7 @@ pub enum SettingId {
     /// Dolby head tracking.
     HeadTracking,
 
-    /// Use of the LDAC codec. The device restarts after changing this.
+    /// Use of the LDAC codec. The device reconnects after changing this.
     Ldac,
 }
 
@@ -613,7 +613,6 @@ impl SettingId {
             Self::Ldac => "Use the LDAC codec for higher audio quality, if the phone supports it.",
         }
     }
-
 }
 
 

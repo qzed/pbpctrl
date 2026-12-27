@@ -52,6 +52,9 @@ mod cmd {
 /// notification, and reading it early does not interfere.
 pub const ANC_MODE_SETTLE_TIME: Duration = Duration::from_millis(2500);
 
+/// Minimum time to wait for a response, see [`Service::media_control`].
+const MEDIA_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+
 
 /// Error returned by [`Service`] operations.
 #[derive(Debug)]
@@ -161,10 +164,11 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        // These errors are shown as they are, so continue with their sources.
         match self {
-            Self::Gaia(e) => Some(e),
-            Self::Race(e) => Some(e),
-            Self::Peq(e) => Some(e),
+            Self::Gaia(e) => e.source(),
+            Self::Race(e) => e.source(),
+            Self::Peq(e) => e.source(),
             _ => None,
         }
     }
@@ -389,23 +393,33 @@ impl Service {
     /// to 30).
     ///
     /// The AMIRON 300 restarts right after changing the name and closes the
-    /// connection, usually without responding. So on the AMIRON 300, a closed
-    /// connection or missing response counts as success, and the connection
-    /// must be opened again afterwards, see [`Service::name_disconnects`].
+    /// connection, usually without responding. So on the AMIRON 300, this
+    /// succeeds if the connection is closed after sending the name, and the
+    /// connection must be opened again afterwards, see
+    /// [`Service::name_disconnects`].
+    ///
+    /// On the AMIRON 300, this also fails with [`Error::Unavailable`] if one of
+    /// the buds cannot be reached: They have been seen to not restart in this
+    /// case, and it is not known whether they apply the name.
     pub async fn set_name(&self, name: &str) -> Result<(), Error> {
         if name.is_empty() || name.len() > 31 {
             return Err(Error::InvalidValue);
         }
 
         let disconnects = self.name_disconnects().await?;
+        if self.model().await? == Model::Amiron300 {
+            let battery = self.battery().await?;
+            if !Side::ALL.into_iter().all(|side| battery.is_reachable(side)) {
+                return Err(Error::Unavailable);
+            }
+        }
+
         let result = self.write_raw(cmd::SET_NAME, Bytes::copy_from_slice(name.as_bytes())).await;
 
         match result {
             Ok(_) => Ok(()),
-            Err(Error::Gaia(
-                gaia::Error::Disconnected | gaia::Error::Aborted | gaia::Error::Timeout | gaia::Error::Io(_)
-            )) if disconnects => Ok(()),
-            Err(e) => Err(e),
+            Err(Error::Gaia(gaia::Error::Disconnected)) if disconnects => Ok(()),
+            Err(err) => Err(err),
         }
     }
 
@@ -434,8 +448,15 @@ impl Service {
     }
 
     /// Control media playback on the connected source.
+    ///
+    /// This takes effect right away, but the AMIRON 300 only responds after
+    /// about five seconds if the source does not report its play status. The
+    /// next one is sent after that, or not at all if it is dropped until then.
     pub async fn media_control(&self, control: MediaControl) -> Result<(), Error> {
-        self.write_raw(cmd::MEDIA_CONTROL, vec![control.into()]).await?;
+        let timeout = self.handle.timeout().max(MEDIA_CONTROL_TIMEOUT);
+        let handle = self.handle.clone().with_timeout(timeout);
+
+        handle.call(VENDOR, CommandId::new(FEATURE, cmd::MEDIA_CONTROL), vec![control.into()]).await?;
         Ok(())
     }
 
@@ -459,12 +480,16 @@ impl Service {
     }
 
     /// Touch control configuration, without the slots of a bud that cannot be
-    /// reached.
+    /// reached. Only supported by the AMIRON 300.
     pub async fn reachable_touch_controls(&self) -> Result<TouchControls, Error> {
-        let mut controls = self.touch_controls().await?;
-        let battery = self.battery().await?;
+        self.require_model(Model::Amiron300).await?;
 
-        controls.slots.retain(|(slot, _)| battery.is_reachable(slot.side));
+        // A bud may become reachable or unreachable while reading its slots.
+        let before = self.battery().await?;
+        let mut controls = self.touch_controls().await?;
+        let after = self.battery().await?;
+
+        controls.slots.retain(|(slot, _)| before.is_reachable(slot.side) && after.is_reachable(slot.side));
         Ok(controls)
     }
 
@@ -487,14 +512,13 @@ impl Service {
     pub async fn set_touch_control(&self, slot: Slot, action: Action) -> Result<(), Error> {
         let _lock = self.state.touch_controls.lock().await;
 
-        let mut controls = self.touch_controls().await?;
-        if !controls.set(slot, action) {
-            return Err(Error::Unsupported);
+        let mut controls = self.reachable_touch_controls().await?;
+        if !Side::ALL.into_iter().all(|side| controls.slots.iter().any(|(slot, _)| slot.side == side)) {
+            return Err(Error::Unavailable);
         }
 
-        let battery = self.battery().await?;
-        if !Side::ALL.into_iter().all(|side| battery.is_reachable(side)) {
-            return Err(Error::Unavailable);
+        if !controls.set(slot, action) {
+            return Err(Error::Unsupported);
         }
 
         self.set_touch_controls(&controls).await
@@ -1066,6 +1090,22 @@ mod test {
         (service, gaia::Codec::new(4).wrap(device))
     }
 
+    /// Each error is only told once when showing it with its sources.
+    #[test]
+    fn test_error_sources() {
+        use std::error::Error as _;
+
+        let err = Error::Gaia(gaia::Error::Timeout);
+        assert_eq!(err.to_string(), gaia::Error::Timeout.to_string());
+        assert!(err.source().is_none());
+
+        let err = Error::Peq(airoha::peq::Error::Race(airoha::race::Error::Timeout));
+        assert!(err.source().is_none());
+
+        let err = Error::Gaia(std::io::Error::other("reset by the system").into());
+        assert_eq!(err.source().unwrap().to_string(), "reset by the system");
+    }
+
     fn packet(kind: PacketKind, id: u8, payload: &[u8]) -> Packet {
         Packet {
             vendor: VENDOR,
@@ -1087,6 +1127,60 @@ mod test {
         let packet = receive(device, id).await;
         device.send(self::packet(PacketKind::Response, id, response)).await.unwrap();
         packet
+    }
+
+    /// The AMIRON 300 restarts after renaming it, usually without responding.
+    #[tokio::test(start_paused = true)]
+    async fn test_set_name() {
+        use futures::FutureExt;
+
+        let (service, mut device) = setup();
+        let _ = tokio::join!(service.model(), respond(&mut device, 0x00, &[0x02]));
+
+        // The left bud is in the case, so the name is not sent.
+        let battery = respond(&mut device, 0x06, &[0xff, 0x5a, 0x19]);
+        let (result, _) = tokio::join!(service.set_name("Test"), battery);
+        assert!(matches!(result, Err(Error::Unavailable)));
+        assert!(device.next().now_or_never().is_none());
+
+        // Neither responds nor restarts, so it has probably not been changed.
+        let (result, _) = tokio::join!(service.set_name("Test"), async {
+            respond(&mut device, 0x06, &[0x5f, 0x5a, 0x19]).await;
+            receive(&mut device, 0x4b).await
+        });
+        assert!(result.unwrap_err().is_timeout());
+
+        let (result, ()) = tokio::join!(service.set_name("Test"), async {
+            respond(&mut device, 0x06, &[0x5f, 0x5a, 0x19]).await;
+            assert_eq!(receive(&mut device, 0x4b).await.payload, &b"Test"[..]);
+            drop(device);
+        });
+        result.unwrap();
+
+        // The connection is closed already, so the name is not sent.
+        assert!(service.set_name("Test").await.unwrap_err().is_connection_lost());
+    }
+
+    /// The response may take longer than usual, also if there are several.
+    #[tokio::test(start_paused = true)]
+    async fn test_media_control() {
+        let (service, mut device) = setup();
+
+        let device_side = async {
+            loop {
+                receive(&mut device, 0x48).await;
+                tokio::time::sleep(gaia::client::DEFAULT_TIMEOUT * 3 / 2).await;
+                device.send(packet(PacketKind::Response, 0x48, &[])).await.unwrap();
+            }
+        };
+        let next = || service.media_control(MediaControl::NextTrack);
+
+        tokio::select! {
+            results = async { tokio::join!(next(), next(), next()) } => {
+                assert!(matches!(results, (Ok(()), Ok(()), Ok(()))), "{results:?}");
+            },
+            () = device_side => unreachable!(),
+        }
     }
 
     #[tokio::test]
@@ -1495,28 +1589,35 @@ mod test {
         let left = Slot::new(Side::Left, Gesture::DoubleTap);
         let right = Slot::new(Side::Right, Gesture::DoubleTap);
 
-        // The left bud is in the case.
-        let device_side = async {
-            respond(&mut device, 0x00, &[0x02]).await;
-            respond(&mut device, 0x59, &[0x01, 0x00, 0x21, 0x02]).await;
-            respond(&mut device, 0x06, &[0xff, 0x5a, 0x19]).await;
-        };
-        let (controls, ()) = tokio::join!(service.reachable_touch_controls(), device_side);
-        assert_eq!(controls.unwrap().slots, [(right, Action::NextTrack)]);
+        let _ = tokio::join!(service.model(), respond(&mut device, 0x00, &[0x02]));
 
-        // Changing the ones of the other bud would write these as well.
-        let device_side = async {
-            respond(&mut device, 0x59, &[0x01, 0x00, 0x21, 0x02]).await;
-            respond(&mut device, 0x06, &[0xff, 0x5a, 0x19]).await;
-        };
-        let (result, ()) = tokio::join!(service.set_touch_control(right, Action::PlayPause), device_side);
-        assert!(matches!(result, Err(Error::Unavailable)));
-        assert!(device.next().now_or_never().is_none());
+        // Battery levels with the left bud in the case, and with both buds.
+        const ONE: [u8; 3] = [0xff, 0x5a, 0x19];
+        const BOTH: [u8; 3] = [0x5f, 0x5a, 0x19];
+
+        // It may also be put into the case, or taken out, in the meantime.
+        for (before, after) in [(ONE, ONE), (ONE, BOTH), (BOTH, ONE)] {
+            let device_side = async |device: &mut Device| {
+                respond(device, 0x06, &before).await;
+                respond(device, 0x59, &[0x01, 0x00, 0x21, 0x02]).await;
+                respond(device, 0x06, &after).await;
+            };
+
+            let (controls, ()) = tokio::join!(service.reachable_touch_controls(), device_side(&mut device));
+            assert_eq!(controls.unwrap().slots, [(right, Action::NextTrack)]);
+
+            // Changing the ones of the other bud would write these as well.
+            let result = service.set_touch_control(right, Action::PlayPause);
+            let (result, ()) = tokio::join!(result, device_side(&mut device));
+            assert!(matches!(result, Err(Error::Unavailable)));
+            assert!(device.next().now_or_never().is_none());
+        }
 
         // Both buds can be reached.
         let device_side = async {
+            respond(&mut device, 0x06, &BOTH).await;
             respond(&mut device, 0x59, &[0x01, 0x07, 0x21, 0x02]).await;
-            respond(&mut device, 0x06, &[0x5f, 0x5a, 0x19]).await;
+            respond(&mut device, 0x06, &BOTH).await;
             respond(&mut device, 0x5a, &[]).await
         };
         let (result, written) = tokio::join!(service.set_touch_control(left, Action::PlayPause), device_side);
