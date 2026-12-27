@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 
-use tokio::sync::{mpsc, oneshot, OnceCell};
+use tokio::sync::OnceCell;
 
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -18,7 +18,7 @@ use crate::description::Description;
 use crate::info::Battery;
 use crate::condition::Requirement;
 use crate::property::PropertyInfo;
-use crate::task::{complete, complete_or_stop, join};
+use crate::task::{complete, complete_or_stop, complete_stream};
 use crate::value::Value;
 use crate::{ActionId, Error, MonitorId, PropertyId};
 
@@ -309,57 +309,33 @@ impl Device {
     /// device has been restored, or with an error if that failed. It also
     /// ends with an error if the device stops reporting, e.g. because the
     /// connection has been lost. Dropping the stream also stops monitoring, in
-    /// the background.
+    /// the background. If the device could not be reached to restore its normal
+    /// operation, see [`Error::is_unreachable`], run
+    /// [`MonitorInfo::recovery`](crate::MonitorInfo::recovery) after connecting
+    /// again.
     pub async fn monitor(&self, id: &MonitorId, params: Record, stop: CancellationToken) -> Result<RecordStream, Error> {
         let description = self.describe().await?;
         let monitor = description.monitor(id).ok_or_else(|| Error::UnknownMonitor(id.clone()))?.clone();
         let params = check_params(&monitor.params, params)?;
         self.check_running(&stop)?;
 
-        let stop = stop.child_token();
-        let guard = stop.clone().drop_guard();
-
-        let (started, start) = oneshot::channel();
-        let (sender, receiver) = mpsc::unbounded_channel();
-        let device = self.clone();
-
         // The stream has to be polled until it ends, to restore the normal
         // operation of the device. So do that here, also if nobody receives the
         // records any more.
-        let task = tokio::spawn(self.stoppable(stop.clone(), async move {
-            let mut records = match device.inner.ops.monitor(&monitor, params, stop).await {
-                Ok(records) => records,
-                Err(err) => {
-                    let _ = started.send(Err(err));
-                    return;
-                },
-            };
+        let device = self.clone();
+        complete_stream(&stop, |stop, mut reporter| self.stoppable(stop.clone(), async move {
+            let mut records = device.inner.ops.monitor(&monitor, params, stop).await?;
+            reporter.started();
 
-            let _ = started.send(Ok(()));
-
+            let mut result = Ok(());
             while let Some(record) = records.next().await {
-                let _ = sender.send(record);
+                match record {
+                    Ok(record) => reporter.report(record),
+                    Err(err) => result = Err(err),
+                }
             }
-        }));
-
-        match start.await {
-            Ok(result) => result?,
-            Err(_) => return Err(join(task).await.err().unwrap_or(Error::Cancelled)),
-        }
-
-        // Stops monitoring when the stream is dropped, or once it has ended.
-        let state = Some((receiver, task, guard));
-        let records = futures::stream::unfold(state, |state| async move {
-            let (mut receiver, task, guard) = state?;
-
-            match receiver.recv().await {
-                Some(record) => Some((record, Some((receiver, task, guard)))),
-                // Only fails if it did not end by itself.
-                None => Some((Err(join(task).await.err()?), None)),
-            }
-        });
-
-        Ok(records.boxed())
+            result
+        })).await
     }
 
     /// Stop all actions and monitors, and wait until these have restored the
