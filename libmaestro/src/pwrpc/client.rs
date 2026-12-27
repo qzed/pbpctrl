@@ -845,12 +845,15 @@ where
             CallUpdate::StreamItem { data } => {
                 data
             },
-            CallUpdate::Complete { .. } => {
+            CallUpdate::Complete { status, .. } => {
                 // This indicates the end of the stream. The payload
                 // should be empty.
                 self.handle.receiver.close();
                 self.handle.queue_tx.disconnect();
-                return Poll::Ready(None);
+                return Poll::Ready(match status {
+                    Status::Ok => None,
+                    status => Some(Err(status.into())),
+                });
             },
             CallUpdate::Error { error } => {
                 self.handle.receiver.close();
@@ -1142,6 +1145,38 @@ mod test {
             },
             res = client.run() => panic!("client terminated: {res:?}"),
             () = respond => unreachable!(),
+        }
+    }
+
+    /// Tells if the server ended a stream because of an error.
+    #[tokio::test]
+    async fn test_stream_status() {
+        for status in [Status::Ok, Status::Unavailable] {
+            let (local, remote) = tokio::io::duplex(4096);
+            let mut client = Client::new(Codec::new().wrap(local));
+            let mut device = Codec::new().wrap(remote);
+
+            let rpc = ServerStreamRpc::<(), ()>::new("maestro_pw.Maestro/SubscribeToSettingsChanges");
+            let mut call = rpc.call(&mut client.handle(), CHANNEL, ()).unwrap();
+
+            let respond = async {
+                let request = device.next().await.unwrap().unwrap();
+                for r#type in [PacketType::ServerStream, PacketType::Response] {
+                    let packet = RpcPacket { r#type: r#type.into(), status: status as _, ..request.clone() };
+                    device.send(packet).await.unwrap();
+                }
+                std::future::pending::<()>().await;
+            };
+
+            tokio::select! {
+                items = async { call.stream().collect::<Vec<_>>().await } => {
+                    let errors: Vec<_> = items.iter().map(|item| item.as_ref().err().map(Error::code)).collect();
+                    let expected = [None, Some(status)];
+                    assert_eq!(errors, expected[..if status == Status::Ok { 1 } else { 2 }]);
+                },
+                res = client.run() => panic!("client terminated: {res:?}"),
+                () = respond => unreachable!(),
+            }
         }
     }
 }

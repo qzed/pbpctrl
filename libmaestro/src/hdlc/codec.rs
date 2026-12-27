@@ -61,12 +61,12 @@ impl tokio_util::codec::Decoder for Codec {
     type Error = std::io::Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        match self.dec.process(src) {
-            Ok(x) => Ok(x),
-            Err(e) => {
-                tracing::warn!("error decoding data: {e:?}");
-                Ok(None)
-            },
+        // There may be a valid frame after an invalid one.
+        loop {
+            match self.dec.process(src) {
+                Ok(x) => return Ok(x),
+                Err(e) => tracing::warn!("error decoding data: {e:?}"),
+            }
         }
     }
 }

@@ -41,18 +41,24 @@ impl Decoder for Codec {
     type Error = std::io::Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        match self.hdlc.decode(src)? {
-            Some(frame) => {
-                if frame.control != 0x03 {
-                    tracing::warn!("unexpected control type: {}", frame.control);
-                    return Ok(None);
-                }
-
-                let packet = RpcPacket::decode(&frame.data[..])?;
-                Ok(Some(packet))
+        while let Some(frame) = self.hdlc.decode(src)? {
+            if frame.control != 0x03 {
+                tracing::warn!("unexpected control type: {}", frame.control);
+                continue;
             }
-            None => Ok(None),
+
+            let packet = RpcPacket::decode(&frame.data[..])?;
+
+            // There cannot be any calls on these, and no way to respond.
+            if addr::address_for_channel(packet.channel_id).is_none() {
+                tracing::warn!("unexpected channel: {}", packet.channel_id);
+                continue;
+            }
+
+            return Ok(Some(packet));
         }
+
+        Ok(None)
     }
 }
 
@@ -60,7 +66,9 @@ impl Encoder<&RpcPacket> for Codec {
     type Error = std::io::Error;
 
     fn encode(&mut self, packet: &RpcPacket, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        let address = addr::address_for_channel(packet.channel_id).unwrap();
+        let address = addr::address_for_channel(packet.channel_id).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("unknown channel: {}", packet.channel_id))
+        })?;
 
         let frame = hdlc::Frame {
             address: address.value(),
@@ -77,5 +85,44 @@ impl Encoder<RpcPacket> for Codec {
 
     fn encode(&mut self, packet: RpcPacket, dst: &mut BytesMut) -> Result<(), Self::Error> {
         self.encode(&packet, dst)
+    }
+}
+
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn frame(control: u8, channel_id: u32) -> BytesMut {
+        let packet = RpcPacket { channel_id, ..Default::default() };
+        let frame = hdlc::Frame { address: 0, control, data: packet.encode_to_vec().into() };
+
+        let mut buf = BytesMut::new();
+        hdlc::Codec::new().encode(&frame, &mut buf).unwrap();
+        buf
+    }
+
+    /// A packet is received right away, also if it directly follows frames that
+    /// are invalid or not supported.
+    #[test]
+    fn test_decode_after_invalid() {
+        let valid = frame(0x03, 19);
+        let mut corrupt = valid.clone();
+        *corrupt.iter_mut().nth_back(2).unwrap() ^= 0x01;
+
+        for invalid in [corrupt, frame(0x13, 19), frame(0x03, 1)] {
+            let mut buf = BytesMut::from(&[&invalid[..], &valid[..]].concat()[..]);
+            let mut codec = Codec::new();
+
+            assert_eq!(codec.decode(&mut buf).unwrap().unwrap().channel_id, 19);
+            assert!(codec.decode(&mut buf).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn test_encode_unknown_channel() {
+        let packet = RpcPacket { channel_id: 1, ..Default::default() };
+        let err = Codec::new().encode(&packet, &mut BytesMut::new()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

@@ -59,6 +59,8 @@ impl Decoder {
         }
     }
 
+    /// Decode the next frame. Returns `None` if this needs more data. After an
+    /// error, there may be more frames in the buffer.
     pub fn process(&mut self, buf: &mut BytesMut) -> Result<Option<Frame>, Error> {
         if buf.is_empty() {
             return Ok(None);
@@ -80,6 +82,8 @@ impl Decoder {
                             buf.advance(n + 1);
                             return Err(Error::UnexpectedData);
                         },
+                        // incomplete: start of frame without any data yet
+                        None if buf[..] == [consts::flags::FRAME] => return Ok(None),
                         // unexpected: unknown amount of bytes before start of frame
                         None => {
                             // check whether the last byte might indicate a start
@@ -161,7 +165,13 @@ impl Decoder {
         }
 
         // decode address
-        let (address, n) = varint::decode(&self.buf)?;
+        let (address, n) = match varint::decode(&self.buf) {
+            Ok(address) => address,
+            Err(err) => {
+                self.reset();
+                return Err(err.into());
+            },
+        };
 
         // validate minimum remaining frame size
         if self.buf.len() < n + 5 {
@@ -324,5 +334,26 @@ mod test {
         assert_eq!(dec.process(&mut buf), Ok(Some(expect.clone())));
         assert_eq!(buf.remaining(), 2);
 
+        // test start of frame without any data yet
+        let mut dec = Decoder::new();
+        let mut buf = BytesMut::from(&data[..1]);
+        assert_eq!(dec.process(&mut buf), Ok(None));
+        assert_eq!(buf.remaining(), 1);
+
+        buf.put_slice(&data[1..data.len()-2]);
+        assert_eq!(dec.process(&mut buf), Ok(Some(expect.clone())));
+
+        // test invalid address with valid checksum
+        let mut content = vec![0x00; 8];
+        content.extend_from_slice(&crc::crc32(&content).to_le_bytes());
+        assert!(content.iter().all(|b| ![consts::flags::FRAME, consts::flags::ESCAPE].contains(b)));
+
+        let mut buf = BytesMut::from(&[consts::flags::FRAME][..]);
+        buf.put_slice(&content);
+        buf.put_u8(consts::flags::FRAME);
+        buf.put_slice(&data[..data.len()-2]);
+
+        assert!(matches!(dec.process(&mut buf), Err(Error::InvalidFrame | Error::InvalidAddress)));
+        assert_eq!(dec.process(&mut buf), Ok(Some(expect.clone())));
     }
 }
