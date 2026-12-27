@@ -130,6 +130,7 @@ enum Change {
     Added(bluer::Address),
     Removed(bluer::Address),
     Connected(bluer::Address, bool),
+    Paired(bluer::Address, bool),
 
     /// The adapter has been turned off or removed.
     End,
@@ -140,6 +141,7 @@ struct Watcher {
     adapter: bluer::Adapter,
     changes: SelectAll<BoxStream<'static, Change>>,
     connected: HashSet<bluer::Address>,
+    paired: HashSet<bluer::Address>,
     events: VecDeque<Event>,
     ended: bool,
 }
@@ -161,6 +163,7 @@ impl Watcher {
             adapter,
             changes: SelectAll::new(),
             connected: HashSet::new(),
+            paired: HashSet::new(),
             events: VecDeque::new(),
             ended: false,
         };
@@ -175,6 +178,9 @@ impl Watcher {
         for address in watcher.adapter.device_addresses().await.map_err(error)? {
             watcher.watch(address).await;
         }
+
+        // Nothing has changed yet.
+        watcher.events.retain(|event| *event != Event::PairedChanged);
 
         Ok(watcher)
     }
@@ -196,6 +202,9 @@ impl Watcher {
                     DeviceEvent::PropertyChanged(DeviceProperty::Connected(connected)) => {
                         Some(Change::Connected(address, connected))
                     }
+                    DeviceEvent::PropertyChanged(DeviceProperty::Paired(paired)) => {
+                        Some(Change::Paired(address, paired))
+                    }
                     _ => None,
                 }
             });
@@ -205,6 +214,9 @@ impl Watcher {
         let connected = device.is_connected().await?;
         self.update(address, connected);
 
+        let paired = device.is_paired().await?;
+        self.update_paired(address, paired);
+
         Ok(())
     }
 
@@ -213,6 +225,16 @@ impl Watcher {
             self.events.push_back(Event::Connected(Address::new(address.0)));
         } else if !connected && self.connected.remove(&address) {
             self.events.push_back(Event::Disconnected(Address::new(address.0)));
+        }
+    }
+
+    /// Only reports actual changes, as the system also adds and removes devices that
+    /// are just nearby.
+    fn update_paired(&mut self, address: bluer::Address, paired: bool) {
+        let changed = if paired { self.paired.insert(address) } else { self.paired.remove(&address) };
+
+        if changed {
+            self.events.push_back(Event::PairedChanged);
         }
     }
 
@@ -228,8 +250,12 @@ impl Watcher {
 
             match self.changes.next().await? {
                 Change::Added(address) => self.watch(address).await,
-                Change::Removed(address) => self.update(address, false),
+                Change::Removed(address) => {
+                    self.update(address, false);
+                    self.update_paired(address, false);
+                }
                 Change::Connected(address, connected) => self.update(address, connected),
+                Change::Paired(address, paired) => self.update_paired(address, paired),
                 Change::End => {
                     self.ended = true;
 

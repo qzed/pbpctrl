@@ -160,7 +160,8 @@ impl Session {
     }
 
     /// Get notified when devices are connected to or disconnected from this system,
-    /// by this or any other program, or by the device itself.
+    /// by this or any other program, or by the device itself, and when the paired
+    /// devices change.
     ///
     /// This starts with [`Event::Connected`] for each device that is already
     /// connected. So there is no need to check for these separately.
@@ -182,6 +183,10 @@ pub enum Event {
 
     /// The device has been disconnected.
     Disconnected(Address),
+
+    /// Devices may have been paired with or unpaired from this system, see
+    /// [`Session::paired_devices()`].
+    PairedChanged,
 }
 
 /// Stream of events, see [`Session::events()`].

@@ -1,5 +1,5 @@
-//! Print when devices are connected and disconnected, starting with the ones that
-//! are already connected.
+//! Print when devices are connected, disconnected, paired, or unpaired, starting with
+//! the ones that are already connected.
 //!
 //! Usage:
 //!   cargo run -p rfcomm --example events
@@ -33,6 +33,10 @@ async fn watch() -> anyhow::Result<()> {
         let (address, state) = match event {
             Event::Connected(address) => (address, "connected"),
             Event::Disconnected(address) => (address, "disconnected"),
+            Event::PairedChanged => {
+                println!("paired devices: {}", session.paired_devices().await?.len());
+                continue;
+            }
             _ => continue,
         };
 

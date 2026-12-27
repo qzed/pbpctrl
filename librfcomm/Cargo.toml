@@ -22,7 +22,7 @@ dispatch2 = "0.3.1"
 objc2 = "0.6.5"
 objc2-core-bluetooth = { version = "0.3.2", default-features = false, features = ["std", "dispatch2", "CBCentralManager", "CBManager"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFDate", "CFRunLoop"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSEnumerator", "NSString"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSEnumerator", "NSNotification", "NSString"] }
 objc2-io-bluetooth = "0.3.2"
 
 [dev-dependencies]

@@ -9,7 +9,7 @@ use std::task::{Context, Poll, ready};
 
 use objc2::rc::Retained;
 use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
-use objc2_foundation::NSObject;
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSObject, NSString, ns_string};
 use objc2_io_bluetooth::{IOBluetoothDevice, IOBluetoothUserNotification};
 
 use tokio::sync::mpsc;
@@ -18,6 +18,16 @@ use crate::{Address, Error, Event, Result};
 
 use super::central::Central;
 use super::{address, dispatch, on_main, paired_devices};
+
+
+/// Posted by IOBluetooth within each program, whenever a device has been paired or
+/// unpaired. Does not tell which one.
+///
+/// This is not documented (as of macOS 27.3), but there is no other way to get notified
+/// about this. If it is missing, we just never report [`Event::PairedChanged`].
+fn paired_notification() -> &'static NSString {
+    ns_string!("com.apple.bluetooth.devicePaired")
+}
 
 
 thread_local! {
@@ -71,6 +81,7 @@ impl Events {
             match event {
                 Event::Connected(address) => self.connected.insert(address),
                 Event::Disconnected(address) => self.connected.remove(&address),
+                Event::PairedChanged => false,
             };
 
             return Poll::Ready(Some(event));
@@ -148,12 +159,19 @@ define_class!(
                 self.disconnected(address);
             }
         }
+
+        // Note: In contrast to the other ones, this is called on any thread. So this
+        // must not access anything but the sender.
+        #[unsafe(method(pairedChanged:))]
+        fn paired_changed(&self, _notification: Option<&NSNotification>) {
+            let _ = self.ivars().events.send(Event::PairedChanged);
+        }
     }
 );
 
 /// These have to be called on the main thread.
 impl Observer {
-    fn register(key: u64, events: mpsc::UnboundedSender<Event>) -> Result<()> {
+    fn new(events: mpsc::UnboundedSender<Event>) -> Retained<Self> {
         let state = ObserverState {
             events,
             connects: RefCell::new(None),
@@ -163,7 +181,11 @@ impl Observer {
         let this = Self::alloc().set_ivars(state);
 
         // SAFETY: This is the initializer of NSObject.
-        let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn register(key: u64, events: mpsc::UnboundedSender<Event>) -> Result<()> {
+        let this = Self::new(events);
 
         // SAFETY: We are on the main thread. The observer implements the method and is
         // valid until it has been unregistered.
@@ -178,6 +200,7 @@ impl Observer {
             .ok_or_else(|| Error::Other("failed to register for connection events".into()))?;
 
         this.ivars().connects.replace(Some(connects));
+        this.observe_paired();
         OBSERVERS.with_borrow_mut(|observers| observers.insert(key, this.clone()));
 
         // Do this last, so that we do not miss any devices. The system may also report
@@ -195,12 +218,28 @@ impl Observer {
     fn unregister(key: u64) {
         let Some(this) = OBSERVERS.with_borrow_mut(|observers| observers.remove(&key)) else { return };
 
+        // SAFETY: The observer is a valid object.
+        unsafe { NSNotificationCenter::defaultCenter().removeObserver(&this) };
+
         let connects = this.ivars().connects.take();
         let disconnects = this.ivars().connected.take();
 
         for notification in connects.into_iter().chain(disconnects.into_values().flatten()) {
             // SAFETY: We are on the main thread and only do this once.
             unsafe { notification.unregister() };
+        }
+    }
+
+    /// Get notified when the paired devices change.
+    fn observe_paired(&self) {
+        // SAFETY: The observer implements the method, which can be called on any thread.
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                self,
+                sel!(pairedChanged:),
+                Some(paired_notification()),
+                None,
+            );
         }
     }
 
@@ -255,5 +294,31 @@ impl Observer {
         }
 
         let _ = state.events.send(Event::Disconnected(address));
+    }
+}
+
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    /// Does not need Bluetooth, as we post the notification ourselves.
+    #[test]
+    fn test_paired_changed() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let observer = Observer::new(tx);
+        let center = NSNotificationCenter::defaultCenter();
+
+        // SAFETY: The name is valid and there is no object.
+        let post = || unsafe { center.postNotificationName_object(paired_notification(), None) };
+
+        observer.observe_paired();
+        post();
+        assert_eq!(rx.try_recv(), Ok(Event::PairedChanged));
+
+        // SAFETY: The observer is a valid object.
+        unsafe { center.removeObserver(&observer) };
+        post();
+        assert!(rx.try_recv().is_err());
     }
 }
