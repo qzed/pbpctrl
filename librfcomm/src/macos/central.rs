@@ -61,16 +61,15 @@ impl Central {
         Self { state: rx, manager: Some(Manager { _manager: manager, _delegate: delegate }), queue }
     }
 
-    /// Whether Bluetooth is turned on. Waits until the user has decided whether we are
-    /// allowed to use it, and fails if we are not.
+    /// Whether Bluetooth is turned on, which it is not without an adapter. Waits until
+    /// the user has decided whether we are allowed to use it, and fails if we are not.
     pub async fn is_powered_on(&mut self) -> Result<bool> {
         loop {
             let state = *self.state.borrow_and_update();
 
             match state {
                 CBManagerState::PoweredOn => return Ok(true),
-                CBManagerState::PoweredOff => return Ok(false),
-                CBManagerState::Unsupported => return Err(Error::Other("Bluetooth is not supported".into())),
+                CBManagerState::PoweredOff | CBManagerState::Unsupported => return Ok(false),
                 CBManagerState::Unauthorized if authorization() != CBManagerAuthorization::NotDetermined => {
                     return Err(Error::PermissionDenied);
                 }
