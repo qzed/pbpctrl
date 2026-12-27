@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::{FutureExt, StreamExt};
 use tokio::sync::{watch, OwnedMutexGuard};
+use tokio_util::sync::CancellationToken;
 
 use crate::action::{ActionInfo, ActionStatus, MonitorInfo};
 use crate::change::Change;
@@ -32,7 +33,7 @@ use crate::description::Description;
 use crate::device::{accepting, previewable, Device};
 use crate::info::{Battery, Info};
 use crate::property::{PropertyInfo, PropertyStatus};
-use crate::task::complete;
+use crate::task::{complete, start};
 use crate::value::Value;
 use crate::{ActionId, Error, MonitorId, PropertyId};
 
@@ -293,12 +294,22 @@ struct Tracking {
     times: Vec<u64>,
     battery_time: u64,
 
-    /// For each property, the changes that have not completed yet, with their
-    /// numbers. The last one is shown as pending.
-    changes: Vec<Vec<(u64, Value)>>,
+    /// For each property, the changes that have not completed yet. The last one
+    /// is shown as pending.
+    changes: Vec<Vec<PendingChange>>,
 
     /// The device this is currently synced with.
     device: Option<Device>,
+}
+
+/// A change that has not completed yet, see [`Pending`].
+#[derive(Clone)]
+struct PendingChange {
+    number: u64,
+    value: Value,
+
+    /// Cancelled once the device has made the change, or if it is discarded.
+    done: CancellationToken,
 }
 
 impl Tracking {
@@ -519,14 +530,11 @@ impl Store {
     /// step of a control. Also discards previews that are still waiting, of this
     /// setting and of those that change along with it.
     ///
-    /// The value is pending, and takes its place in the order of the changes,
-    /// once this returns. It does not matter in which order the futures are
-    /// polled, e.g. by separate tasks.
-    ///
-    /// The change is only made while the future is polled. Dropping it while
-    /// waiting discards the change. After that, it is completed in the
-    /// background, so that the store matches the device. The future has to be
-    /// polled on a Tokio runtime.
+    /// Starts right away, the future only waits for the result. So the value is
+    /// pending once this returns, and changes are made in the order of the
+    /// calls. Dropping the future discards the change if it is still waiting.
+    /// Otherwise, it is completed in the background, so that the store matches
+    /// the device. Has to be called from a Tokio runtime.
     pub fn set(
         &self,
         device: &Device,
@@ -536,31 +544,33 @@ impl Store {
         let change = self.writable(id, &value).map(|index| Pending::new(self, index, value.clone()));
         let (store, device, id) = (self.clone(), device.clone(), id.clone());
 
-        async move {
+        start(|dropped| async move {
             let change = change?;
             let turns = &store.inner.turns[change.index];
-            let turn = turns.wait(&turns.last_change, change.number).await?;
+            let turn = turns.wait(&turns.last_change, change.number, Vec::new());
+            let turn = dropped.run_until_cancelled(turn).await.ok_or(Error::Cancelled)??;
 
             // This may have changed while waiting.
             store.writable(&id, &value)?;
 
-            complete(store.clone().make_change(device, id, change, value, turn)).await
-        }
+            store.make_change(&device, &id, change, value, turn).await
+        })
     }
 
     async fn make_change(
-        self,
-        device: Device,
-        id: PropertyId,
+        &self,
+        device: &Device,
+        id: &PropertyId,
         change: Pending,
         value: Value,
         turn: OwnedMutexGuard<()>,
     ) -> Result<(), Error> {
-        let (result, outdated) = self.apply_setting(&device, &id, &change, value).await;
+        let (result, outdated) = self.apply_setting(device, id, &change, value).await;
         drop(turn);
+        change.done.cancel();
 
         // The result is known already, so only log errors.
-        if !outdated.is_empty() && let Err(err) = self.read(&device, &outdated, Silent::Changed).await {
+        if !outdated.is_empty() && let Err(err) = self.read(device, &outdated, Silent::Changed).await {
             tracing::debug!("failed to read properties after changing {id}: {err}");
         }
 
@@ -577,32 +587,47 @@ impl Store {
     /// Can be called for each step of a slider: only the latest value is
     /// applied after the current one, and the others fail with
     /// [`Error::Cancelled`]. Same for previews that are still waiting when
-    /// calling [`Self::set`], so that they do not replace that value. The order
-    /// is the one in which this is called, and the future has to be polled on a
-    /// Tokio runtime, as for [`Self::set`].
+    /// calling [`Self::set`], so that they do not replace that value. Applied
+    /// after earlier changes, also those of settings that change along with this
+    /// one.
+    ///
+    /// Starts right away like [`Self::set`]. Has to be called from a Tokio
+    /// runtime.
     pub fn preview(
         &self,
         device: &Device,
         id: &PropertyId,
         value: Value,
     ) -> impl Future<Output = Result<(), Error>> + Send + use<> {
-        let turn = self.previewable(id, &value).map(|index| (index, self.inner.turns[index].next()));
+        let turn = self.previewable(id, &value).map(|index| {
+            let earlier = self.pending_changes(index);
+            (index, self.inner.turns[index].next(), earlier)
+        });
         let (store, device, id) = (self.clone(), device.clone(), id.clone());
 
-        async move {
-            let (index, number) = turn?;
+        start(|dropped| async move {
+            let (index, number, earlier) = turn?;
             let turns = &store.inner.turns[index];
-            let turn = turns.wait(&turns.last, number).await?;
+            let turn = turns.wait(&turns.last, number, earlier);
+            let _turn = dropped.run_until_cancelled(turn).await.ok_or(Error::Cancelled)??;
 
             // This may have changed while waiting.
             store.previewable(&id, &value)?;
 
-            complete(async move {
-                let result = device.preview_unblocked(&id, value).await;
-                drop(turn);
-                result
-            }).await
-        }
+            device.preview_unblocked(&id, value).await
+        })
+    }
+
+    /// Changes of the given property, and of those that change along with it,
+    /// that have not been made yet. The tokens are cancelled once they are.
+    fn pending_changes(&self, index: usize) -> Vec<CancellationToken> {
+        let tracking = self.lock();
+
+        related(&self.inner.description, index)
+            .chain([index])
+            .flat_map(|index| &tracking.changes[index])
+            .map(|change| change.done.clone())
+            .collect()
     }
 
     /// The index of a setting, if it can be changed to the given value right
@@ -801,7 +826,7 @@ impl Store {
         change(&mut snapshot);
 
         for (state, changes) in snapshot.properties.iter_mut().zip(&tracking.changes) {
-            state.pending = changes.last().map(|(_, value)| value.clone());
+            state.pending = changes.last().map(|change| change.value.clone());
         }
         snapshot.update_conditions();
 
@@ -835,15 +860,28 @@ impl Turns {
         number
     }
 
-    /// Wait until earlier ones have completed. Fails if there is a newer one
-    /// than the given number until then.
-    async fn wait(&self, last: &watch::Sender<u64>, number: u64) -> Result<OwnedMutexGuard<()>, Error> {
+    /// Wait until earlier ones have completed, also the given changes, which may
+    /// not be waiting here yet. Fails if there is a newer one than the given
+    /// number until then.
+    async fn wait(
+        &self,
+        last: &watch::Sender<u64>,
+        number: u64,
+        earlier: Vec<CancellationToken>,
+    ) -> Result<OwnedMutexGuard<()>, Error> {
         let mut last = last.subscribe();
+
+        let turn = async {
+            for change in earlier {
+                change.cancelled().await;
+            }
+            self.lock.clone().lock_owned().await
+        };
 
         tokio::select! {
             biased;
             _ = last.wait_for(|last| *last > number) => Err(Error::Cancelled),
-            guard = self.lock.clone().lock_owned() => Ok(guard),
+            turn = turn => Ok(turn),
         }
     }
 }
@@ -855,6 +893,9 @@ struct Pending {
     store: Store,
     index: usize,
     number: u64,
+
+    /// See [`PendingChange::done`].
+    done: CancellationToken,
 }
 
 impl Pending {
@@ -866,20 +907,24 @@ impl Pending {
         for related in related(&store.inner.description, index) {
             store.inner.turns[related].next();
         }
-        tracking.changes[index].push((number, value));
+
+        let done = CancellationToken::new();
+        tracking.changes[index].push(PendingChange { number, value, done: done.clone() });
         store.modify(&mut tracking, |_| {});
 
-        Self { store: store.clone(), index, number }
+        Self { store: store.clone(), index, number, done }
     }
 
     /// Remove this from the changes shown in the next snapshot.
     fn remove(&self, tracking: &mut Tracking) {
-        tracking.changes[self.index].retain(|(number, _)| *number != self.number);
+        tracking.changes[self.index].retain(|change| change.number != self.number);
     }
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
+        self.done.cancel();
+
         let mut tracking = self.store.lock();
         self.remove(&mut tracking);
         self.store.modify(&mut tracking, |_| {});
@@ -1296,7 +1341,7 @@ mod test {
 
     /// Values that may have changed are not known if the device does not send
     /// them, instead of being shown as if they were up to date.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_silent_value() {
         let fake = Arc::new(Fake { on: Mutex::new(true), ..Default::default() });
         let device = Device::new("test", fake.clone());
@@ -1315,12 +1360,21 @@ mod test {
         task.abort();
         let _ = task.await;
         assert_eq!(get(&store, "copy"), Some(true));
-        let _sender = connect(&fake);
+        let sender = connect(&fake);
         let _task = sync(&store, &device).await;
         assert_eq!(get(&store, "copy"), None);
         assert_eq!(get(&store, "on"), Some(true));
 
         // Known again once it responds.
+        *fake.silent.lock().unwrap() = false;
+        store.refresh(&device).await.unwrap();
+        assert_eq!(get(&store, "copy"), Some(true));
+
+        // Same if changes have been missed.
+        *fake.silent.lock().unwrap() = true;
+        sender.unbounded_send(Ok(Change::Missed)).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(get(&store, "copy"), None);
         *fake.silent.lock().unwrap() = false;
         store.refresh(&device).await.unwrap();
         assert_eq!(get(&store, "copy"), Some(true));
@@ -1531,6 +1585,37 @@ mod test {
         assert!(matches!(result, Err(Error::NoResponse)));
     }
 
+    /// Same if the change succeeds, but the device has another value by now.
+    #[tokio::test(start_paused = true)]
+    async fn test_set_succeeds_via_old_connection() {
+        use tokio::time::sleep;
+
+        let old = Arc::new(Fake::default());
+        let old_device = Device::new("test", old.clone());
+        let store = store(&old_device).await;
+        let sender = connect(&old);
+        let task = sync(&store, &old_device).await;
+        *old.set_delay.lock().unwrap() = Duration::from_secs(5);
+
+        let set = store.set(&old_device, &id("on"), Value::Bool(true));
+        let reconnect = async {
+            sleep(Duration::from_secs(1)).await;
+            drop(sender);
+            assert!(task.await.unwrap().is_connection_lost());
+
+            // Still reading the values when setting succeeds.
+            let new = Arc::new(Fake::default());
+            *new.delay.lock().unwrap() = Duration::from_secs(3);
+            let device = Device::new("test", new.clone());
+            let _sender = connect(&new);
+            let _task = sync(&store, &device).await;
+            assert_eq!(get(&store, "on"), Some(false));
+        };
+
+        let (result, ()) = tokio::join!(set, reconnect);
+        result.unwrap();
+    }
+
     /// The store matches the device even if changing a setting is aborted.
     #[tokio::test(start_paused = true)]
     async fn test_set_aborted() {
@@ -1556,7 +1641,7 @@ mod test {
         assert_eq!(get(&store, "copy"), Some(true));
     }
 
-    /// The order is the one of the calls, however the futures are polled, and
+    /// The order is the one of the calls, also if the futures are not polled, and
     /// the value is pending right away.
     #[tokio::test(start_paused = true)]
     async fn test_order_of_calls() {
@@ -1585,14 +1670,31 @@ mod test {
         let (second, first) = tokio::join!(second, first);
         assert!(matches!((first, second), (Err(Error::Cancelled), Ok(()))));
 
+        // Discarded if dropped right away.
         let first = preview(true);
-        let second = store.set(&device, &id("write-only"), Value::Bool(true));
+        drop(store.set(&device, &id("write-only"), Value::Bool(true)));
         assert!(matches!(first.await, Err(Error::Cancelled)));
-
-        // Discarded without being polled.
-        drop(second);
+        tokio::time::sleep(Duration::from_secs(5)).await;
         assert_eq!(pending(id("write-only")), None);
         assert_eq!(*fake.sent.lock().unwrap(), [("preview", Value::Bool(false))]);
+
+        // A preview is applied after an earlier change, which does not have to
+        // be polled for that.
+        fake.sent.lock().unwrap().clear();
+        let set = store.set(&device, &id("write-only"), Value::Bool(true));
+        preview(false).await.unwrap();
+        set.await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), [("set", Value::Bool(true)), ("preview", Value::Bool(false))]);
+
+        // Same if it is one of a setting that changes along with it, but without
+        // waiting until everything has been read again.
+        store.set(&device, &id("on"), Value::Bool(true)).await.unwrap();
+        *fake.delay.lock().unwrap() = Duration::from_secs(10);
+        let start = tokio::time::Instant::now();
+        let set = store.set(&device, &id("on"), Value::Bool(true));
+        store.preview(&device, &id("curve"), Value::Bool(true)).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+        set.await.unwrap();
     }
 
     /// Only the latest value is set if the device is still busy. It is shown

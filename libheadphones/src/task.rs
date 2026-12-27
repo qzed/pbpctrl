@@ -19,6 +19,24 @@ pub async fn complete<T: Send + 'static>(
     join(tokio::spawn(task)).await?
 }
 
+/// Same as [`complete`], but starts right away instead of when polled. Gets a
+/// token that is cancelled when the future is dropped.
+pub fn start<T, F, S>(task: S) -> impl Future<Output = Result<T, Error>> + Send + use<T, F, S>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, Error>> + Send + 'static,
+    S: FnOnce(CancellationToken) -> F,
+{
+    let dropped = CancellationToken::new();
+    let guard = dropped.clone().drop_guard();
+    let task = tokio::spawn(task(dropped));
+
+    async move {
+        let _guard = guard;
+        join(task).await?
+    }
+}
+
 /// Same as [`complete`], for something that can be stopped. Gets a token that
 /// is cancelled when `stop` is, or when this is dropped.
 pub async fn complete_or_stop<T, F>(
