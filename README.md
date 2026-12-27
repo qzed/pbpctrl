@@ -65,16 +65,18 @@ $ hpctl describe anc-mode     # what a setting is and the values it takes
 Read and change settings:
 ```sh
 $ hpctl get anc-mode
-active
-$ hpctl set anc-mode aware
+anc
+$ hpctl set anc-mode transparency
 $ hpctl cycle anc-mode        # switch to the next mode, e.g. for key bindings
 $ hpctl eq                    # gains of the custom EQ
 $ hpctl eq -- -2 0 0 1 3      # set the gains, one for each band
 $ hpctl set eq-preset flat    # select a preset
 ```
-Values are named like the vendor names them, e.g. `aware` on the Pixel Buds and `transparency` on beyerdynamic devices.
+The noise control modes have the same names on all devices: `off`, `anc`, `transparency`, and, if supported, `adaptive`.
+Other values are named like the vendor names them.
 Settings only take the values offered by the vendor.
-Use `set --force` to send other values, at your own risk.
+Use `set --force` to send other values, or while a setting is not available, at your own risk.
+Some settings still cannot be changed then, e.g. the name of the AMIRON 300 needs both earbuds.
 
 What belongs together is a single setting, e.g. on beyerdynamic devices:
 ```sh
@@ -134,7 +136,7 @@ This requires the `tap-to-mute` setting to be enabled (`hpctl set tap-to-mute on
 
 ## Notes on Battery Information
 
-The Pixel Buds Pro support basic battery information via the AVCPR standard.
+The Pixel Buds Pro support basic battery information via the AVRCP standard.
 On Linux, support for this is still experimental in BlueZ and needs to be enabled manually by editing `/etc/bluetooth/main.conf` and setting
 ```
 [General]

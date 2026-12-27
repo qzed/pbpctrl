@@ -2,6 +2,8 @@ mod cli;
 mod output;
 
 use std::future::Future;
+use std::mem::MaybeUninit;
+use std::pin::pin;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -9,6 +11,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use futures::StreamExt;
 use serde_json::{json, Map, Value as Json};
+use tokio::signal::unix::SignalKind;
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -20,11 +23,14 @@ use headphones::{
 };
 
 use cli::{Args, Command, SourceCommand, TestCommand};
-use output::print_line;
+use output::{print_line, print_note};
 
 
 /// Time limit for connecting to a device.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Time limit for completing a task after the connection has been closed.
+const CLOSED_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Time limit for connecting again to restore a device.
 const RECOVER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -40,7 +46,7 @@ fn main() -> ExitCode {
         .unwrap_or_else(|| Targets::new().with_default(LevelFilter::INFO));
 
     tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr).log_internal_errors(false))
         .with(filter)
         .init();
 
@@ -53,7 +59,7 @@ fn main() -> ExitCode {
 
     // Fall back to stderr if we cannot write to stdout.
     if !json || print_line(output::error(&err)).is_err() {
-        eprintln!("Error: {err:#}");
+        print_note(format_args!("Error: {err:#}"));
     }
 
     ExitCode::FAILURE
@@ -61,21 +67,51 @@ fn main() -> ExitCode {
 
 async fn run(args: Args) -> Result<()> {
     let stop = CancellationToken::new();
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+    let interrupted = async {
+        tokio::select! {
+            () = signalled(SignalKind::interrupt()) => {},
+            () = signalled(SignalKind::terminate()) => {},
+            () = signalled(SignalKind::hangup()) => {},
+        }
         stop.cancel();
 
         // May take a moment, e.g. to restore the normal operation of the
-        // device.
-        eprintln!("Stopping, press Ctrl-C again to quit right away...");
-        let _ = tokio::signal::ctrl_c().await;
+        // device. The other signals may be sent twice when stopping this once,
+        // e.g. by timeout, so they do not quit right away.
+        print_note("Stopping, press Ctrl-C again to quit right away...");
+        signalled(SignalKind::interrupt()).await;
     };
 
     // Stop properly instead of being terminated. On macOS, the latter may
     // block the connection for all programs until the device disconnects.
     tokio::select! {
         res = command(args, stop.clone()) => res,
-        _ = ctrl_c => anyhow::bail!("interrupted"),
+        () = interrupted => anyhow::bail!("interrupted"),
+    }
+}
+
+/// Wait for a signal. Never completes if it is ignored, e.g. for SIGHUP as this
+/// has been started with nohup, or if that is not possible.
+async fn signalled(kind: SignalKind) {
+    if !is_ignored(kind) {
+        match tokio::signal::unix::signal(kind) {
+            Ok(mut signal) => if signal.recv().await.is_some() { return },
+            Err(err) => tracing::debug!(?kind, "failed to listen for a signal: {err}"),
+        }
+    }
+
+    std::future::pending().await
+}
+
+/// Whether this process has been set up to ignore a signal.
+fn is_ignored(kind: SignalKind) -> bool {
+    let mut action = MaybeUninit::<libc::sigaction>::zeroed();
+
+    // SAFETY: Only reads the current action, which has been initialized if this
+    // succeeds.
+    unsafe {
+        libc::sigaction(kind.as_raw_value(), std::ptr::null(), action.as_mut_ptr()) == 0
+            && action.assume_init().sa_sigaction == libc::SIG_IGN
     }
 }
 
@@ -137,18 +173,20 @@ async fn execute(ctx: &Ctx, recovery: &mut Option<ActionId>, command: Command) -
     let command = execute_on(ctx, &device, recovery, command);
 
     let task = async {
-        if is_action {
-            return command.await;
-        }
-
-        let result = unless_stopped(&ctx.stop, command).await;
-
-        // Settings are changed completely, even if interrupted.
-        let _ = tokio::time::timeout(STOP_TIMEOUT, device.shut_down()).await;
-        result
+        if is_action { command.await } else { unless_stopped(&ctx.stop, command).await }
     };
 
-    drive(&mut driver, task).await
+    drive(&mut driver, finish(&device, task)).await
+}
+
+/// Run a task using the device, and then wait until the device has completed
+/// what it is still doing, also if the task has failed or been interrupted:
+/// Settings are changed completely, and the normal operation of the device is
+/// restored after monitoring.
+async fn finish<T>(device: &Device, task: impl Future<Output = Result<T>>) -> Result<T> {
+    let result = task.await;
+    let _ = tokio::time::timeout(STOP_TIMEOUT, device.shut_down()).await;
+    result
 }
 
 /// Run a command on a connected device, see [`execute`].
@@ -188,24 +226,33 @@ struct Ctx {
     found: Found,
     json: bool,
 
-    /// Cancelled on Ctrl-C.
+    /// Cancelled on Ctrl-C, or if asked to stop otherwise, see [`signalled`].
     stop: CancellationToken,
 }
 
 /// Run a task using a device while keeping its connection running. Fails
-/// with [`Error::ConnectionLost`] if the connection is closed first.
+/// with [`Error::ConnectionLost`] if the connection is closed first, unless the
+/// task succeeds nevertheless, e.g. as the device restarts after renaming it.
+/// Can be called again, also after the connection has been closed.
 async fn drive<T>(driver: &mut Driver, task: impl Future<Output = Result<T>>) -> Result<T> {
-    tokio::select! {
-        res = driver => {
-            let err = match res {
-                Ok(()) => Error::ConnectionLost(None),
-                Err(err) if err.is_connection_lost() => err,
-                Err(err) => Error::connection_lost(err),
-            };
+    let mut task = pin!(task);
 
-            Err(err.into())
+    let err = tokio::select! {
+        res = &mut *driver => match res {
+            Ok(()) => Error::ConnectionLost(None),
+            Err(err) if err.is_connection_lost() => err,
+            Err(err) => Error::connection_lost(err),
         },
-        res = task => res,
+        res = &mut task => return res,
+    };
+
+    // It has completed, and must not be polled any more.
+    *driver = Box::pin(std::future::ready(Ok(())));
+
+    // It is told right away that the connection has been lost.
+    match tokio::time::timeout(CLOSED_TIMEOUT, task).await {
+        Ok(Ok(value)) => Ok(value),
+        _ => Err(err.into()),
     }
 }
 
@@ -257,7 +304,7 @@ async fn connect(ctx: &Ctx) -> Result<Connection> {
 /// not be reached for that before, e.g. as the connection has been lost during
 /// a test.
 async fn recover(ctx: &Ctx, action: &ActionId) {
-    eprintln!("The device could not be reached, reconnecting to restore it...");
+    print_note("The device could not be reached, reconnecting to restore it...");
 
     let task = async {
         let (device, mut driver) = tokio::time::timeout(RECOVER_TIMEOUT, ctx.found.reconnect()).await
@@ -268,8 +315,8 @@ async fn recover(ctx: &Ctx, action: &ActionId) {
     };
 
     match task.await {
-        Ok(_) => eprintln!("Restored the device."),
-        Err(err) => eprintln!("Failed to restore the device: {err:#}"),
+        Ok(_) => print_note("Restored the device."),
+        Err(err) => print_note(format_args!("Failed to restore the device: {err:#}")),
     }
 }
 
@@ -291,7 +338,7 @@ async fn cmd_devices(session: &rfcomm::Session, registry: &Registry, json: bool)
     }
 
     if found.is_empty() {
-        eprintln!("No supported devices paired.");
+        print_note("No supported devices paired.");
     }
 
     for f in &found {
@@ -710,10 +757,6 @@ async fn cmd_set(device: &Device, id: &str, value: &str, force: bool) -> Result<
 
     let value = property.kind.parse(value).map_err(|_| invalid())?;
 
-    if let Some(interruption) = property.interruption {
-        eprintln!("{}", output::interruption(interruption));
-    }
-
     let result = if force {
         device.set_unchecked(&id, value).await
     } else {
@@ -721,8 +764,18 @@ async fn cmd_set(device: &Device, id: &str, value: &str, force: bool) -> Result<
     };
 
     match result {
-        Err(Error::InvalidValue) => Err(invalid()),
-        result => Ok(result?),
+        Err(Error::InvalidValue) => return Err(invalid()),
+        result => result?,
+    }
+
+    print_interruption(&property);
+    Ok(())
+}
+
+/// Tell what happens after changing a setting, if there is anything.
+fn print_interruption(property: &PropertyInfo) {
+    if let Some(interruption) = property.interruption {
+        print_note(output::interruption(interruption));
     }
 }
 
@@ -749,11 +802,8 @@ async fn cmd_cycle(ctx: &Ctx, device: &Device, id: &str, reverse: bool) -> Resul
         _ => anyhow::bail!("{id} is no switch or choice, use \"set\" instead"),
     };
 
-    if let Some(interruption) = property.interruption {
-        eprintln!("{}", output::interruption(interruption));
-    }
-
     device.set(&id, next.clone()).await?;
+    print_interruption(&property);
 
     if ctx.json {
         print_line(json!({ id.to_string(): output::value(&property.kind, &next) }))
@@ -823,9 +873,9 @@ async fn cmd_eq(ctx: &Ctx, device: &Device, gains: &[f32], preview: bool) -> Res
     // On some devices, presets replace the custom EQ, and are what it shows.
     if let Some((preset, name, false)) = preset {
         if preset.affects.contains(&property.id) {
-            eprintln!("These are the gains of the preset {name}.");
+            print_note(format_args!("These are the gains of the preset {name}."));
         } else {
-            eprintln!("Note: the custom EQ only applies while {} is {}.", preset.id, known::choice::CUSTOM);
+            print_note(format_args!("Note: the custom EQ only applies while {} is {}.", preset.id, known::choice::CUSTOM));
         }
     }
 
@@ -847,7 +897,7 @@ async fn cmd_actions(ctx: &Ctx, device: &Device, all: bool) -> Result<()> {
     }
 
     if actions.is_empty() && monitors.is_empty() && cli_monitors(&description).next().is_none() {
-        eprintln!("The device has no actions or monitors.");
+        print_note("The device has no actions or monitors.");
         return Ok(());
     }
 
@@ -972,7 +1022,7 @@ async fn cmd_run(ctx: &Ctx, device: &Device, recovery: &mut Option<ActionId>, id
     let params = parse_params(&action.params, params)?;
 
     if action.duration.is_some() {
-        eprintln!("Running, press Ctrl-C to stop...");
+        print_note("Running, press Ctrl-C to stop...");
     }
 
     recovery.clone_from(&action.recovery);
@@ -1085,7 +1135,7 @@ async fn cmd_monitor_changes(ctx: &Ctx, watch: Watch) -> Result<()> {
     };
     anyhow::ensure!(!printed.values.is_empty() || printed.battery.is_some(), "the device reports no changes of these");
 
-    eprintln!("Waiting for changes, press Ctrl-C to stop...");
+    print_note("Waiting for changes, press Ctrl-C to stop...");
 
     tokio::select! {
         res = print_changes(ctx, &store, &mut printed) => res,
@@ -1104,7 +1154,7 @@ async fn sync(ctx: &Ctx, store: &Store, connection: Connection) -> Result<()> {
             Some(connection) => connection,
             None => {
                 let connection = ctx.found.reconnect().await?;
-                eprintln!("Reconnected.");
+                print_note("Reconnected.");
                 connection
             },
         };
@@ -1121,9 +1171,9 @@ fn print_unreachable(err: &anyhow::Error) {
     tracing::debug!("device not reachable: {err:#}");
 
     if is_connection_lost(err) {
-        eprintln!("Connection lost, reconnecting...");
+        print_note("Connection lost, reconnecting...");
     } else {
-        eprintln!("The device does not respond, reconnecting...");
+        print_note("The device does not respond, reconnecting...");
     }
 }
 
@@ -1238,7 +1288,7 @@ async fn cmd_monitor(ctx: &Ctx, id: &str, params: &[String]) -> Result<()> {
         };
 
         if reconnected {
-            eprintln!("Reconnected.");
+            print_note("Reconnected.");
         }
 
         let task = async {
@@ -1261,7 +1311,7 @@ async fn cmd_monitor(ctx: &Ctx, id: &str, params: &[String]) -> Result<()> {
             unclear = false;
 
             if !reconnected {
-                eprintln!("Monitoring, press Ctrl-C to stop...");
+                print_note("Monitoring, press Ctrl-C to stop...");
             }
 
             while let Some(record) = records.next().await {
@@ -1279,7 +1329,7 @@ async fn cmd_monitor(ctx: &Ctx, id: &str, params: &[String]) -> Result<()> {
             anyhow::Ok(())
         };
 
-        let result = drive(&mut driver, task).await;
+        let result = drive(&mut driver, finish(&device, task)).await;
 
         // Connected again, but not monitoring again.
         let is_restarting = unclear;
@@ -1321,4 +1371,150 @@ fn print_labelled_indented(lines: &[(String, String)], indent: &str) -> Result<(
     }
 
     Ok(())
+}
+
+
+#[cfg(test)]
+mod test {
+    use futures::future::BoxFuture;
+    use headphones::{DeviceOps, MonitorInfo, RecordStream};
+    use tokio::sync::{mpsc, oneshot};
+
+    use super::*;
+
+    /// Signals that are ignored on purpose, e.g. with nohup, do not stop this.
+    #[tokio::test]
+    async fn test_signalled() {
+        let (used, ignored) = (SignalKind::user_defined1(), SignalKind::user_defined2());
+
+        // SAFETY: Nothing else uses this signal, and ignoring it does not run
+        // any code.
+        unsafe { libc::signal(ignored.as_raw_value(), libc::SIG_IGN) };
+
+        let raise = async |kind: SignalKind| {
+            // SAFETY: The signal is either handled or ignored.
+            assert_eq!(unsafe { libc::raise(kind.as_raw_value()) }, 0);
+        };
+
+        // Starts waiting before the signal is raised.
+        tokio::join!(biased; signalled(used), raise(used));
+
+        tokio::select! {
+            biased;
+            () = signalled(ignored) => panic!("not ignored"),
+            () = async { raise(ignored).await; tokio::time::sleep(Duration::from_millis(100)).await } => {},
+        }
+    }
+
+    /// Device with a monitor that reports a record and then has to be ended by
+    /// a request, which the driver completes.
+    struct Monitored(mpsc::UnboundedSender<oneshot::Sender<()>>);
+
+    impl DeviceOps for Monitored {
+        fn vendor(&self) -> &dyn std::any::Any {
+            &()
+        }
+
+        fn describe(&self) -> BoxFuture<'_, Result<Description, Error>> {
+            Box::pin(async {
+                Ok(Description {
+                    vendor: "test".into(),
+                    model: Model::Known("test".into()),
+                    form_factor: None,
+                    properties: Vec::new(),
+                    actions: Vec::new(),
+                    monitors: vec![MonitorInfo {
+                        id: MonitorId::from_static("monitor"),
+                        info: Info::new("Monitor"),
+                        params: Vec::new(),
+                        fields: Vec::new(),
+                        recovery: None,
+                    }],
+                    details: Vec::new(),
+                    groups: Vec::new(),
+                })
+            })
+        }
+
+        fn get<'a>(&'a self, _: &'a PropertyInfo) -> BoxFuture<'a, Result<Value, Error>> {
+            unreachable!()
+        }
+
+        fn set<'a>(&'a self, _: &'a PropertyInfo, _: Value) -> BoxFuture<'a, Result<(), Error>> {
+            unreachable!()
+        }
+
+        fn monitor<'a>(
+            &'a self,
+            _: &'a MonitorInfo,
+            _: Record,
+            stop: CancellationToken,
+        ) -> BoxFuture<'a, Result<RecordStream, Error>> {
+            let requests = self.0.clone();
+
+            let end = async move {
+                stop.cancelled().await;
+
+                let (done, response) = oneshot::channel();
+                let _ = requests.send(done);
+                response.await.err().map(|_| Err(Error::ConnectionLost(None)))
+            };
+
+            let records = futures::stream::iter([Ok(Record::new())])
+                .chain(futures::stream::once(end).filter_map(std::future::ready));
+
+            Box::pin(async { Ok(records.boxed()) })
+        }
+    }
+
+    /// Monitors are ended before closing the connection, also if this fails for
+    /// another reason, e.g. as the output has been closed.
+    #[tokio::test(start_paused = true)]
+    async fn test_finish() {
+        let (requests, mut received) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+        let (ended, mut is_ended) = oneshot::channel();
+        let device = Device::new("test", Monitored(requests));
+
+        let mut driver: Driver = Box::pin(async move {
+            let _ = received.recv().await.unwrap().send(());
+            let _ = ended.send(());
+            std::future::pending().await
+        });
+
+        let task = async {
+            let id = MonitorId::from_static("monitor");
+            let mut records = device.monitor(&id, Record::new(), CancellationToken::new()).await?;
+
+            records.next().await.context("no record")??;
+            anyhow::bail!("output closed")
+        };
+
+        let result: Result<()> = drive(&mut driver, finish(&device, task)).await;
+        assert_eq!(result.unwrap_err().to_string(), "output closed");
+        assert!(is_ended.try_recv().is_ok());
+    }
+
+    /// The result of the task counts if the connection is closed while it is
+    /// running, but only if it succeeds.
+    #[tokio::test(start_paused = true)]
+    async fn test_drive_closed() {
+        let run = async |task: fn(bool) -> Result<()>| {
+            let (connection, closed) = tokio::sync::oneshot::channel::<()>();
+            let mut driver: Driver = Box::pin(async move {
+                drop(connection);
+                Ok(())
+            });
+            drive(&mut driver, async { task(closed.await.is_err()) }).await
+        };
+
+        run(|closed| closed.then_some(()).context("not closed")).await.unwrap();
+        assert!(is_connection_lost(&run(|_| anyhow::bail!("failed")).await.unwrap_err()));
+
+        // It may also wait for something else, and there may be another one.
+        let mut driver: Driver = Box::pin(async { Ok(()) });
+        for _ in 0..2 {
+            let task = std::future::pending::<Result<()>>();
+            assert!(is_connection_lost(&drive(&mut driver, task).await.unwrap_err()));
+        }
+    }
 }

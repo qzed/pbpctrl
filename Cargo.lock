@@ -682,6 +682,7 @@ dependencies = [
  "clap_complete",
  "futures",
  "headphones",
+ "libc",
  "rfcomm",
  "serde_json",
  "tokio",

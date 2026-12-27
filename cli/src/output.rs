@@ -18,6 +18,13 @@ pub fn print_line(line: impl std::fmt::Display) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Print a message about what is happening to stderr. Ignored if that is
+/// closed, e.g. together with the terminal, as the device may still need to be
+/// restored.
+pub fn print_note(note: impl std::fmt::Display) {
+    let _ = writeln!(std::io::stderr(), "{note}");
+}
+
 
 /// JSON form of a value: choices by their names, numbers as numbers, and
 /// records as objects.

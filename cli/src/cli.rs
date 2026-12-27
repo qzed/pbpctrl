@@ -17,8 +17,8 @@ pub struct Args {
 
     /// Print output and errors as JSON
     ///
-    /// Prints a single object, or one object per line for each change or
-    /// record when using "monitor". Errors are printed as object with an
+    /// Prints a single object, an array of objects for "devices", or one object
+    /// per line for each change or record when using "monitor". Errors are printed as object with an
     /// "error" field. Commands without output do not print anything if
     /// successful. All other messages are printed to stderr.
     #[arg(long, global = true)]
@@ -79,7 +79,9 @@ pub enum Command {
     /// Change a setting
     ///
     /// Only accepts values offered by the vendor, see "describe". Use --force
-    /// to send others, e.g. levels the vendor app does not offer.
+    /// to send others, e.g. levels the vendor app does not offer, or if the
+    /// setting is not available right now. Some are still refused then, e.g.
+    /// changing the name of the AMIRON 300 while one earbud is away.
     Set {
         /// ID of the setting, e.g. anc-mode
         id: String,
@@ -89,7 +91,7 @@ pub enum Command {
         #[arg(allow_hyphen_values = true)]
         value: String,
 
-        /// Send values the vendor does not offer, at your own risk
+        /// Send the value without checking it, at your own risk
         #[arg(long)]
         force: bool,
     },
