@@ -88,7 +88,10 @@ pub struct Session {
 impl Session {
     pub async fn new() -> Result<Self> {
         let session = bluer::Session::new().await.map_err(error)?;
-        let adapter = session.default_adapter().await.map_err(error)?;
+        let adapter = session.default_adapter().await.map_err(|err| match err.kind {
+            ErrorKind::NotFound => Error::PoweredOff,
+            _ => error(err),
+        })?;
 
         if !adapter.is_powered().await.map_err(error)? {
             return Err(Error::PoweredOff);
