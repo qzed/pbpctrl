@@ -7,6 +7,10 @@
 //! that, so that after connecting again, [`Store::sync`] only reports what
 //! has changed in the meantime.
 //!
+//! Devices do not report all changes, e.g. of settings changed via another
+//! connected app. [`Store::refresh`] reads the values this applies to again,
+//! e.g. when a user interface is opened.
+//!
 //! Each value can be watched on its own, e.g. by a part of a user
 //! interface, via [`Store::watch`]. A watch starts with the current value,
 //! so that nothing is missed between reading and watching.
@@ -18,7 +22,7 @@
 //! [`Store::watch_blocked`] watches it. Others are only of use under some
 //! condition, e.g. to hide a control otherwise, see [`Store::is_relevant`].
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use futures::{Stream, StreamExt};
 use tokio::sync::{broadcast, watch};
@@ -59,6 +63,10 @@ struct Slot {
 
     /// Why the property cannot be changed right now, if it is a setting.
     blocked: watch::Sender<Option<String>>,
+
+    /// Counts how often the value has been set or reported, to notice when a
+    /// value that is being read is outdated. Locked while updating the value.
+    version: Mutex<u64>,
 }
 
 impl Store {
@@ -67,7 +75,12 @@ impl Store {
     pub fn new(description: Arc<Description>) -> Self {
         let values = description.properties.iter()
             .filter(|p| p.access.read || p.access.notify)
-            .map(|p| Slot { info: p.clone(), value: watch::Sender::new(None), blocked: watch::Sender::new(None) })
+            .map(|p| Slot {
+                info: p.clone(),
+                value: watch::Sender::new(None),
+                blocked: watch::Sender::new(None),
+                version: Mutex::new(0),
+            })
             .collect();
 
         let inner = Inner {
@@ -116,7 +129,8 @@ impl Store {
     ///
     /// Properties that the device does not report changes of, see
     /// [`Access::notify`](crate::Access::notify), are only updated when
-    /// syncing starts and when they are set via [`Self::set`].
+    /// syncing starts, when they are set via [`Self::set`], and by
+    /// [`Self::refresh`].
     pub fn watch(&self, id: &PropertyId) -> Option<watch::Receiver<Option<Value>>> {
         Some(self.slot(id)?.value.subscribe())
     }
@@ -233,16 +247,7 @@ impl Store {
             None
         };
 
-        let readable: Vec<_> = self.inner.values.iter()
-            .filter(|s| s.info.access.read)
-            .map(|s| s.info.id.clone())
-            .collect();
-
-        self.read(device, &readable).await?;
-
-        if description.features.battery {
-            self.update_battery(device.battery().await?);
-        }
+        self.read_all(device).await?;
 
         self.inner.connected.send_replace(true);
         self.update_available();
@@ -262,6 +267,18 @@ impl Store {
         Ok(())
     }
 
+    /// Read the values again that the device does not report changes of, see
+    /// [`Access::notify`](crate::Access::notify), e.g. settings that may have
+    /// been changed via another connected app. All others are kept up to date
+    /// by [`Self::sync`].
+    ///
+    /// Reads many values, so only do this when they are of interest, e.g.
+    /// when a user interface is opened. Settings can be changed meanwhile.
+    pub async fn refresh(&self, device: &Device) -> Result<(), Error> {
+        let reports = self.inner.description.features.changes;
+        self.read(device, &self.readable(|p| !(reports && p.access.notify))).await
+    }
+
     /// Change a setting, see [`Device::set`], and update its value in the
     /// store, and the ones of properties that may change along with it, see
     /// [`PropertyInfo::affects`]. Fails with [`Error::Blocked`] without
@@ -274,11 +291,13 @@ impl Store {
         device.set(id, value.clone()).await?;
         self.update(id, Some(value));
 
-        let affected: Vec<_> = self.inner.description.property(id).into_iter()
-            .flat_map(|p| &p.affects)
-            .filter(|id| self.slot(id).is_some_and(|s| s.info.access.read))
-            .cloned()
-            .collect();
+        let affects = self.inner.description.property(id).map(|p| p.affects.as_slice()).unwrap_or_default();
+        let affected = self.readable(|p| affects.contains(&p.id));
+
+        // What is being read right now may be from before the change.
+        for slot in affected.iter().filter_map(|id| self.slot(id)) {
+            *slot.version.lock().unwrap() += 1;
+        }
 
         // The setting has been changed, so only log errors.
         if !affected.is_empty() && let Err(err) = self.read(device, &affected).await {
@@ -288,22 +307,47 @@ impl Store {
         Ok(())
     }
 
-    /// Read the given properties and update their values. Values that cannot
-    /// be read are not known. Fails if the connection is lost.
+    /// Read all values and the battery levels.
+    async fn read_all(&self, device: &Device) -> Result<(), Error> {
+        self.read(device, &self.readable(|_| true)).await?;
+
+        if self.inner.description.features.battery {
+            self.update_battery(device.battery().await?);
+        }
+
+        Ok(())
+    }
+
+    /// IDs of the matching properties that can be read.
+    fn readable(&self, filter: impl Fn(&PropertyInfo) -> bool) -> Vec<PropertyId> {
+        self.properties().filter(|p| p.access.read && filter(p)).map(|p| p.id.clone()).collect()
+    }
+
+    /// Read the given properties and update their values, except for those
+    /// that are set or reported in the meantime. Values that cannot be read
+    /// are not known. Fails if the connection is lost.
     async fn read(&self, device: &Device, ids: &[PropertyId]) -> Result<(), Error> {
+        let slots: Vec<_> = ids.iter()
+            .filter_map(|id| self.slot(id))
+            .map(|slot| (slot, *slot.version.lock().unwrap()))
+            .collect();
+
         let values = device.get_many(ids).await?;
 
-        for (id, value) in ids.iter().zip(values) {
+        for ((slot, before), value) in slots.into_iter().zip(values) {
             let value = match value {
                 Ok(value) => Some(value),
                 Err(err) if err.is_connection_lost() => return Err(err),
                 Err(err) => {
-                    tracing::debug!("failed to read {id}: {err}");
+                    tracing::debug!("failed to read {}: {err}", slot.info.id);
                     None
                 },
             };
 
-            self.update(id, value);
+            let version = slot.version.lock().unwrap();
+            if *version == before {
+                self.apply(slot, value);
+            }
         }
 
         Ok(())
@@ -313,11 +357,19 @@ impl Store {
         self.inner.values.iter().find(|s| s.info.id == *id)
     }
 
-    /// Update a value, and report it if it has changed.
+    /// Update a value that has been set or reported.
     fn update(&self, id: &PropertyId, value: Option<Value>) {
-        let Some(slot) = self.slot(id) else {
-            return;
-        };
+        if let Some(slot) = self.slot(id) {
+            let mut version = slot.version.lock().unwrap();
+            *version += 1;
+            self.apply(slot, value);
+        }
+    }
+
+    /// Update a value, and report it if it has changed. The version must be
+    /// locked.
+    fn apply(&self, slot: &Slot, value: Option<Value>) {
+        let id = &slot.info.id;
 
         let changed = slot.value.send_if_modified(|old| {
             let changed = *old != value;
@@ -407,7 +459,7 @@ impl std::fmt::Debug for Store {
 #[cfg(test)]
 mod test {
     use std::any::Any;
-    use std::sync::Mutex;
+    use std::time::Duration;
 
     use futures::channel::mpsc;
     use futures::future::BoxFuture;
@@ -431,6 +483,10 @@ mod test {
     #[derive(Default)]
     struct Fake {
         on: Mutex<bool>,
+
+        /// Time until values that have been read arrive.
+        delay: Mutex<Duration>,
+
         battery: Option<Battery>,
         changes: Mutex<Option<mpsc::UnboundedReceiver<Result<Change, Error>>>>,
     }
@@ -478,9 +534,14 @@ mod test {
 
         fn get<'a>(&'a self, property: &'a PropertyInfo) -> BoxFuture<'a, Result<Value, Error>> {
             Box::pin(async move {
+                let value = Value::Bool(*self.on.lock().unwrap());
+
+                let delay = *self.delay.lock().unwrap();
+                tokio::time::sleep(delay).await;
+
                 match property.id.as_str() {
                     "broken" => Err(Error::NoResponse),
-                    _ => Ok(Value::Bool(*self.on.lock().unwrap())),
+                    _ => Ok(value),
                 }
             })
         }
@@ -579,6 +640,51 @@ mod test {
         sender.unbounded_send(Err(Error::NoResponse)).unwrap();
         assert!(matches!(sync.await.unwrap(), Error::NoResponse));
         assert!(!store.is_connected());
+    }
+
+    #[tokio::test]
+    async fn test_refresh() {
+        let fake = Arc::new(Fake::default());
+        let device = Device::new("test", fake.clone());
+        let store = Store::for_device(&device).await.unwrap();
+
+        let mut connected = store.watch_connected();
+        let _sender = connect(&fake);
+        tokio::spawn({
+            let (store, device) = (store.clone(), device.clone());
+            async move { store.sync(&device).await }
+        });
+        connected.wait_for(|c| *c).await.unwrap();
+        assert_eq!(store.get(&id("copy")), Some(Value::Bool(false)));
+
+        // Only reads what the device does not report.
+        let mut changes = store.changes();
+        *fake.on.lock().unwrap() = true;
+        store.refresh(&device).await.unwrap();
+        assert_eq!(changes.next().await, Some(property("copy", Some(true))));
+        assert_eq!(store.get(&id("on")), Some(Value::Bool(false)));
+    }
+
+    /// Values read before a setting has been changed do not replace newer
+    /// ones.
+    #[tokio::test(start_paused = true)]
+    async fn test_refresh_outdated() {
+        let fake = Arc::new(Fake::default());
+        let device = Device::new("test", fake.clone());
+        let store = Store::for_device(&device).await.unwrap();
+
+        *fake.delay.lock().unwrap() = Duration::from_secs(2);
+
+        let set = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            *fake.delay.lock().unwrap() = Duration::ZERO;
+            store.set(&device, &id("on"), Value::Bool(true)).await.unwrap();
+            assert_eq!(store.get(&id("copy")), Some(Value::Bool(true)));
+        };
+
+        let (res, ()) = tokio::join!(store.refresh(&device), set);
+        res.unwrap();
+        assert_eq!(store.get(&id("copy")), Some(Value::Bool(true)));
     }
 
     /// Not connected any more if syncing is aborted.

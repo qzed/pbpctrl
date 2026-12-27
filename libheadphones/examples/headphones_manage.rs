@@ -4,12 +4,18 @@
 //! Usage:
 //!   cargo run -p headphones --example headphones_manage
 
+use std::time::Duration;
+
 use anyhow::Result;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 
 use headphones::manager::{ManagedDevice, State};
 use headphones::{Manager, Registry};
+
+
+/// Interval for reading values that devices do not report changes of.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
 
 fn main() -> Result<()> {
@@ -62,10 +68,11 @@ async fn print_device(device: ManagedDevice) {
     loop {
         let status = watch.borrow_and_update().clone();
         let name = status.name.unwrap_or_else(|| device.address().to_string());
-        println!("{name}: {:?}", status.state);
+        let state = status.state;
+        println!("{name}: {state:?}");
 
         let print_changes = async {
-            if let (State::Ready, Some(store)) = (status.state, status.store) {
+            if let (State::Ready, Some(store)) = (state, status.store) {
                 println!("{name}: {} values, {:?}", store.properties().count(), store.battery());
 
                 let mut changes = store.changes();
@@ -77,9 +84,21 @@ async fn print_device(device: ManagedDevice) {
             std::future::pending::<()>().await
         };
 
+        // Settings changed via another app may not be reported. A user
+        // interface would rather do this when it is opened.
+        let refresh = async {
+            loop {
+                tokio::time::sleep(REFRESH_INTERVAL).await;
+                if let Err(err) = device.refresh().await {
+                    println!("{name}: failed to refresh: {err}");
+                }
+            }
+        };
+
         tokio::select! {
             res = watch.changed() => if res.is_err() { return },
             () = print_changes => {},
+            () = refresh, if state == State::Ready => {},
         }
     }
 }

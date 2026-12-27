@@ -355,6 +355,19 @@ impl ManagedDevice {
         }
     }
 
+    /// Read the values again that the device does not report changes of, e.g.
+    /// when a user interface is opened, see [`Store::refresh`]. Fails with
+    /// [`Error::ConnectionLost`] if the device is not [`State::Ready`]. The
+    /// values are read when connecting in that case.
+    pub async fn refresh(&self) -> Result<(), Error> {
+        let status = self.status();
+
+        match (status.store, status.device) {
+            (Some(store), Some(device)) => store.refresh(&device).await,
+            _ => Err(Error::ConnectionLost(None)),
+        }
+    }
+
     /// Keep the values up to date until the connection is lost.
     async fn sync(&self, device: &Device) -> Error {
         let description = match device.describe().await {
@@ -919,6 +932,12 @@ mod test {
         assert!(*fake.0.value.lock().unwrap());
         assert_eq!(device.status().store.unwrap().get(&ON), Some(Value::Bool(true)));
 
+        // Changed by something else, which is not reported.
+        *fake.0.value.lock().unwrap() = false;
+        device.refresh().await.unwrap();
+        assert_eq!(device.status().store.unwrap().get(&ON), Some(Value::Bool(false)));
+        device.set(&ON, Value::Bool(true)).await.unwrap();
+
         // The connection is closed, but the values are kept.
         fake.event(rfcomm::Event::Disconnected(HEADPHONES));
         let status = wait(&device, State::Disconnected).await;
@@ -931,6 +950,7 @@ mod test {
 
         let err = device.set(&ON, Value::Bool(false)).await.unwrap_err();
         assert!(err.is_connection_lost());
+        assert!(device.refresh().await.unwrap_err().is_connection_lost());
 
         // Does not connect on its own, however long this takes.
         sleep(Duration::from_secs(3600)).await;
