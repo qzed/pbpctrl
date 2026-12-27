@@ -229,31 +229,6 @@ pub fn access(property: &PropertyInfo) -> String {
 }
 
 
-/// Stable name of the kind of an error, for scripts.
-pub fn error_kind(err: &Error) -> &'static str {
-    match err {
-        Error::Bluetooth(_) => "bluetooth",
-        Error::NotAccepted(_) => "not-accepted",
-        Error::NoBackend => "no-backend",
-        Error::Unsupported => "unsupported",
-        Error::UnknownProperty(_) => "unknown-property",
-        Error::ReadOnly(_) => "read-only",
-        Error::NotReadable(_) => "not-readable",
-        Error::Blocked { .. } => "blocked",
-        Error::UnknownAction(_) => "unknown-action",
-        Error::UnknownMonitor(_) => "unknown-monitor",
-        Error::InvalidParam(_) => "invalid-param",
-        Error::Cancelled => "cancelled",
-        Error::InvalidValue => "invalid-value",
-        Error::Unavailable => "unavailable",
-        Error::ConnectionLost(_) => "connection-lost",
-        Error::NoResponse => "no-response",
-        Error::Rejected(_) => "rejected",
-        Error::Backend(_) => "backend",
-        _ => "other",
-    }
-}
-
 /// What happens to the connection when changing a setting.
 pub fn interruption(interruption: Interruption) -> &'static str {
     match interruption {
@@ -337,7 +312,7 @@ fn values_or_excluded(description: &Description, id: &PropertyId, values: &[Valu
 pub fn error(err: &anyhow::Error) -> Json {
     let kind = err.chain()
         .find_map(|e| e.downcast_ref::<Error>())
-        .map(error_kind);
+        .map(|e| e.kind().name());
 
     match kind {
         Some(kind) => json!({ "error": format!("{err:#}"), "kind": kind }),
@@ -447,7 +422,7 @@ mod test {
 
     #[test]
     fn test_condition() {
-        use headphones::{Access, Description, Features, Info, Model};
+        use headphones::{Access, Description, Info, Model};
 
         let mode = PropertyInfo::new(
             PropertyId::from_static("anc-mode"),
@@ -459,7 +434,6 @@ mod test {
             vendor: "test".into(),
             model: Model::Known("test".into()),
             form_factor: None,
-            features: Features::default(),
             properties: vec![mode],
             actions: Vec::new(),
             monitors: Vec::new(),

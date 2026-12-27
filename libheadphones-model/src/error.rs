@@ -24,6 +24,9 @@ pub enum Error {
     /// Systems do not always tell why it failed, so this is not certain.
     NotAccepted(Source),
 
+    /// The device is not connected, or not ready to be used yet.
+    NotConnected,
+
     /// No backend supports the device.
     NoBackend,
 
@@ -106,6 +109,31 @@ impl Error {
         Self::Backend(Box::new(err))
     }
 
+    /// What went wrong, without any details.
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Bluetooth(_) => ErrorKind::Bluetooth,
+            Self::NotAccepted(_) => ErrorKind::NotAccepted,
+            Self::NotConnected => ErrorKind::NotConnected,
+            Self::NoBackend => ErrorKind::NoBackend,
+            Self::Unsupported => ErrorKind::Unsupported,
+            Self::UnknownProperty(_) => ErrorKind::UnknownProperty,
+            Self::ReadOnly(_) => ErrorKind::ReadOnly,
+            Self::NotReadable(_) => ErrorKind::NotReadable,
+            Self::Blocked { .. } => ErrorKind::Blocked,
+            Self::UnknownAction(_) => ErrorKind::UnknownAction,
+            Self::UnknownMonitor(_) => ErrorKind::UnknownMonitor,
+            Self::InvalidParam(_) => ErrorKind::InvalidParam,
+            Self::Cancelled => ErrorKind::Cancelled,
+            Self::InvalidValue => ErrorKind::InvalidValue,
+            Self::Unavailable => ErrorKind::Unavailable,
+            Self::ConnectionLost(_) => ErrorKind::ConnectionLost,
+            Self::NoResponse => ErrorKind::NoResponse,
+            Self::Rejected(_) => ErrorKind::Rejected,
+            Self::Backend(_) => ErrorKind::Backend,
+        }
+    }
+
     /// Whether the connection has been lost, after which the device needs to
     /// be connected again.
     pub fn is_connection_lost(&self) -> bool {
@@ -113,11 +141,73 @@ impl Error {
     }
 }
 
+
+/// What went wrong, see the variants of [`Error`] with the same names. Can be
+/// copied and compared, e.g. to choose a message to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    Bluetooth,
+    NotAccepted,
+    NotConnected,
+    NoBackend,
+    Unsupported,
+    UnknownProperty,
+    ReadOnly,
+    NotReadable,
+    Blocked,
+    UnknownAction,
+    UnknownMonitor,
+    InvalidParam,
+    Cancelled,
+    InvalidValue,
+    Unavailable,
+    ConnectionLost,
+    NoResponse,
+    Rejected,
+    Backend,
+}
+
+impl ErrorKind {
+    /// Stable name, e.g. `connection-lost`, for use by scripts.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Bluetooth => "bluetooth",
+            Self::NotAccepted => "not-accepted",
+            Self::NotConnected => "not-connected",
+            Self::NoBackend => "no-backend",
+            Self::Unsupported => "unsupported",
+            Self::UnknownProperty => "unknown-property",
+            Self::ReadOnly => "read-only",
+            Self::NotReadable => "not-readable",
+            Self::Blocked => "blocked",
+            Self::UnknownAction => "unknown-action",
+            Self::UnknownMonitor => "unknown-monitor",
+            Self::InvalidParam => "invalid-param",
+            Self::Cancelled => "cancelled",
+            Self::InvalidValue => "invalid-value",
+            Self::Unavailable => "unavailable",
+            Self::ConnectionLost => "connection-lost",
+            Self::NoResponse => "no-response",
+            Self::Rejected => "rejected",
+            Self::Backend => "backend",
+        }
+    }
+}
+
+impl fmt::Display for ErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.name())
+    }
+}
+
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Bluetooth(err) => write!(f, "{err}"),
             Self::NotAccepted(err) => write!(f, "{err}, it may be in use by another app"),
+            Self::NotConnected => write!(f, "the device is not connected"),
             Self::NoBackend => write!(f, "the device is not supported"),
             Self::Unsupported => write!(f, "not supported by the device"),
             Self::UnknownProperty(id) => write!(f, "the device has no setting or state '{id}'"),
@@ -149,5 +239,18 @@ impl std::error::Error for Error {
             Self::ConnectionLost(Some(err)) => Some(err.as_ref()),
             _ => None,
         }
+    }
+}
+
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_kind() {
+        let err = Error::Blocked { id: PropertyId::from_static("custom-eq"), reason: "Needs both earbuds.".into() };
+        assert_eq!(err.kind(), ErrorKind::Blocked);
+        assert_eq!(Error::ConnectionLost(None).kind().to_string(), "connection-lost");
     }
 }

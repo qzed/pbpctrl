@@ -33,7 +33,8 @@ pub struct PropertyInfo {
     pub interruption: Option<Interruption>,
 
     /// What is required to change a setting, e.g. for a level that is only
-    /// applied in one mode, or a curve that is stored on both buds. It can always be changed if `None`.
+    /// applied in one mode, or a curve that is stored on both buds. It can always
+    /// be changed if `None`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub writable_when: Option<Requirement>,
 
@@ -88,6 +89,26 @@ impl PropertyInfo {
             Some(true) | None => None,
         }
     }
+}
+
+
+/// Current state of a property of a device.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PropertyState {
+    /// Last known value. `None` if it is not known or not available, e.g.
+    /// while a bud is in the case.
+    pub value: Option<Value>,
+
+    /// Why the setting cannot be changed right now, e.g. to disable its
+    /// control and show the reason, see [`PropertyInfo::writable_when`].
+    /// `None` if it can be changed, or if that depends on something that is
+    /// not known.
+    pub blocked: Option<String>,
+
+    /// Whether the property is of any use right now, e.g. to hide its control
+    /// otherwise, see [`Info::relevant_when`].
+    pub relevant: bool,
 }
 
 

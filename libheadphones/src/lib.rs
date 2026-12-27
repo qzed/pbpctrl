@@ -28,5 +28,5 @@ pub use backend::{Backend, ChangeStream, Connection, DeviceOps, Driver, RecordSt
 pub use device::Device;
 pub use manager::Manager;
 pub use registry::{Found, Registry};
-pub use store::Store;
+pub use store::{Snapshot, Store};
 pub use tokio_util::sync::CancellationToken;

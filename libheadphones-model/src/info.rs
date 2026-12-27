@@ -30,6 +30,12 @@ pub struct Info {
     /// [`Description::groups`](crate::Description::groups).
     pub group: Option<GroupId>,
 
+    /// Heading within the group, e.g. `Volume` for some of many voice prompts.
+    /// Items with the same heading follow each other. Not needed to tell items
+    /// apart, so frontends may leave it out.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub heading: Option<String>,
+
     /// Part of the device this is about, if there are separate items for
     /// different parts, e.g. the action of a gesture on the left bud. These
     /// have the same label and group, so that frontends can show them next to
@@ -58,6 +64,7 @@ impl Info {
             label: label.into(),
             description: None,
             group: None,
+            heading: None,
             part: None,
             prominence: Prominence::default(),
             relevant_when: None,
@@ -70,6 +77,10 @@ impl Info {
 
     pub fn group(self, group: GroupId) -> Self {
         Self { group: Some(group), ..self }
+    }
+
+    pub fn heading(self, heading: impl Into<String>) -> Self {
+        Self { heading: Some(heading.into()), ..self }
     }
 
     pub fn part(self, part: Part) -> Self {

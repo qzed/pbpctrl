@@ -22,7 +22,9 @@ pub mod property {
     /// [`CUSTOM_EQ`], which only applies while it is selected.
     pub const EQ_PRESET: PropertyId = PropertyId::from_static("eq-preset");
 
-    /// Custom EQ, as gains. Changing it selects it as [`EQ_PRESET`].
+    /// Custom EQ, as gains. Changing it selects it as [`EQ_PRESET`]. Some
+    /// devices keep it while another preset is selected, others only have one
+    /// set of gains, which presets replace.
     pub const CUSTOM_EQ: PropertyId = PropertyId::from_static("custom-eq");
 
     /// All well-known properties.

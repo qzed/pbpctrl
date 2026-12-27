@@ -11,8 +11,8 @@ use anyhow::Result;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 
-use headphones::manager::{ManagedDevice, State};
-use headphones::{Manager, Registry};
+use headphones::manager::{ManagedDevice, State, Status};
+use headphones::{Error, Manager, Registry};
 
 
 /// Interval for reading the values again, as devices do not report all changes.
@@ -78,45 +78,66 @@ fn name(device: &ManagedDevice) -> String {
 }
 
 async fn print_device(device: ManagedDevice) {
-    let mut watch = device.watch();
+    let print = async {
+        let mut watch = device.watch();
+        let mut last: Option<Status> = None;
 
-    loop {
-        let status = watch.borrow_and_update().clone();
-        let name = name(&device);
-        let state = status.state;
-        println!("{name}: {state:?}");
-        if let Some(err) = &status.error {
-            println!("{name}: failed to connect: {err}");
-        }
+        loop {
+            let status = watch.borrow_and_update().clone();
+            print_status(&name(&device), &status, last.as_ref());
+            last = Some(status);
 
-        let print_changes = async {
-            if let (State::Ready, Some(store)) = (state, status.store) {
-                println!("{name}: {} values, {:?}", store.properties().count(), store.battery());
-
-                let mut changes = store.changes();
-                while let Some(change) = changes.next().await {
-                    println!("{name}: {change:?}");
-                }
+            if watch.changed().await.is_err() {
+                return;
             }
-
-            std::future::pending::<()>().await
-        };
-
-        // Settings changed via another app may not be reported. A user
-        // interface would rather do this when it is opened.
-        let refresh = async {
-            loop {
-                tokio::time::sleep(REFRESH_INTERVAL).await;
-                if let Err(err) = device.refresh().await {
-                    println!("{name}: failed to refresh: {err}");
-                }
-            }
-        };
-
-        tokio::select! {
-            res = watch.changed() => if res.is_err() { return },
-            () = print_changes => {},
-            () = refresh, if state == State::Ready => {},
         }
+    };
+
+    // Settings changed via another app may not be reported. A user interface
+    // would rather do this when it is opened.
+    let refresh = async {
+        loop {
+            tokio::time::sleep(REFRESH_INTERVAL).await;
+            match device.refresh().await {
+                Ok(()) | Err(Error::NotConnected) => {},
+                Err(err) => println!("{}: failed to refresh: {err}", name(&device)),
+            }
+        }
+    };
+
+    tokio::join!(print, refresh);
+}
+
+/// Print what has changed since the last status.
+fn print_status(name: &str, status: &Status, last: Option<&Status>) {
+    let describe = |state: &State| match state {
+        State::Disconnected => "disconnected".to_string(),
+        State::Connecting { error: None } => "connecting".into(),
+        State::Connecting { error: Some(err) } => format!("failed to connect: {err}"),
+        State::Ready => "ready".into(),
+    };
+
+    let state = describe(&status.state);
+    if last.is_none_or(|last| describe(&last.state) != state) {
+        println!("{name}: {state}");
+    }
+
+    let Some(snapshot) = &status.snapshot else { return };
+    let last = last.and_then(|last| last.snapshot.as_ref());
+
+    for (property, state) in snapshot.properties() {
+        let old = last.and_then(|last| last.property(&property.id));
+
+        if old.map(|old| &old.value).unwrap_or(&None) != &state.value {
+            let value = state.value.as_ref().map(|v| property.format(v)).unwrap_or("unavailable".into());
+            println!("{name}: {}: {value}", property.id);
+        }
+        if old.map(|old| &old.blocked).unwrap_or(&None) != &state.blocked {
+            println!("{name}: {}: blocked: {}", property.id, state.blocked.as_deref().unwrap_or("no"));
+        }
+    }
+
+    if let Some(battery) = snapshot.battery() && last.and_then(|last| last.battery()) != Some(battery) {
+        println!("{name}: {battery:?}");
     }
 }

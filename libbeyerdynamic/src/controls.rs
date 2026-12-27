@@ -397,6 +397,25 @@ impl VoicePrompts {
         Some(label)
     }
 
+    /// Heading for showing a voice prompt type together with related ones, if
+    /// the given model has many of them.
+    pub fn heading(model: Model, ty: u8) -> Option<&'static str> {
+        if model != Model::Amiron300 {
+            return None;
+        }
+
+        let heading = match Self::name(model, ty)? {
+            "power-off" | "power-on" | "battery-low" => "Power",
+            "anc-on" | "transparency" | "anc-off" => "Noise control",
+            "pairing" | "connected" => "Connection",
+            "volume-max" | "volume-min" => "Volume",
+            "single-tap" | "double-tap" | "triple-tap" => "Touches",
+            _ => return None,
+        };
+
+        Some(heading)
+    }
+
     /// Types the app offers on the given model.
     pub fn offered(model: Model) -> &'static [u8] {
         match model {

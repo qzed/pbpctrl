@@ -120,25 +120,62 @@ impl Device {
     /// [`Error::InvalidValue`] otherwise, and with [`Error::ReadOnly`] for
     /// states.
     ///
-    /// Does not check [`PropertyInfo::writable_when`], which would take
-    /// reading the current values. The device rejects the change instead, or
-    /// does not apply it. [`Store::set`](crate::Store::set) checks it against
-    /// the values it holds.
+    /// Fails with [`Error::Blocked`] if the setting cannot be changed right
+    /// now, see [`PropertyInfo::writable_when`]. If that depends on something,
+    /// this reads it first. [`Store::set`](crate::Store::set) uses the values
+    /// it holds instead.
     pub async fn set(&self, id: &PropertyId, value: Value) -> Result<(), Error> {
         let description = self.describe().await?;
-        let property = writable(&description, id)?;
+        let property = accepting(&description, id, &value)?;
 
-        if !property.kind.accepts(&value) {
-            return Err(Error::InvalidValue);
+        if let Some(reason) = self.blocked(property).await? {
+            return Err(Error::Blocked { id: id.clone(), reason });
         }
 
         self.inner.ops.set(property, value).await
     }
 
+    /// Same as [`Self::set`], without checking whether the setting can be
+    /// changed right now.
+    pub(crate) async fn set_unblocked(&self, id: &PropertyId, value: Value) -> Result<(), Error> {
+        let description = self.describe().await?;
+        let property = accepting(&description, id, &value)?;
+        self.inner.ops.set(property, value).await
+    }
+
+    /// Why a setting cannot be changed right now, given the current state of
+    /// the device. `None` if it can be, or if that cannot be told.
+    async fn blocked(&self, property: &PropertyInfo) -> Result<Option<String>, Error> {
+        let Some(required) = &property.writable_when else {
+            return Ok(None);
+        };
+
+        // Leave it to the device if something cannot be read.
+        fn known<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
+            match result {
+                Ok(value) => Ok(Some(value)),
+                Err(err) if err.is_connection_lost() => Err(err),
+                Err(_) => Ok(None),
+            }
+        }
+
+        let ids: Vec<_> = required.condition.properties().into_iter().cloned().collect();
+        let values = self.get_many(&ids).await?.into_iter()
+            .map(known)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let battery = if required.condition.depends_on_battery() {
+            known(self.battery().await)?
+        } else {
+            None
+        };
+
+        let current = |id: &PropertyId| values[ids.iter().position(|i| i == id)?].clone();
+        Ok(property.blocked_by(&current, battery.as_ref()).map(Into::into))
+    }
+
     /// Current battery levels. Fails with [`Error::Unsupported`] if the
-    /// device does not report them, see [`Features::battery`].
-    ///
-    /// [`Features::battery`]: crate::Features::battery
+    /// device does not report them.
     pub async fn battery(&self) -> Result<Battery, Error> {
         self.inner.ops.battery().await
     }
@@ -157,19 +194,17 @@ impl Device {
     /// Apply a value without storing it, e.g. gains of the custom EQ while the
     /// user moves a slider. Fails with [`Error::Unsupported`] if the property
     /// does not support this, see [`Access::preview`](crate::Access::preview).
-    /// Otherwise, works as [`Device::set`].
+    /// Otherwise, works as [`Device::set`], but does not check whether the
+    /// setting can be changed right now.
     ///
     /// The value may be lost when changing other settings, so store it with
     /// [`Device::set`] in the end.
     pub async fn preview(&self, id: &PropertyId, value: Value) -> Result<(), Error> {
         let description = self.describe().await?;
-        let property = writable(&description, id)?;
+        let property = accepting(&description, id, &value)?;
 
         if !property.access.preview {
             return Err(Error::Unsupported);
-        }
-        if !property.kind.accepts(&value) {
-            return Err(Error::InvalidValue);
         }
 
         self.inner.ops.preview(property, value).await
@@ -178,7 +213,8 @@ impl Device {
     /// Changes reported by the device, e.g. of properties with
     /// [`Access::notify`](crate::Access::notify) and battery levels. Ends
     /// with an error when the device stops reporting, usually
-    /// [`Error::ConnectionLost`]. Each call creates a separate stream.
+    /// [`Error::ConnectionLost`]. Each call creates a separate stream. Fails
+    /// with [`Error::Unsupported`] if the device does not report any changes.
     pub async fn changes(&self) -> Result<ChangeStream, Error> {
         let description = self.describe().await?;
         self.inner.ops.changes(description).await
@@ -186,7 +222,8 @@ impl Device {
 
     /// Change a setting to a value that is not necessarily offered by the
     /// vendor, e.g. a level the app does not offer. The value must still
-    /// have the right type, and the vendor crate may still reject it. States
+    /// have the right type, and the vendor crate may still reject it. Also
+    /// does not check whether the setting can be changed right now. States
     /// cannot be changed this way either.
     pub async fn set_unchecked(&self, id: &PropertyId, value: Value) -> Result<(), Error> {
         let description = self.describe().await?;
@@ -244,6 +281,17 @@ fn writable<'a>(description: &'a Description, id: &PropertyId) -> Result<&'a Pro
     }
 }
 
+/// The property with the given ID, if it can be changed to the given value.
+fn accepting<'a>(description: &'a Description, id: &PropertyId, value: &Value) -> Result<&'a PropertyInfo, Error> {
+    let property = writable(description, id)?;
+
+    if property.kind.accepts(value) {
+        Ok(property)
+    } else {
+        Err(Error::InvalidValue)
+    }
+}
+
 impl std::fmt::Debug for Device {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Device")
@@ -257,6 +305,7 @@ impl std::fmt::Debug for Device {
 mod test {
     use futures::future::BoxFuture;
 
+    use crate::condition::{Condition, Requirement};
     use crate::info::Info;
     use crate::property::Access;
     use crate::value::ValueKind;
@@ -283,15 +332,26 @@ mod test {
                 PropertyInfo::new(PropertyId::from_static(id), Info::new(id), ValueKind::Switch, access)
             };
 
+            // Can only be changed while the other property has the given value.
+            let requires = |id, other, value| PropertyInfo {
+                writable_when: Some(Requirement {
+                    condition: Condition::is(PropertyId::from_static(other), Value::Bool(value)),
+                    reason: "Not right now.".into(),
+                }),
+                ..property(id, Access::SETTING.preview(true))
+            };
+
             let description = Description {
                 vendor: "test".into(),
                 model: Model::Known("test".into()),
                 form_factor: None,
-                features: Default::default(),
                 properties: vec![
                     property("on", Access::SETTING),
                     property("broken", Access::SETTING),
                     property("reported", Access { read: false, ..Access::STATE.notify(true) }),
+                    requires("while-on", "on", true),
+                    requires("while-off", "on", false),
+                    requires("unclear", "broken", false),
                 ],
                 actions: Vec::new(),
                 monitors: Vec::new(),
@@ -314,6 +374,10 @@ mod test {
         fn set<'a>(&'a self, _property: &'a PropertyInfo, _value: Value) -> BoxFuture<'a, Result<(), Error>> {
             Box::pin(async { Ok(()) })
         }
+
+        fn preview<'a>(&'a self, _property: &'a PropertyInfo, _value: Value) -> BoxFuture<'a, Result<(), Error>> {
+            Box::pin(async { Ok(()) })
+        }
     }
 
     #[tokio::test]
@@ -334,5 +398,23 @@ mod test {
         assert!(matches!(device.get(&ids[0]).await, Err(Error::NotReadable(_))));
         assert!(matches!(device.set(&ids[0], Value::Bool(true)).await, Err(Error::ReadOnly(_))));
         assert!(matches!(device.preview(&ids[1], Value::Bool(true)).await, Err(Error::Unsupported)));
+    }
+
+    /// Settings that cannot be changed right now are refused.
+    #[tokio::test]
+    async fn test_blocked() {
+        let device = Device::new("test", Fake);
+        let on = || Value::Bool(true);
+
+        device.set(&PropertyId::from_static("while-on"), on()).await.unwrap();
+
+        let id = PropertyId::from_static("while-off");
+        let err = device.set(&id, on()).await.unwrap_err();
+        assert!(matches!(err, Error::Blocked { id: i, reason } if i == id && reason == "Not right now."));
+        device.set_unchecked(&id, on()).await.unwrap();
+        device.preview(&id, on()).await.unwrap();
+
+        // Left to the device if this cannot be told.
+        device.set(&PropertyId::from_static("unclear"), on()).await.unwrap();
     }
 }

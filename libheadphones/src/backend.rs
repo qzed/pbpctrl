@@ -91,8 +91,8 @@ pub trait DeviceOps: Send + Sync {
     /// does not have the right type or cannot be sent to the device.
     fn set<'a>(&'a self, property: &'a PropertyInfo, value: Value) -> BoxFuture<'a, Result<(), Error>>;
 
-    /// Battery levels, see [`Device::battery`]. Must be implemented if the
-    /// description lists this feature.
+    /// Battery levels, see [`Device::battery`]. Not implemented for devices
+    /// without any.
     fn battery(&self) -> BoxFuture<'_, Result<Battery, Error>> {
         Box::pin(async { Err(Error::Unsupported) })
     }
@@ -113,7 +113,8 @@ pub trait DeviceOps: Send + Sync {
     /// Changes reported by the device, see [`Device::changes`]. Property
     /// changes are reported for the properties of the description, with
     /// values of their kind. Ends with an error when the device stops
-    /// reporting.
+    /// reporting. Must be implemented if the description has properties with
+    /// [`Access::notify`](crate::Access::notify).
     fn changes(&self, _description: Arc<Description>) -> BoxFuture<'_, Result<ChangeStream, Error>> {
         Box::pin(async { Err(Error::Unsupported) })
     }

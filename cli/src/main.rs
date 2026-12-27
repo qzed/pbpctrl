@@ -15,8 +15,8 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 use headphones::{
     known, ActionId, Battery, CancellationToken, Connection, Description, Device, Driver, Error, FieldInfo,
-    Found, GroupId, Info, Model, MonitorId, Prominence, PropertyId, PropertyInfo, Record, Registry, Store, Value,
-    ValueKind,
+    Found, GroupId, Info, Model, MonitorId, Prominence, PropertyId, PropertyInfo, Record, Registry, Snapshot, Store,
+    Value, ValueKind,
 };
 
 use cli::{Args, Command, SourceCommand, TestCommand};
@@ -388,7 +388,7 @@ async fn cmd_properties(ctx: &Ctx, device: &Device, kind: Kind, group: Option<St
     let requires_battery = !ctx.json && properties.iter()
         .any(|p| p.writable_when.as_ref().is_some_and(|r| r.condition.depends_on_battery()));
 
-    let battery = if description.features.battery && (show_battery || requires_battery) {
+    let battery = if show_battery || requires_battery {
         if_known(device.battery().await)?
     } else {
         None
@@ -671,33 +671,6 @@ fn if_known<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
     }
 }
 
-/// Refuse to change a setting that cannot be changed right now, e.g. a level
-/// that only applies in another mode.
-async fn check_writable(device: &Device, property: &PropertyInfo) -> Result<()> {
-    let Some(required) = &property.writable_when else {
-        return Ok(());
-    };
-
-    // If something cannot be read, leave it to the device.
-    let ids: Vec<_> = required.condition.properties().into_iter().cloned().collect();
-    let values = device.get_many(&ids).await?.into_iter()
-        .map(if_known)
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let battery = if required.condition.depends_on_battery() {
-        if_known(device.battery().await)?
-    } else {
-        None
-    };
-
-    let current = |id: &PropertyId| ids.iter().zip(&values).find(|(i, _)| *i == id).and_then(|(_, v)| v.clone());
-
-    match property.blocked_by(&current, battery.as_ref()) {
-        Some(reason) => Err(Error::Blocked { id: property.id.clone(), reason: reason.into() }.into()),
-        None => Ok(()),
-    }
-}
-
 async fn cmd_set(device: &Device, id: &str, value: &str, force: bool) -> Result<()> {
     let id: PropertyId = id.parse()?;
     let property = device.property(&id).await?;
@@ -707,10 +680,6 @@ async fn cmd_set(device: &Device, id: &str, value: &str, force: bool) -> Result<
     );
 
     let value = property.kind.parse(value).map_err(|_| invalid())?;
-
-    if !force {
-        check_writable(device, &property).await?;
-    }
 
     if let Some(interruption) = property.interruption {
         eprintln!("{}", output::interruption(interruption));
@@ -751,8 +720,6 @@ async fn cmd_cycle(ctx: &Ctx, device: &Device, id: &str, reverse: bool) -> Resul
         _ => anyhow::bail!("{id} is no switch or choice, use \"set\" instead"),
     };
 
-    check_writable(device, &property).await?;
-
     if let Some(interruption) = property.interruption {
         eprintln!("{}", output::interruption(interruption));
     }
@@ -786,7 +753,6 @@ async fn cmd_eq(ctx: &Ctx, device: &Device, gains: &[f32], preview: bool) -> Res
             anyhow::ensure!(property.access.preview, "the device cannot apply gains without storing them");
             device.preview(&property.id, value).await?;
         } else {
-            check_writable(device, property).await?;
             device.set(&property.id, value).await?;
         }
 
@@ -911,7 +877,11 @@ const CLI_MONITORS: [CliMonitor; 3] = [
 
 /// The monitors of hpctl itself, if the device reports changes.
 fn cli_monitors(description: &Description) -> impl Iterator<Item = &'static CliMonitor> {
-    CLI_MONITORS.iter().filter(|_| description.features.changes)
+    CLI_MONITORS.iter().filter(|_| reports_changes(description))
+}
+
+fn reports_changes(description: &Description) -> bool {
+    description.properties.iter().any(|p| p.access.notify)
 }
 
 /// Describe a monitor of hpctl itself.
@@ -954,7 +924,7 @@ fn parse_params(params: &[FieldInfo], args: &[String]) -> Result<Record> {
             "invalid value '{value}' for {id}, expected {}", output::offered(&param.kind),
         ))?;
 
-        record.push(param.id.clone(), value);
+        record.set(param.id.clone(), value);
     }
 
     Ok(record)
@@ -1063,8 +1033,8 @@ impl Watch {
 
     /// Whether to watch the battery levels, which are part of the status if
     /// not asking for a group.
-    fn battery(&self, description: &Description) -> bool {
-        self.kind != Some(Kind::Settings) && self.group.is_none() && description.features.battery
+    fn battery(&self) -> bool {
+        self.kind != Some(Kind::Settings) && self.group.is_none()
     }
 }
 
@@ -1072,18 +1042,17 @@ impl Watch {
 /// changes, reconnecting when the connection is lost.
 async fn cmd_monitor_changes(ctx: &Ctx, watch: Watch) -> Result<()> {
     let (device, mut driver) = connect(&ctx.found).await?;
-    let store = drive(&mut driver, async { Ok(Store::for_device(&device).await?) }).await?;
-
-    let description = store.description().clone();
-    anyhow::ensure!(description.features.changes, "the device does not report changes");
+    let description = drive(&mut driver, async { Ok(device.describe().await?) }).await?;
+    anyhow::ensure!(reports_changes(&description), "the device does not report changes");
+    let store = Store::new(description.clone());
 
     let group = parse_group(&description, watch.group.as_deref())?;
     let mut printed = Printed {
-        values: store.properties()
+        values: description.properties.iter()
             .filter(|p| watch.includes(p, &group))
             .map(|p| (p.clone(), None))
             .collect(),
-        battery: watch.battery(&description).then_some(None),
+        battery: watch.battery().then_some(None),
         first: true,
     };
     anyhow::ensure!(!printed.values.is_empty() || printed.battery.is_some(), "the device reports no changes of these");
@@ -1124,19 +1093,16 @@ async fn sync(ctx: &Ctx, store: &Store, connection: Connection) -> Result<()> {
 
 /// Print the values of the store once connected, and then their changes.
 async fn print_changes(ctx: &Ctx, store: &Store, printed: &mut Printed) -> Result<()> {
-    let mut changes = store.changes();
-    let mut connected = store.watch_connected();
+    let mut watch = store.watch();
 
     loop {
         // Values read while connecting are printed once all are known.
-        if *connected.borrow_and_update() {
-            printed.update(ctx, store)?;
+        let snapshot = watch.borrow_and_update().clone();
+        if snapshot.is_connected() {
+            printed.update(ctx, &snapshot)?;
         }
 
-        tokio::select! {
-            _ = changes.next() => {},
-            res = connected.changed() => res?,
-        }
+        watch.changed().await?;
     }
 }
 
@@ -1152,13 +1118,13 @@ struct Printed {
 }
 
 impl Printed {
-    /// Print what has changed in the store.
-    fn update(&mut self, ctx: &Ctx, store: &Store) -> Result<()> {
+    /// Print what has changed.
+    fn update(&mut self, ctx: &Ctx, snapshot: &Snapshot) -> Result<()> {
         let first = std::mem::replace(&mut self.first, false);
 
         let battery = match &mut self.battery {
-            Some(old) if *old != store.battery() || first => {
-                *old = store.battery();
+            Some(old) if old.as_ref() != snapshot.battery() || first => {
+                *old = snapshot.battery().cloned();
                 old.clone()
             },
             _ => None,
@@ -1166,7 +1132,7 @@ impl Printed {
 
         let mut changed = Vec::new();
         for (property, old) in &mut self.values {
-            let value = store.get(&property.id);
+            let value = snapshot.value(&property.id).cloned();
             if *old != value || first {
                 old.clone_from(&value);
                 changed.push((&*property, value));

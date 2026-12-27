@@ -6,7 +6,7 @@
 
 use headphones_model as generic;
 use headphones_model::{
-    Access, ActionInfo, Change, Choice, ChoiceName, Condition, Description, EqBandInfo, Features, FieldId,
+    Access, ActionInfo, Change, Choice, ChoiceName, Condition, Description, EqBandInfo, FieldId,
     FieldInfo, FormFactor, GroupId, GroupInfo, Info, MonitorInfo, Part, Prominence, PropertyId, PropertyInfo,
     Record, Requirement, Unit, Value, ValueKind, known,
 };
@@ -58,7 +58,6 @@ impl Service {
                 model => generic::Model::Known(model.to_string()),
             },
             form_factor: Some(FormFactor::Earbuds),
-            features: Features { battery: true, changes: true },
             properties,
             actions,
             monitors,
@@ -138,7 +137,7 @@ impl Service {
         let mut details = Record::new();
         let mut text = |id: FieldId, text: String| {
             if !text.is_empty() {
-                details.push(id, Value::Text(text));
+                details.set(id, Value::Text(text));
             }
         };
 
@@ -846,13 +845,13 @@ impl SealFields {
         let mut bud = Record::new().with(FieldId::from_static("seal"), Value::Choice(verdict as u32));
 
         if let Some(fit) = seal.fit {
-            bud.push(FieldId::from_static("fit"), Value::Float(fit.into()));
+            bud.set(FieldId::from_static("fit"), Value::Float(fit.into()));
         }
         if let Some(noise) = seal.noise {
-            bud.push(FieldId::from_static("noise"), Value::Float(noise.into()));
+            bud.set(FieldId::from_static("noise"), Value::Float(noise.into()));
         }
 
-        record.push(FieldId::from_static(self.id), Value::Record(bud));
+        record.set(FieldId::from_static(self.id), Value::Record(bud));
     }
 }
 
@@ -873,7 +872,7 @@ impl HeadGesture {
             .with(FieldId::from_static("gesture"), Value::Choice(self.kind.to_number() as u32));
 
         if let Some(count) = self.count {
-            record.push(FieldId::from_static("count"), Value::Int(count.into()));
+            record.set(FieldId::from_static("count"), Value::Int(count.into()));
         }
 
         record
@@ -891,7 +890,7 @@ pub fn volume_record(volume: Option<f32>) -> Record {
     let mut record = Record::new();
 
     if let Some(volume) = volume {
-        record.push(FieldId::from_static("volume"), Value::Float(volume.into()));
+        record.set(FieldId::from_static("volume"), Value::Float(volume.into()));
     }
 
     record

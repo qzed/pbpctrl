@@ -31,12 +31,12 @@ pub mod value;
 mod error;
 
 pub use action::{ActionInfo, FieldInfo, MonitorInfo, Record};
-pub use description::{Description, Features, FormFactor, GroupInfo, Model};
+pub use description::{Description, FormFactor, GroupInfo, Model};
 pub use eq::EqBandInfo;
-pub use error::Error;
+pub use error::{Error, ErrorKind};
 pub use change::Change;
 pub use condition::{Condition, Requirement};
 pub use id::{ActionId, ChoiceName, FieldId, GroupId, Id, InvalidId, MonitorId, PropertyId};
 pub use info::{Battery, BatteryLevel, ChargingState, Info, Part, Prominence};
-pub use property::{Access, Interruption, PropertyInfo};
+pub use property::{Access, Interruption, PropertyInfo, PropertyState};
 pub use value::{Choice, Unit, Value, ValueKind};

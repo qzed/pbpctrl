@@ -23,9 +23,6 @@ pub struct Description {
     /// Earbuds or headphones, if known.
     pub form_factor: Option<FormFactor>,
 
-    /// Features available in addition to the properties.
-    pub features: Features,
-
     /// Settings and states of the device, see [`PropertyInfo::access`].
     pub properties: Vec<PropertyInfo>,
 
@@ -52,16 +49,6 @@ impl Description {
         self.properties.iter().find(|p| p.id == *id)
     }
 
-    /// Properties that can be changed.
-    pub fn settings(&self) -> impl Iterator<Item = &PropertyInfo> {
-        self.properties.iter().filter(|p| p.is_setting())
-    }
-
-    /// Properties that can only be read or are only reported.
-    pub fn states(&self) -> impl Iterator<Item = &PropertyInfo> {
-        self.properties.iter().filter(|p| !p.is_setting())
-    }
-
     /// The action with the given ID.
     pub fn action(&self, id: &ActionId) -> Option<&ActionInfo> {
         self.actions.iter().find(|a| a.id == *id)
@@ -75,11 +62,6 @@ impl Description {
     /// The group with the given ID.
     pub fn group(&self, id: &GroupId) -> Option<&GroupInfo> {
         self.groups.iter().find(|g| g.id == *id)
-    }
-
-    /// Properties of the given group, or the ones without group.
-    pub fn grouped<'a>(&'a self, group: Option<&'a GroupId>) -> impl Iterator<Item = &'a PropertyInfo> + 'a {
-        self.properties.iter().filter(move |p| p.info.group.as_ref() == group)
     }
 }
 
@@ -121,20 +103,6 @@ impl fmt::Display for Model {
             Self::Unknown(id) => write!(f, "unknown ({id})"),
         }
     }
-}
-
-
-/// Features available for a device in addition to the properties.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Features {
-    /// Battery levels, see `Device::battery`.
-    pub battery: bool,
-
-    /// Reported changes, see `Device::changes`, and
-    /// [`Access::notify`](crate::Access::notify) for which properties are
-    /// reported.
-    pub changes: bool,
 }
 
 

@@ -8,7 +8,7 @@
 
 use headphones_model as generic;
 use headphones_model::{
-    Access, ActionInfo, Change, Choice, ChoiceName, Condition, Description, EqBandInfo, Features, FieldInfo,
+    Access, ActionInfo, Change, Choice, ChoiceName, Condition, Description, EqBandInfo, FieldInfo,
     FormFactor, GroupId, GroupInfo, Info, Interruption, Part, Prominence, PropertyId, PropertyInfo, Record,
     Requirement, Value, ValueKind, known,
 };
@@ -57,7 +57,6 @@ impl Service {
                 model => generic::Model::Known(model.to_string()),
             },
             form_factor,
-            features: Features { battery: true, changes: true },
             properties,
             actions,
             monitors: Vec::new(),
@@ -211,7 +210,7 @@ impl Service {
 
             for (part, version) in versions {
                 if let Some(version) = version {
-                    details.push(firmware(part), Value::Text(version.to_string()));
+                    details.set(firmware(part), Value::Text(version.to_string()));
                 }
             }
         }
@@ -224,13 +223,13 @@ impl Service {
 
             for (part, serial) in serials {
                 if let Some(serial) = serial {
-                    details.push(serial_number(part), Value::Text(serial));
+                    details.set(serial_number(part), Value::Text(serial));
                 }
             }
         }
 
         if let Some(color) = optional(self.color().await)? {
-            details.push(COLOR, Value::Text(color.color.to_string()));
+            details.set(COLOR, Value::Text(color.color.to_string()));
         }
 
         Ok(details)
@@ -539,9 +538,13 @@ impl Property {
             Self::VoicePrompt(ty) => {
                 let label = VoicePrompts::label(model, *ty).map(Into::into).unwrap_or_else(|| format!("Type {ty}"));
 
+                let info = Info {
+                    heading: VoicePrompts::heading(model, *ty).map(Into::into),
+                    ..info(&label, "Whether this voice prompt is played.", Group::VoicePrompts)
+                };
+
                 property(
-                    info(&label, "Whether this voice prompt is played.", Group::VoicePrompts)
-                        .prominence(Prominence::Detail)
+                    info.prominence(Prominence::Detail)
                         .relevant_when(while_set(SettingValue::VoicePrompts(true))),
                     ValueKind::Switch,
                     Access::SETTING,
@@ -1056,6 +1059,14 @@ mod test {
         assert!(ids.contains(&PropertyId::from_static("touch-left-double-tap")));
         assert!(ids.contains(&PropertyId::from_static("voice-prompt-anc-on")));
         assert!(ids.contains(&known::property::NAME));
+
+        // The many voice prompts are split up, keeping related ones together.
+        let mut headings: Vec<_> = amiron.iter()
+            .filter(|p| matches!(p, Property::VoicePrompt(_)))
+            .map(|p| p.info(Model::Amiron300).info.heading.expect("no heading"))
+            .collect();
+        headings.dedup();
+        assert_eq!(headings, ["Power", "Noise control", "Connection", "Volume", "Touches"]);
 
         // The name is limited to what the app allows, and restarts the AMIRON 300.
         let name = Property::Name.info(Model::Amiron300);

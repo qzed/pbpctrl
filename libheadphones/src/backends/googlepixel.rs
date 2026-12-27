@@ -220,7 +220,6 @@ mod test {
             vendor: "Google".into(),
             model: crate::Model::Known("Pixel Buds Pro 2".into()),
             form_factor: None,
-            features: Default::default(),
             properties: vec![SettingId::Mono.info(Model::PixelBudsPro2)],
             actions: Vec::new(),
             monitors: Vec::new(),

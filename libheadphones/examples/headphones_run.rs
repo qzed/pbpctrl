@@ -106,7 +106,7 @@ fn parse_params(params: &[FieldInfo], args: &[String]) -> Result<Record> {
     for arg in args {
         let (id, value) = arg.split_once('=').context("expected <param>=<value>")?;
         let param = params.iter().find(|p| p.id == id).context("unknown parameter")?;
-        record.push(param.id.clone(), param.kind.parse(value)?);
+        record.set(param.id.clone(), param.kind.parse(value)?);
     }
 
     Ok(record)

@@ -118,16 +118,8 @@ impl Record {
 
     /// Add a value.
     pub fn with(mut self, id: FieldId, value: Value) -> Self {
-        self.push(id, value);
+        self.set(id, value);
         self
-    }
-
-    /// Add or replace a value.
-    pub fn push(&mut self, id: FieldId, value: Value) {
-        match self.values.iter_mut().find(|(i, _)| *i == id) {
-            Some((_, v)) => *v = value,
-            None => self.values.push((id, value)),
-        }
     }
 
     /// The value of the given field.
@@ -170,7 +162,7 @@ pub fn check_params(params: &[FieldInfo], given: Record) -> Result<Record, Error
             return Err(Error::InvalidParam(param.id.clone()));
         }
 
-        checked.push(param.id.clone(), value);
+        checked.set(param.id.clone(), value);
     }
 
     Ok(checked)
@@ -192,8 +184,8 @@ mod test {
     #[test]
     fn test_record() {
         let mut record = Record::new().with(id("a"), Value::Bool(true));
-        record.push(id("b"), Value::Int(1));
-        record.push(id("a"), Value::Bool(false));
+        record.set(id("b"), Value::Int(1));
+        record.set(id("a"), Value::Bool(false));
 
         assert_eq!(record.get("a"), Some(&Value::Bool(false)));
         assert_eq!(record.get("b"), Some(&Value::Int(1)));

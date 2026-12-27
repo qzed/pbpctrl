@@ -1,9 +1,13 @@
 //! Staying connected to all supported devices.
 //!
 //! The [`Manager`] connects to supported devices once they are connected to
-//! this system, keeps a [`Store`] for each of them up to date, and connects
-//! again if the connection is lost. It never connects a device that is not
-//! connected to this system, as it may be in use by another one.
+//! this system, keeps their values up to date, and connects again if the
+//! connection is lost. It never connects a device that is not connected to
+//! this system, as it may be in use by another one.
+//!
+//! A user interface shows the [`Status`] of each [`ManagedDevice`], and updates
+//! that when [`ManagedDevice::watch`] notifies about a change. Settings are
+//! changed via [`ManagedDevice::set`].
 //!
 //! Devices stay in the list with their last known values while they are not
 //! connected, for as long as they are paired with this system. The system does
@@ -14,7 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::future::pending;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -23,12 +27,18 @@ use futures::{FutureExt, StreamExt};
 
 use rfcomm::Address;
 
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::time::{sleep, timeout};
 
+use tokio_util::sync::CancellationToken;
+
+use crate::action::Record;
+use crate::backend::RecordStream;
+use crate::description::Description;
 use crate::registry::Found;
+use crate::store::Snapshot;
 use crate::value::Value;
-use crate::{Connection, Device, Error, PropertyId, Registry, Store};
+use crate::{ActionId, Connection, Device, Error, MonitorId, PropertyId, Registry, Store};
 
 
 /// Time limit for a single attempt to connect. The system usually gives up on
@@ -211,7 +221,7 @@ impl Manager {
         // Not in the list yet if it has not been connected before.
         let guard = self.device(address).map(ConnectGuard::new);
 
-        let mut backoff = Backoff::new();
+        let mut backoff = Backoff::new(guard.as_ref().map(|guard| &guard.0.inner.retry));
         let target = loop {
             match adapter.identify(address).await {
                 Ok(Some(target)) => break target,
@@ -236,7 +246,7 @@ impl Manager {
 
         settled.await;
 
-        let mut backoff = Backoff::new();
+        let mut backoff = Backoff::new(Some(&managed.inner.retry));
         loop {
             let (device, mut driver) = connect(&*target, &mut backoff, |err| managed.failed(err)).await;
             managed.connected();
@@ -246,11 +256,11 @@ impl Manager {
                 err = managed.sync(&device) => err,
             };
 
-            if managed.status().device.is_some() {
+            if managed.status().state.is_ready() {
                 tracing::debug!(%address, "connection lost: {err}");
-                managed.disconnected(State::Reconnecting);
+                managed.disconnected(State::Connecting { error: None });
 
-                backoff = Backoff::new();
+                backoff = Backoff::new(Some(&managed.inner.retry));
                 sleep(RETRY_DELAY).await;
             } else {
                 // Wait longer each time, as this may never succeed.
@@ -307,7 +317,7 @@ struct ConnectGuard(ManagedDevice);
 
 impl ConnectGuard {
     fn new(device: ManagedDevice) -> Self {
-        device.disconnected(State::Connecting);
+        device.disconnected(State::Connecting { error: None });
         Self(device)
     }
 }
@@ -320,24 +330,41 @@ impl Drop for ConnectGuard {
 
 
 /// Whether the [`Manager`] is connected to a device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum State {
     /// The device is not connected to this system.
     Disconnected,
 
     /// The device is connected to this system, and the manager is connecting
-    /// to it or reading its values.
-    Connecting,
+    /// to it or reading its values. Also after the connection has been lost, as
+    /// long as the device stays connected to this system.
+    Connecting {
+        /// Why the last attempt has failed, e.g. [`Error::NotAccepted`] if the
+        /// device may be in use by another app. The manager keeps trying, see
+        /// also [`ManagedDevice::retry`].
+        error: Option<Arc<Error>>,
+    },
 
     /// The values are up to date, and the device can be used.
     Ready,
-
-    /// The connection has been lost, but the device is still connected to this
-    /// system. The manager is trying to connect again.
-    Reconnecting,
 }
 
-/// Current status of a [`ManagedDevice`].
+impl State {
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    /// Why the last attempt to connect has failed, while connecting.
+    pub fn error(&self) -> Option<&Arc<Error>> {
+        match self {
+            Self::Connecting { error } => error.as_ref(),
+            Self::Disconnected | Self::Ready => None,
+        }
+    }
+}
+
+/// Current status of a [`ManagedDevice`], with everything a user interface
+/// shows about it.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Status {
@@ -346,24 +373,18 @@ pub struct Status {
 
     pub state: State,
 
-    /// Last known values. `None` until the manager has connected to the device
-    /// for the first time.
+    /// What the device is and has, with the last known values. `None` until
+    /// the manager has connected to the device for the first time.
     ///
-    /// Usually stays the same after that, but is replaced if the description
-    /// has changed when connecting again, e.g. after a firmware update.
-    pub store: Option<Store>,
-
-    /// The connected device, while [`State::Ready`].
-    pub device: Option<Device>,
-
-    /// Why the last attempt to connect, or to read the values after that, has
-    /// failed, while [`State::Connecting`] or [`State::Reconnecting`], e.g.
-    /// [`Error::NotAccepted`] if the device may be in use by another app. The
-    /// manager keeps trying.
-    pub error: Option<Arc<Error>>,
+    /// The description may change when connecting again, e.g. after a firmware
+    /// update.
+    pub snapshot: Option<Snapshot>,
 }
 
 /// A device of a [`Manager`]. Cheap to clone, all clones share the same status.
+///
+/// Everything that needs the device fails with [`Error::NotConnected`] unless
+/// it is [`State::Ready`].
 #[derive(Clone)]
 pub struct ManagedDevice {
     inner: Arc<ManagedInner>,
@@ -373,12 +394,29 @@ struct ManagedInner {
     address: Address,
     backend: &'static str,
     status: watch::Sender<Status>,
+
+    /// Kept when the connection is lost, to continue with the same values.
+    store: Mutex<Option<Store>>,
+
+    /// The current connection. Only to be used while [`State::Ready`].
+    device: Mutex<Option<Device>>,
+
+    /// Notified to try again right away.
+    retry: Notify,
 }
 
 impl ManagedDevice {
     fn new(address: Address, backend: &'static str, name: Option<String>) -> Self {
-        let status = Status { name, state: State::Disconnected, store: None, device: None, error: None };
-        let inner = ManagedInner { address, backend, status: watch::Sender::new(status) };
+        let status = Status { name, state: State::Disconnected, snapshot: None };
+
+        let inner = ManagedInner {
+            address,
+            backend,
+            status: watch::Sender::new(status),
+            store: Mutex::new(None),
+            device: Mutex::new(None),
+            retry: Notify::new(),
+        };
 
         Self { inner: Arc::new(inner) }
     }
@@ -398,8 +436,11 @@ impl ManagedDevice {
         self.inner.status.borrow().clone()
     }
 
-    /// Watch the status, starting with the current one. Does not notify about
-    /// changes of the values, see [`Store::watch`].
+    /// Watch the status, starting with the current one. Notifies about any
+    /// change, including of values and of whether settings can be changed.
+    ///
+    /// Do not hold a borrowed status while calling other functions of the
+    /// device, including the one returned by [`watch::Receiver::wait_for`].
     pub fn watch(&self) -> watch::Receiver<Status> {
         self.inner.status.subscribe()
     }
@@ -414,84 +455,115 @@ impl ManagedDevice {
         }
     }
 
-    /// Change a setting, see [`Store::set`], which also completes the change if
-    /// the future is dropped. Fails with [`Error::ConnectionLost`] if the
-    /// device is not [`State::Ready`].
-    pub async fn set(&self, id: &PropertyId, value: Value) -> Result<(), Error> {
-        let status = self.status();
+    /// Try to connect right away if the last attempt has failed, instead of
+    /// waiting for a while, e.g. when the user asks for it.
+    pub fn retry(&self) {
+        self.inner.retry.notify_waiters();
+    }
 
-        match (status.store, status.device) {
-            (Some(store), Some(device)) => store.set(&device, id, value).await,
-            _ => Err(Error::ConnectionLost(None)),
-        }
+    /// Change a setting, see [`Store::set`], which also completes the change if
+    /// the future is dropped.
+    pub async fn set(&self, id: &PropertyId, value: Value) -> Result<(), Error> {
+        let (store, device) = self.connection()?;
+        store.set(&device, id, value).await
+    }
+
+    /// Apply a value without storing it, e.g. while the user moves a slider,
+    /// see [`Device::preview`]. Does not change the value in the status.
+    pub async fn preview(&self, id: &PropertyId, value: Value) -> Result<(), Error> {
+        self.device()?.preview(id, value).await
     }
 
     /// Read all values again, e.g. when a user interface is opened, see
-    /// [`Store::refresh`]. Fails with [`Error::ConnectionLost`] if the device
-    /// is not [`State::Ready`]. The values are read when connecting in that
-    /// case.
+    /// [`Store::refresh`]. Not needed after connecting.
     pub async fn refresh(&self) -> Result<(), Error> {
-        let status = self.status();
+        let (store, device) = self.connection()?;
+        store.refresh(&device).await
+    }
 
-        match (status.store, status.device) {
-            (Some(store), Some(device)) => store.refresh(&device).await,
-            _ => Err(Error::ConnectionLost(None)),
+    /// Details about the device, e.g. firmware versions, see
+    /// [`Device::details`].
+    pub async fn details(&self) -> Result<Record, Error> {
+        self.device()?.details().await
+    }
+
+    /// Run an action, see [`Device::run`].
+    pub async fn run(&self, id: &ActionId, params: Record, stop: CancellationToken) -> Result<Record, Error> {
+        self.device()?.run(id, params, stop).await
+    }
+
+    /// Start monitoring, see [`Device::monitor`].
+    pub async fn monitor(&self, id: &MonitorId, params: Record, stop: CancellationToken) -> Result<RecordStream, Error> {
+        self.device()?.monitor(id, params, stop).await
+    }
+
+    /// The connected device, for anything not covered here. Do not use it for
+    /// changing settings, as the status would not be updated.
+    pub fn device(&self) -> Result<Device, Error> {
+        Ok(self.connection()?.1)
+    }
+
+    fn connection(&self) -> Result<(Store, Device), Error> {
+        let ready = self.inner.status.borrow().state.is_ready();
+        let store = self.inner.store.lock().unwrap().clone();
+        let device = self.inner.device.lock().unwrap().clone();
+
+        match (ready, store, device) {
+            (true, Some(store), Some(device)) => Ok((store, device)),
+            _ => Err(Error::NotConnected),
         }
     }
 
     /// Keep the values up to date until the connection is lost.
     async fn sync(&self, device: &Device) -> Error {
-        let description = match device.describe().await {
-            Ok(description) => description,
+        let store = match device.describe().await {
+            Ok(description) => self.store(description),
             Err(err) => return err,
         };
 
-        let store = match self.status().store {
-            Some(store) if *store.description() == description => store,
-            _ => {
-                let store = Store::new(description);
-                self.inner.status.send_modify(|s| s.store = Some(store.clone()));
-                store
-            },
-        };
+        *self.inner.device.lock().unwrap() = Some(device.clone());
+        store.sync(device).await
+    }
 
-        let mut connected = store.watch_connected();
-        let ready = async {
-            if connected.wait_for(|connected| *connected).await.is_ok() {
-                self.inner.status.send_modify(|s| {
-                    s.state = State::Ready;
-                    s.device = Some(device.clone());
-                });
-            }
+    /// The store for a device with the given description, with the last known
+    /// values if that has not changed.
+    fn store(&self, description: Arc<Description>) -> Store {
+        let mut current = self.inner.store.lock().unwrap();
 
-            pending::<Infallible>().await
-        };
-
-        tokio::select! {
-            err = store.sync(device) => err,
-            never = ready => match never {},
+        if let Some(store) = &*current && *store.description() == description {
+            return store.clone();
         }
+
+        // The device owns the store.
+        let inner = Arc::downgrade(&self.inner);
+        let store = Store::with_listener(description, Box::new(move |snapshot| {
+            if let Some(inner) = inner.upgrade() {
+                inner.status.send_modify(|status| status.update(snapshot));
+            }
+        }));
+
+        self.inner.status.send_modify(|status| status.snapshot = Some(store.snapshot()));
+        *current = Some(store.clone());
+        store
     }
 
     /// Update the state to one without a connection.
     fn disconnected(&self, state: State) {
-        self.inner.status.send_if_modified(|status| {
-            let changed = status.state != state || status.error.is_some();
-            status.state = state;
-            status.device = None;
-            status.error = None;
-            changed
-        });
+        *self.inner.device.lock().unwrap() = None;
+        self.inner.status.send_modify(|status| status.state = state);
     }
 
     /// An attempt to connect, or to read the values after that, has failed.
     fn failed(&self, err: Error) {
-        self.inner.status.send_modify(|status| status.error = Some(Arc::new(err)));
+        self.disconnected(State::Connecting { error: Some(Arc::new(err)) });
     }
 
     /// An attempt to connect has succeeded. The values are read next.
     fn connected(&self) {
-        self.inner.status.send_if_modified(|status| status.error.take().is_some());
+        self.inner.status.send_if_modified(|status| match &mut status.state {
+            State::Connecting { error } => error.take().is_some(),
+            State::Disconnected | State::Ready => false,
+        });
     }
 
     fn rename(&self, name: Option<String>) {
@@ -502,6 +574,24 @@ impl ManagedDevice {
             }
             changed
         });
+    }
+}
+
+impl Status {
+    /// Update the values. The device is ready once these are up to date.
+    fn update(&mut self, snapshot: &Snapshot) {
+        // A change may still be completed after the store has been replaced.
+        let is_current = self.snapshot.as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current.description(), snapshot.description()));
+
+        if !is_current {
+            return;
+        }
+
+        if snapshot.is_connected() {
+            self.state = State::Ready;
+        }
+        self.snapshot = Some(snapshot.clone());
     }
 }
 
@@ -544,7 +634,7 @@ async fn reconnect_with(system: &dyn System, target: &dyn Target) -> Result<Conn
 
             let connect = async {
                 sleep(RETRY_DELAY).await;
-                connect(target, &mut Backoff::new(), |_| {}).await
+                connect(target, &mut Backoff::new(None), |_| {}).await
             };
 
             tokio::select! {
@@ -562,7 +652,7 @@ async fn reconnect_with(system: &dyn System, target: &dyn Target) -> Result<Conn
 
 /// Connect to a device that is connected to the system, trying until it
 /// succeeds. Calls `failed` with the error of each failed attempt.
-async fn connect(target: &dyn Target, backoff: &mut Backoff, failed: impl Fn(Error)) -> Connection {
+async fn connect(target: &dyn Target, backoff: &mut Backoff<'_>, failed: impl Fn(Error)) -> Connection {
     let address = target.address();
 
     loop {
@@ -580,18 +670,30 @@ async fn connect(target: &dyn Target, backoff: &mut Backoff, failed: impl Fn(Err
 }
 
 /// Increasing time to wait between attempts.
-struct Backoff {
+struct Backoff<'a> {
     delay: Duration,
+
+    /// Ends waiting early, and starts over with a short delay after that.
+    retry: Option<&'a Notify>,
 }
 
-impl Backoff {
-    fn new() -> Self {
-        Self { delay: RETRY_DELAY }
+impl<'a> Backoff<'a> {
+    fn new(retry: Option<&'a Notify>) -> Self {
+        Self { delay: RETRY_DELAY, retry }
     }
 
     async fn wait(&mut self) {
-        sleep(self.delay).await;
-        self.delay = (self.delay * 2).min(MAX_RETRY_DELAY);
+        let retry = async {
+            match self.retry {
+                Some(retry) => retry.notified().await,
+                None => pending().await,
+            }
+        };
+
+        tokio::select! {
+            () = sleep(self.delay) => self.delay = (self.delay * 2).min(MAX_RETRY_DELAY),
+            () = retry => self.delay = RETRY_DELAY,
+        }
     }
 }
 
@@ -665,13 +767,13 @@ enum SystemEvent {
 /// that may be temporary, e.g. while the Bluetooth service restarts.
 async fn watch_events(system: &dyn System, mut report: impl FnMut(SystemEvent)) -> rfcomm::Error {
     let mut worked = false;
-    let mut backoff = Backoff::new();
+    let mut backoff = Backoff::new(None);
 
     loop {
         let err = match system.open().await {
             Ok((adapter, events)) => {
                 worked = true;
-                backoff = Backoff::new();
+                backoff = Backoff::new(None);
 
                 report(SystemEvent::Powered(Some(true)));
                 watch_devices(adapter, events, &mut report).await;
@@ -803,14 +905,13 @@ impl Target for Found {
 #[cfg(test)]
 mod test {
     use std::any::Any;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use futures::channel::{mpsc, oneshot};
     use tokio::time::Instant;
 
     use crate::backend::DeviceOps;
-    use crate::description::{Description, Features};
+    use crate::description::Description;
     use crate::info::Info;
     use crate::property::{Access, PropertyInfo};
     use crate::value::ValueKind;
@@ -1011,7 +1112,6 @@ mod test {
                 vendor: "test".into(),
                 model: Model::Known("test".into()),
                 form_factor: None,
-                features: Features::default(),
                 properties: vec![PropertyInfo::new(
                     ON,
                     Info::new(self.0.label.lock().unwrap().clone()),
@@ -1059,8 +1159,28 @@ mod test {
         manager.watch_devices().wait_for(|d| !d.is_empty()).await.unwrap()[0].clone()
     }
 
-    async fn wait(device: &ManagedDevice, state: State) -> Status {
-        device.watch().wait_for(|s| s.state == state).await.unwrap().clone()
+    async fn wait(device: &ManagedDevice, state: fn(&State) -> bool) -> Status {
+        device.watch().wait_for(|s| state(&s.state)).await.unwrap().clone()
+    }
+
+    fn value(status: &Status) -> Option<Value> {
+        status.snapshot.as_ref().unwrap().value(&ON).cloned()
+    }
+
+    fn ready(state: &State) -> bool {
+        state.is_ready()
+    }
+
+    fn connecting(state: &State) -> bool {
+        matches!(state, State::Connecting { .. })
+    }
+
+    fn failed(state: &State) -> bool {
+        state.error().is_some()
+    }
+
+    fn disconnected(state: &State) -> bool {
+        matches!(state, State::Disconnected)
     }
 
     #[tokio::test(start_paused = true)]
@@ -1075,44 +1195,42 @@ mod test {
         let device = first_device(&manager).await;
         assert_eq!(device.address(), HEADPHONES);
 
-        let status = wait(&device, State::Ready).await;
+        let status = wait(&device, ready).await;
         assert_eq!(status.name.as_deref(), Some("Headphones"));
-        assert_eq!(status.store.unwrap().get(&ON), Some(Value::Bool(false)));
+        assert_eq!(value(&status), Some(Value::Bool(false)));
 
         device.set(&ON, Value::Bool(true)).await.unwrap();
         assert!(*fake.0.value.lock().unwrap());
-        assert_eq!(device.status().store.unwrap().get(&ON), Some(Value::Bool(true)));
+        assert_eq!(value(&device.status()), Some(Value::Bool(true)));
 
         // Changed by something else, which is not reported.
         *fake.0.value.lock().unwrap() = false;
         device.refresh().await.unwrap();
-        assert_eq!(device.status().store.unwrap().get(&ON), Some(Value::Bool(false)));
+        assert_eq!(value(&device.status()), Some(Value::Bool(false)));
         device.set(&ON, Value::Bool(true)).await.unwrap();
 
         // The connection is closed, but the values are kept.
         fake.event(rfcomm::Event::Disconnected(HEADPHONES));
-        let status = wait(&device, State::Disconnected).await;
-        assert!(status.device.is_none());
+        let status = wait(&device, disconnected).await;
         assert!(!fake.is_open());
+        assert!(!status.snapshot.as_ref().unwrap().is_connected());
+        assert_eq!(value(&status), Some(Value::Bool(true)));
 
-        let store = status.store.unwrap();
-        assert!(!store.is_connected());
-        assert_eq!(store.get(&ON), Some(Value::Bool(true)));
-
-        let err = device.set(&ON, Value::Bool(false)).await.unwrap_err();
-        assert!(err.is_connection_lost());
-        assert!(device.refresh().await.unwrap_err().is_connection_lost());
+        // Cannot be used until it is connected again.
+        assert!(matches!(device.device(), Err(Error::NotConnected)));
+        assert!(matches!(device.set(&ON, Value::Bool(false)).await, Err(Error::NotConnected)));
+        assert!(matches!(device.refresh().await, Err(Error::NotConnected)));
+        assert!(matches!(device.details().await, Err(Error::NotConnected)));
 
         // Does not connect on its own, however long this takes.
         sleep(Duration::from_secs(3600)).await;
         assert_eq!(fake.attempts(), 1);
 
-        // Uses the same store after connecting again.
+        // The last known values are kept until they have been read again.
         *fake.0.value.lock().unwrap() = false;
         fake.event(rfcomm::Event::Connected(HEADPHONES));
-        wait(&device, State::Ready).await;
-        assert!(store.is_connected());
-        assert_eq!(store.get(&ON), Some(Value::Bool(false)));
+        assert_eq!(value(&wait(&device, connecting).await), Some(Value::Bool(true)));
+        assert_eq!(value(&wait(&device, ready).await), Some(Value::Bool(false)));
         assert_eq!(manager.devices().len(), 1);
     }
 
@@ -1122,35 +1240,36 @@ mod test {
         let (manager, _task) = start(&fake).await;
         fake.event(rfcomm::Event::Connected(HEADPHONES));
         let device = first_device(&manager).await;
-        wait(&device, State::Ready).await;
+        wait(&device, ready).await;
 
         // Waits before the first attempt, and longer after each one.
         *fake.0.connect_failures.lock().unwrap() = 2;
         let start = Instant::now();
         fake.close();
-        assert!(wait(&device, State::Reconnecting).await.device.is_none());
-        wait(&device, State::Ready).await;
+        wait(&device, connecting).await;
+        assert!(device.device().is_err());
+        wait(&device, ready).await;
         assert_eq!(start.elapsed().as_secs(), 3 + 3 + 6);
         assert_eq!(fake.attempts(), 4);
 
         // An attempt in progress is aborted when the device is disconnected.
         *fake.0.stuck.lock().unwrap() = true;
         fake.close();
-        wait(&device, State::Reconnecting).await;
+        wait(&device, connecting).await;
         sleep(Duration::from_secs(4)).await;
         assert_eq!(fake.attempts(), 5);
         fake.event(rfcomm::Event::Disconnected(HEADPHONES));
-        wait(&device, State::Disconnected).await;
+        wait(&device, disconnected).await;
         sleep(Duration::from_secs(3600)).await;
         assert_eq!(fake.attempts(), 5);
 
         // Attempts that never complete are aborted as well.
         fake.event(rfcomm::Event::Connected(HEADPHONES));
-        wait(&device, State::Connecting).await;
+        wait(&device, connecting).await;
         sleep(SETTLE_DELAY + Duration::from_secs(1)).await;
         assert_eq!(fake.attempts(), 6);
         *fake.0.stuck.lock().unwrap() = false;
-        wait(&device, State::Ready).await;
+        wait(&device, ready).await;
         assert_eq!(fake.attempts(), 7);
     }
 
@@ -1164,30 +1283,58 @@ mod test {
         let (manager, _task) = start(&fake).await;
         fake.event(rfcomm::Event::Connected(HEADPHONES));
         let device = first_device(&manager).await;
-        assert!(wait(&device, State::Connecting).await.error.is_none());
+        assert!(wait(&device, connecting).await.state.error().is_none());
 
         // The attempt is aborted, e.g. as the device is in use.
-        let status = device.watch().wait_for(|s| s.error.is_some()).await.unwrap().clone();
-        assert_eq!(status.state, State::Connecting);
-        assert!(matches!(*status.error.unwrap(), Error::NotAccepted(_)));
+        let status = wait(&device, failed).await;
+        assert!(connecting(&status.state));
+        assert!(matches!(**status.state.error().unwrap(), Error::NotAccepted(_)));
 
         // Replaced by the error of the next one.
         *fake.0.delay.lock().unwrap() = Duration::from_secs(1);
         *fake.0.stuck.lock().unwrap() = false;
-        device.watch().wait_for(|s| matches!(s.error.as_deref(), Some(Error::NoResponse))).await.unwrap();
+        device.watch().wait_for(|s| matches!(s.state.error().map(|e| &**e), Some(Error::NoResponse))).await.unwrap();
 
         // Cleared once connected, while still reading the values.
-        let status = device.watch().wait_for(|s| s.error.is_none()).await.unwrap().clone();
-        assert_eq!(status.state, State::Connecting);
-        assert!(wait(&device, State::Ready).await.error.is_none());
+        let status = device.watch().wait_for(|s| s.state.error().is_none()).await.unwrap().clone();
+        assert!(connecting(&status.state));
+        assert!(wait(&device, ready).await.state.error().is_none());
 
         // Not kept when the device is disconnected.
         *fake.0.stuck.lock().unwrap() = true;
         fake.close();
-        let status = device.watch().wait_for(|s| s.error.is_some()).await.unwrap().clone();
-        assert_eq!(status.state, State::Reconnecting);
+        let status = wait(&device, failed).await;
+        assert!(connecting(&status.state));
         fake.event(rfcomm::Event::Disconnected(HEADPHONES));
-        assert!(wait(&device, State::Disconnected).await.error.is_none());
+        assert!(wait(&device, disconnected).await.state.error().is_none());
+    }
+
+    /// The time to wait between attempts can be cut short.
+    #[tokio::test(start_paused = true)]
+    async fn test_retry() {
+        let fake = Fake::default();
+        *fake.0.connect_failures.lock().unwrap() = 4;
+
+        let (manager, _task) = start(&fake).await;
+        fake.event(rfcomm::Event::Connected(HEADPHONES));
+        let device = first_device(&manager).await;
+
+        // Attempts after 0, 3, and 9 seconds. The next one would be after 21.
+        sleep(SETTLE_DELAY + Duration::from_secs(10)).await;
+        assert_eq!(fake.attempts(), 3);
+
+        // Right away, and after a short delay again as this fails.
+        device.retry();
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(fake.attempts(), 4);
+        sleep(Duration::from_secs(3)).await;
+        assert_eq!(fake.attempts(), 5);
+        wait(&device, ready).await;
+
+        // Nothing to do while connected.
+        device.retry();
+        sleep(Duration::from_secs(60)).await;
+        assert_eq!(fake.attempts(), 5);
     }
 
     /// Waits longer after each attempt, also if connecting succeeds but the
@@ -1201,23 +1348,23 @@ mod test {
         fake.event(rfcomm::Event::Connected(HEADPHONES));
         let device = first_device(&manager).await;
 
-        let status = device.watch().wait_for(|s| s.error.is_some()).await.unwrap().clone();
-        assert_eq!(status.state, State::Connecting);
-        assert!(matches!(*status.error.unwrap(), Error::NoResponse));
+        let status = wait(&device, failed).await;
+        assert!(connecting(&status.state));
+        assert!(matches!(**status.state.error().unwrap(), Error::NoResponse));
 
         // After 0, 3, 9, 21, and 45 seconds, and then every 30 seconds.
         sleep(Duration::from_secs(600)).await;
         assert_eq!(fake.attempts(), 5 + 18);
 
         *fake.0.describe_failures.lock().unwrap() = 0;
-        assert!(wait(&device, State::Ready).await.error.is_none());
+        assert!(wait(&device, ready).await.state.error().is_none());
 
         // Starts over after the device could be used.
         *fake.0.describe_failures.lock().unwrap() = 1;
         let start = Instant::now();
         fake.close();
-        assert!(wait(&device, State::Reconnecting).await.error.is_none());
-        wait(&device, State::Ready).await;
+        assert!(wait(&device, connecting).await.state.error().is_none());
+        wait(&device, ready).await;
         assert_eq!(start.elapsed().as_secs(), 3 + 3);
     }
 
@@ -1238,7 +1385,7 @@ mod test {
         let start = Instant::now();
         fake.event(rfcomm::Event::Disconnected(HEADPHONES));
         fake.event(rfcomm::Event::Connected(HEADPHONES));
-        wait(&device, State::Ready).await;
+        wait(&device, ready).await;
         assert_eq!(start.elapsed(), SETTLE_DELAY);
     }
 
@@ -1252,19 +1399,19 @@ mod test {
         let start = Instant::now();
         fake.event(rfcomm::Event::Connected(HEADPHONES));
         let device = first_device(&manager).await;
-        wait(&device, State::Connecting).await;
+        wait(&device, connecting).await;
         assert_eq!(start.elapsed(), Duration::ZERO);
 
         // Not even tried if disconnected before that.
         sleep(SETTLE_DELAY / 2).await;
         fake.event(rfcomm::Event::Disconnected(HEADPHONES));
-        wait(&device, State::Disconnected).await;
+        wait(&device, disconnected).await;
         sleep(Duration::from_secs(60)).await;
         assert_eq!(fake.attempts(), 0);
 
         let start = Instant::now();
         fake.event(rfcomm::Event::Connected(HEADPHONES));
-        wait(&device, State::Ready).await;
+        wait(&device, ready).await;
         assert_eq!(start.elapsed(), SETTLE_DELAY);
         assert_eq!(fake.attempts(), 1);
     }
@@ -1276,7 +1423,7 @@ mod test {
         let (manager, _task) = start(&fake).await;
         fake.event(rfcomm::Event::Connected(HEADPHONES));
         let device = first_device(&manager).await;
-        wait(&device, State::Ready).await;
+        wait(&device, ready).await;
 
         // Still listed while connected.
         *fake.0.unpaired.lock().unwrap() = true;
@@ -1286,17 +1433,18 @@ mod test {
 
         fake.event(rfcomm::Event::Disconnected(HEADPHONES));
         manager.watch_devices().wait_for(|d| d.is_empty()).await.unwrap();
-        assert!(wait(&device, State::Disconnected).await.device.is_none());
+        wait(&device, disconnected).await;
+        assert!(device.device().is_err());
 
         // Added again once paired and connected.
         *fake.0.unpaired.lock().unwrap() = false;
         fake.event(rfcomm::Event::Connected(HEADPHONES));
         let device = first_device(&manager).await;
-        wait(&device, State::Ready).await;
+        wait(&device, ready).await;
 
         // Removed right away if not connected.
         fake.event(rfcomm::Event::Disconnected(HEADPHONES));
-        wait(&device, State::Disconnected).await;
+        wait(&device, disconnected).await;
         sleep(Duration::from_secs(1)).await;
         assert_eq!(manager.devices().len(), 1);
 
@@ -1314,15 +1462,15 @@ mod test {
         let (manager, _task) = start(&fake).await;
         fake.event(rfcomm::Event::Connected(HEADPHONES));
         let device = first_device(&manager).await;
-        wait(&device, State::Ready).await;
+        wait(&device, ready).await;
 
         // Reported for devices that are in the list already.
         *fake.0.identify_failures.lock().unwrap() = 1;
         fake.event(rfcomm::Event::Disconnected(HEADPHONES));
         fake.event(rfcomm::Event::Connected(HEADPHONES));
-        let status = device.watch().wait_for(|s| s.error.is_some()).await.unwrap().clone();
-        assert_eq!(status.state, State::Connecting);
-        assert!(wait(&device, State::Ready).await.error.is_none());
+        let status = wait(&device, failed).await;
+        assert!(connecting(&status.state));
+        assert!(wait(&device, ready).await.state.error().is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1343,18 +1491,18 @@ mod test {
 
         fake.event(rfcomm::Event::Connected(HEADPHONES));
         let device = first_device(&manager).await;
-        wait(&device, State::Ready).await;
+        wait(&device, ready).await;
 
         // Continues after Bluetooth has been turned off and on.
         fake.event(rfcomm::Event::Disconnected(HEADPHONES));
         fake.power(false);
-        wait(&device, State::Disconnected).await;
+        wait(&device, disconnected).await;
         powered.wait_for(|p| *p == Some(false)).await.unwrap();
 
         fake.power(true);
         powered.wait_for(|p| *p == Some(true)).await.unwrap();
         fake.event(rfcomm::Event::Connected(HEADPHONES));
-        wait(&device, State::Ready).await;
+        wait(&device, ready).await;
 
         // Same after other errors, e.g. while the service restarts.
         *fake.0.open_failures.lock().unwrap() = 2;
@@ -1364,13 +1512,13 @@ mod test {
         fake.power(true);
         powered.wait_for(|p| *p == Some(true)).await.unwrap();
         fake.event(rfcomm::Event::Connected(HEADPHONES));
-        wait(&device, State::Ready).await;
+        wait(&device, ready).await;
 
         // Ends once Bluetooth cannot be used any more.
         *fake.0.denied.lock().unwrap() = true;
         fake.power(false);
         assert!(matches!(task.await.unwrap(), rfcomm::Error::PermissionDenied));
-        assert_eq!(device.status().state, State::Disconnected);
+        assert!(disconnected(&device.status().state));
         assert_eq!(*powered.borrow_and_update(), None);
         assert!(!fake.is_open());
     }
@@ -1382,15 +1530,15 @@ mod test {
         let (manager, _task) = start(&fake).await;
         fake.event(rfcomm::Event::Connected(HEADPHONES));
         let device = first_device(&manager).await;
-        wait(&device, State::Ready).await;
+        wait(&device, ready).await;
 
         *fake.0.label.lock().unwrap() = "changed".into();
         fake.close();
-        wait(&device, State::Reconnecting).await;
+        wait(&device, connecting).await;
 
-        let store = wait(&device, State::Ready).await.store.unwrap();
-        assert_eq!(store.description().properties[0].info.label, "changed");
-        assert!(store.is_connected());
+        let snapshot = wait(&device, ready).await.snapshot.unwrap();
+        assert_eq!(snapshot.description().properties[0].info.label, "changed");
+        assert!(snapshot.is_connected());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1400,7 +1548,7 @@ mod test {
         *fake.0.known.lock().unwrap() = true;
         let (manager, _task) = start(&fake).await;
         let device = first_device(&manager).await;
-        assert_eq!(device.status().state, State::Disconnected);
+        assert!(disconnected(&device.status().state));
         assert_eq!(fake.attempts(), 0);
 
         // Otherwise, the application has to provide it.
