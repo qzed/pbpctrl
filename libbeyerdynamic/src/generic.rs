@@ -895,7 +895,8 @@ fn choice(value: &SettingValue) -> Option<Choice> {
 }
 
 
-/// Battery levels with the remaining times, if known.
+/// Battery levels with the remaining times, if known. The AMIRON 300 may
+/// report a time for a bud that cannot be reached, which is left out.
 pub fn battery_levels(battery: types::Battery, remaining: Option<types::RemainingTime>) -> generic::Battery {
     use types::{Battery as B, RemainingTime as R};
 
@@ -917,8 +918,8 @@ pub fn battery_levels(battery: types::Battery, remaining: Option<types::Remainin
             };
 
             vec![
-                level(Part::Left, left, left_time),
-                level(Part::Right, right, right_time),
+                level(Part::Left, left, left.and(left_time)),
+                level(Part::Right, right, right.and(right_time)),
                 level(Part::Case, case, None),
             ]
         },
@@ -1290,6 +1291,17 @@ mod test {
 
         let rejected = generic::Error::from(Error::Race(airoha::race::Error::Status { command: 1, status: 2 }));
         assert!(matches!(rejected, generic::Error::Rejected(Some(_))));
+    }
+
+    /// As reported when connecting while the left bud is in the closed case.
+    #[test]
+    fn test_battery_unreachable() {
+        let time = Some(Duration::from_secs(10 * 3600));
+        let battery = types::Battery::Earbuds { left: None, right: Some(100), case: Some(70) };
+        let battery = battery_levels(battery, Some(types::RemainingTime::Earbuds { left: time, right: time }));
+
+        let remaining: Vec<_> = battery.levels.iter().map(|l| (l.part, l.remaining)).collect();
+        assert_eq!(remaining, [(Part::Left, None), (Part::Right, time), (Part::Case, None)]);
     }
 
     #[test]

@@ -487,6 +487,7 @@ impl Service {
     /// sequence the beyerdynamic app uses whenever a custom preset is chosen,
     /// which writes the curve to both buds. If this fails midway, the buds may
     /// hold different or incomplete curves until the next successful call.
+    /// Nothing is changed if only one bud is connected.
     pub async fn set_custom_eq(&self, gains: &[f32]) -> Result<(), Error> {
         match self.model().await? {
             Model::Aventho300 => self.set_custom_eq_qualcomm(gains).await,
@@ -523,6 +524,12 @@ impl Service {
         use airoha::peq::{self, Stored};
 
         let race = self.race()?;
+
+        // Saving fails without the partner bud, but only after the preset has
+        // been changed. So check this first to not change anything.
+        if race.partner().await?.is_none() {
+            return Err(peq::Error::NoPartner.into());
+        }
 
         let curve = self.airoha_curve(gains).await?;
 
@@ -1292,6 +1299,34 @@ mod test {
         // Preview is not supported.
         let result = service.preview_custom_eq(&[0.0; 5]).await;
         assert!(matches!(result, Err(Error::Unsupported)));
+    }
+
+    #[tokio::test]
+    async fn test_set_custom_eq_no_partner() {
+        use airoha::race::{self, FrameKind};
+        use futures::FutureExt;
+
+        let (host, device) = tokio::io::duplex(1024);
+        let mut client = Client::new(gaia::Codec::new(4).wrap(host));
+        let (race, mut port) = race::channel();
+        let service = Service::new(client.handle()).with_race(race);
+        tokio::spawn(async move { client.run().await });
+        let mut device = gaia::Codec::new(4).wrap(device);
+
+        let fake = async {
+            respond(&mut device, 0x00, &[0x02]).await;
+
+            let destinations = port.outgoing.recv().await.unwrap();
+            assert_eq!(destinations.command, race::CMD_RELAY_DESTINATIONS);
+            port.incoming.send(race::Frame::new(FrameKind::Response, 0x0d00, &[0x00, 0x00][..])).unwrap();
+        };
+
+        let (result, ()) = tokio::join!(service.set_custom_eq(&[1.0, 0.0, 0.0, 0.0, 0.0]), fake);
+        assert!(matches!(result, Err(Error::Peq(airoha::peq::Error::NoPartner))));
+
+        // Neither the preset nor the curve has been changed.
+        assert!(device.next().now_or_never().is_none());
+        assert!(port.outgoing.try_recv().is_err());
     }
 
     #[tokio::test]
