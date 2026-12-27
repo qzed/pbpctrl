@@ -4,6 +4,7 @@
 //! Usage:
 //!   cargo run -p headphones --example headphones_manage
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -14,7 +15,7 @@ use headphones::manager::{ManagedDevice, State};
 use headphones::{Manager, Registry};
 
 
-/// Interval for reading values that devices do not report changes of.
+/// Interval for reading the values again, as devices do not report all changes.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
 
@@ -46,13 +47,23 @@ async fn print_powered(manager: &Manager) {
 async fn print_devices(manager: &Manager) {
     let mut devices = manager.watch_devices();
     let mut tasks = FuturesUnordered::new();
-    let mut count = 0;
+    let mut shown: HashMap<_, ManagedDevice> = HashMap::new();
 
     loop {
-        // Devices are only ever added.
-        for device in &devices.borrow_and_update()[count..] {
-            tasks.push(print_device(device.clone()));
-            count += 1;
+        // Devices are removed when they are unpaired.
+        let current = devices.borrow_and_update().clone();
+        shown.retain(|address, device| {
+            let listed = current.iter().any(|d| d.address() == *address);
+            if !listed {
+                println!("{}: removed", name(device));
+            }
+            listed
+        });
+
+        for device in current {
+            if shown.insert(device.address(), device.clone()).is_none() {
+                tasks.push(print_device(device));
+            }
         }
 
         tokio::select! {
@@ -62,12 +73,16 @@ async fn print_devices(manager: &Manager) {
     }
 }
 
+fn name(device: &ManagedDevice) -> String {
+    device.status().name.unwrap_or_else(|| device.address().to_string())
+}
+
 async fn print_device(device: ManagedDevice) {
     let mut watch = device.watch();
 
     loop {
         let status = watch.borrow_and_update().clone();
-        let name = status.name.unwrap_or_else(|| device.address().to_string());
+        let name = name(&device);
         let state = status.state;
         println!("{name}: {state:?}");
         if let Some(err) = &status.error {
