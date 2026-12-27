@@ -350,6 +350,7 @@ The information below has been verified on the AVENTHO 300 (firmware 1.0.24, fea
 
 The settings protocol is available via the RFCOMM service `54943f52-bd0d-48a0-855a-3b5471a6b4ab`.
 The headphones do not advertise Qualcomm's standard GAIA UUID.
+Unlike the AMIRON 300, they accept several connections to it at the same time: While the app is connected, another host can connect as well, and reads settings as changed in the app (verified with the sidetone).
 
 ### Differences to the AMIRON 300
 
