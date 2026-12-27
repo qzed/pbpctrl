@@ -31,6 +31,21 @@ impl Debug for Address {
     }
 }
 
+#[cfg(feature = "serde")]
+impl serde::Serialize for Address {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Address {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = <String as serde::Deserialize>::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
+
 impl FromStr for Address {
     type Err = ParseAddressError;
 
@@ -98,5 +113,16 @@ mod test {
         for address in invalid {
             assert_eq!(address.parse::<Address>(), Err(ParseAddressError), "{address}");
         }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn test_serde() {
+        let address = Address::new([0x00, 0x11, 0x22, 0xaa, 0xbb, 0xcc]);
+        let json = serde_json::to_value(address).unwrap();
+
+        assert_eq!(json, "00:11:22:AA:BB:CC");
+        assert_eq!(serde_json::from_value::<Address>(json).unwrap(), address);
+        assert!(serde_json::from_str::<Address>("\"00:11\"").is_err());
     }
 }
