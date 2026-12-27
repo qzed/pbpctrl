@@ -127,7 +127,17 @@ where
 }
 
 
-/// Access to the default Bluetooth adapter of the system.
+/// Wait until Bluetooth is turned on. Returns immediately if it already is.
+///
+/// Use this if [`Session::new()`] fails with [`Error::PoweredOff`]. On macOS, this also
+/// asks the user for permission, if they have not decided yet.
+pub async fn wait_powered_on() -> Result<()> {
+    platform::wait_powered_on().await
+}
+
+
+/// Access to the default Bluetooth adapter of the system. Can be used until Bluetooth is
+/// turned off.
 #[derive(Debug, Clone)]
 pub struct Session(platform::Session);
 
@@ -270,5 +280,6 @@ mod test {
 
         fn check_function<T: Send>(_: impl FnOnce() -> T) {}
         check_function(wait_closed);
+        check_function(wait_powered_on);
     }
 }

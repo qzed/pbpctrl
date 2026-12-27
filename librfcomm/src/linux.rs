@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use bluer::{ErrorKind, InternalErrorKind};
+use bluer::{AdapterEvent, AdapterProperty, ErrorKind, InternalErrorKind, SessionEvent};
 use bluer::rfcomm::{Profile, ProfileHandle, ReqError, Role, SocketAddr};
 
 use futures::StreamExt;
@@ -35,6 +35,44 @@ where
 pub async fn wait_closed() -> Result<()> {
     // Sockets are closed on drop, and the system cleans up everything else.
     Ok(())
+}
+
+
+pub async fn wait_powered_on() -> Result<()> {
+    let session = bluer::Session::new().await.map_err(error)?;
+
+    // Subscribe first, so that we do not miss any changes. Same for the adapter below.
+    let mut adapters = session.events().await.map_err(error)?
+        .filter(|event| std::future::ready(matches!(event, SessionEvent::AdapterAdded(_))))
+        .boxed();
+
+    loop {
+        match session.default_adapter().await {
+            Ok(adapter) => {
+                let mut powered = adapter.events().await.map_err(error)?
+                    .filter(|event| std::future::ready(is_powered(event) == Some(true)))
+                    .boxed();
+
+                if adapter.is_powered().await.map_err(error)? || powered.next().await.is_some() {
+                    return Ok(());
+                }
+
+                // The adapter has been removed, so use the next one.
+            }
+            Err(err) if err.kind == ErrorKind::NotFound => {
+                adapters.next().await.ok_or_else(|| Error::Other("Bluetooth service stopped".into()))?;
+            }
+            Err(err) => return Err(error(err)),
+        }
+    }
+}
+
+/// Whether the adapter has been turned on or off, if this is what has changed.
+fn is_powered(event: &AdapterEvent) -> Option<bool> {
+    match event {
+        AdapterEvent::PropertyChanged(AdapterProperty::Powered(on)) => Some(*on),
+        _ => None,
+    }
 }
 
 

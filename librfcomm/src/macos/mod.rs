@@ -4,6 +4,7 @@
 //! the main thread. Therefore, it is only ever accessed from the main thread,
 //! see [`on_main()`]. Its objects never leave that thread.
 
+mod central;
 mod link;
 mod sdp;
 
@@ -21,15 +22,16 @@ use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::MainThreadMarker;
 use objc2::msg_send;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2_core_bluetooth::{CBManager, CBManagerAuthorization};
 use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
 use objc2_foundation::NSString;
-use objc2_io_bluetooth::{BluetoothDeviceAddress, IOBluetoothDevice, IOBluetoothHostController};
+use objc2_io_bluetooth::{BluetoothDeviceAddress, IOBluetoothDevice};
 
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use crate::{Address, DeviceInfo, Error, Result, Target};
+
+use central::Central;
 
 
 /// Status code used by IOBluetooth.
@@ -84,6 +86,10 @@ where
 pub async fn wait_closed() -> Result<()> {
     check_running().await?;
     link::wait_unused().await
+}
+
+pub async fn wait_powered_on() -> Result<()> {
+    Central::new().wait_powered(true).await
 }
 
 /// Stops the event loop in [`run()`] on drop.
@@ -144,31 +150,11 @@ pub struct Session;
 
 impl Session {
     pub async fn new() -> Result<Self> {
-        // Everything else requires a session, so it is sufficient to do this once.
+        // Everything else requires a session, so it is sufficient to do this once. Do
+        // it first, to not bother the user if this cannot work anyway.
         check_running().await?;
 
-        let authorization = authorization();
-
-        if authorization == CBManagerAuthorization::Denied || authorization == CBManagerAuthorization::Restricted {
-            return Err(Error::PermissionDenied);
-        }
-
-        let is_powered_off = on_main(|| {
-            const POWERED_OFF: i32 = 0;
-
-            // SAFETY: We are on the main thread. The bindings use the wrong type for
-            // the state, causing a panic if debug assertions are enabled.
-            unsafe {
-                IOBluetoothHostController::defaultController().is_some_and(|controller| {
-                    let state: i32 = msg_send![&controller, powerState];
-                    state == POWERED_OFF
-                })
-            }
-        }).await?;
-
-        // The state is not reliable if the user has not been asked for permission
-        // yet. This is done by the system, once we access any devices.
-        if authorization == CBManagerAuthorization::AllowedAlways && is_powered_off {
+        if !Central::new().is_powered_on().await? {
             return Err(Error::PoweredOff);
         }
 
@@ -196,11 +182,6 @@ impl Session {
     pub fn device(&self, address: Address) -> Result<Device> {
         Ok(Device { address })
     }
-}
-
-fn authorization() -> CBManagerAuthorization {
-    // SAFETY: This does not have any requirements and can be called anywhere.
-    unsafe { CBManager::authorization_class() }
 }
 
 
@@ -243,20 +224,12 @@ impl Device {
     }
 
     pub async fn connect(&self, target: Target) -> Result<Stream> {
-        let result = self.try_connect(target).await;
-
-        // Depending on the state, connecting may just time out if we are not
-        // allowed to do so.
-        if result.is_err() && authorization() != CBManagerAuthorization::AllowedAlways {
-            return Err(Error::PermissionDenied);
-        }
-
-        result
-    }
-
-    async fn try_connect(&self, target: Target) -> Result<Stream> {
         const RETRY_DELAY: Duration = Duration::from_secs(1);
         const MAX_TRIES: u32 = 3;
+
+        // The user may have changed this since the session has been created. Connecting
+        // may just time out in that case.
+        central::check_permission()?;
 
         // Opening a channel should not take long once we are connected.
         sdp::connect(self.address).await?;
