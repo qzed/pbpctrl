@@ -1095,7 +1095,7 @@ async fn cmd_monitor_changes(ctx: &Ctx, watch: Watch) -> Result<()> {
 }
 
 /// Keep the store in sync with the device, reconnecting when the connection
-/// is lost.
+/// is lost or the device does not respond any more.
 async fn sync(ctx: &Ctx, store: &Store, connection: Connection) -> Result<()> {
     let mut connection = Some(connection);
 
@@ -1110,12 +1110,20 @@ async fn sync(ctx: &Ctx, store: &Store, connection: Connection) -> Result<()> {
         };
 
         match drive(&mut driver, async { Err::<(), _>(store.sync(&device).await.into()) }).await {
-            Err(err) if is_connection_lost(&err) => {
-                tracing::debug!("connection lost: {err:#}");
-                eprintln!("Connection lost, reconnecting...");
-            },
+            Err(err) if is_unreachable(&err) => print_unreachable(&err),
             result => return result,
         }
+    }
+}
+
+/// Tell why the device is connected again.
+fn print_unreachable(err: &anyhow::Error) {
+    tracing::debug!("device not reachable: {err:#}");
+
+    if is_connection_lost(err) {
+        eprintln!("Connection lost, reconnecting...");
+    } else {
+        eprintln!("The device does not respond, reconnecting...");
     }
 }
 
@@ -1209,13 +1217,23 @@ async fn cmd_monitor(ctx: &Ctx, id: &str, params: &[String]) -> Result<()> {
     // Last reported record, to start with its state after reconnecting.
     let mut last: Option<Record> = None;
 
+    // Action restoring the normal operation of the device, and whether this is
+    // needed, as it may still be in the state for monitoring.
+    let mut recovery: Option<ActionId> = None;
+    let mut unclear = false;
+
     loop {
         let reconnected = connection.is_none();
         let (device, mut driver) = match connection.take() {
             Some(connection) => connection,
             None => tokio::select! {
                 res = ctx.found.reconnect() => res?,
-                _ = ctx.stop.cancelled() => return Ok(()),
+                _ = ctx.stop.cancelled() => {
+                    if let Some(recovery) = &recovery {
+                        recover(ctx, recovery).await;
+                    }
+                    return Ok(());
+                },
             },
         };
 
@@ -1238,7 +1256,9 @@ async fn cmd_monitor(ctx: &Ctx, id: &str, params: &[String]) -> Result<()> {
                 params = monitor.resume(params, last);
             }
 
+            recovery.clone_from(&monitor.recovery);
             let mut records = device.monitor(&id, params, ctx.stop.clone()).await?;
+            unclear = false;
 
             if !reconnected {
                 eprintln!("Monitoring, press Ctrl-C to stop...");
@@ -1259,12 +1279,20 @@ async fn cmd_monitor(ctx: &Ctx, id: &str, params: &[String]) -> Result<()> {
             anyhow::Ok(())
         };
 
-        match drive(&mut driver, task).await {
-            Err(err) if is_connection_lost(&err) && !ctx.stop.is_cancelled() => {
-                tracing::debug!("connection lost: {err:#}");
-                eprintln!("Connection lost, reconnecting...");
+        let result = drive(&mut driver, task).await;
+        unclear |= result.as_ref().is_err_and(is_unreachable);
+
+        // Close the connection, so that the device can be connected again.
+        drop((device, driver));
+
+        match result {
+            Err(err) if is_connection_lost(&err) && !ctx.stop.is_cancelled() => print_unreachable(&err),
+            result => {
+                if unclear && let Some(recovery) = &recovery {
+                    recover(ctx, recovery).await;
+                }
+                return result;
             },
-            result => return result,
         }
     }
 }
