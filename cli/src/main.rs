@@ -25,6 +25,9 @@ use output::print_line;
 /// Time limit for connecting to a device.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Time limit for connecting again to restore a device.
+const RECOVER_TIMEOUT: Duration = Duration::from_secs(60);
+
 
 fn main() -> ExitCode {
     // Print log messages to stderr, so that the output can be used with pipes.
@@ -205,34 +208,15 @@ async fn connect(found: &Found) -> Result<Connection> {
         .context("failed to connect to the device")
 }
 
-/// Connect to the device again after the connection has been lost.
-async fn reconnect(found: &Found) -> Result<Connection> {
-    const MAX_TRIES: u32 = 20;
-    const RETRY_DELAY: Duration = Duration::from_secs(3);
-    const TIMEOUT: Duration = Duration::from_secs(10);
-
-    for i in 1..=MAX_TRIES {
-        // Devices tend to refuse new connections for a couple of seconds
-        // after a connection has been reset.
-        tokio::time::sleep(RETRY_DELAY).await;
-
-        match tokio::time::timeout(TIMEOUT, found.connect()).await {
-            Ok(Ok(connection)) => return Ok(connection),
-            Ok(Err(err)) => tracing::debug!("failed to reconnect ({i}/{MAX_TRIES}): {err:#}"),
-            Err(_) => tracing::debug!("failed to reconnect ({i}/{MAX_TRIES}): timed out"),
-        }
-    }
-
-    anyhow::bail!("failed to reconnect")
-}
-
 /// Restore the normal operation of the device with the given action after
 /// the connection has been lost while it was changed, e.g. during a test.
 async fn recover(ctx: &Ctx, action: &ActionId) {
     eprintln!("Connection lost, reconnecting to restore the device...");
 
     let task = async {
-        let (device, mut driver) = reconnect(&ctx.found).await?;
+        let (device, mut driver) = tokio::time::timeout(RECOVER_TIMEOUT, ctx.found.reconnect()).await
+            .map_err(|_| anyhow::anyhow!("timed out reconnecting to the device"))??;
+
         let task = async { Ok(device.run(action, Record::new(), CancellationToken::new()).await?) };
         drive(&mut driver, task).await
     };
@@ -1053,7 +1037,7 @@ async fn sync(ctx: &Ctx, store: &Store, connection: Connection) -> Result<()> {
         let (device, mut driver) = match connection.take() {
             Some(connection) => connection,
             None => {
-                let connection = reconnect(&ctx.found).await?;
+                let connection = ctx.found.reconnect().await?;
                 eprintln!("Reconnected.");
                 connection
             },
@@ -1167,7 +1151,7 @@ async fn cmd_monitor(ctx: &Ctx, id: &str, params: &[String]) -> Result<()> {
         let (device, mut driver) = match connection.take() {
             Some(connection) => connection,
             None => tokio::select! {
-                res = reconnect(&ctx.found) => res?,
+                res = ctx.found.reconnect() => res?,
                 _ = ctx.stop.cancelled() => return Ok(()),
             },
         };
