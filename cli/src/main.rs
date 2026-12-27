@@ -1280,18 +1280,27 @@ async fn cmd_monitor(ctx: &Ctx, id: &str, params: &[String]) -> Result<()> {
         };
 
         let result = drive(&mut driver, task).await;
+
+        // Connected again, but not monitoring again.
+        let is_restarting = unclear;
         unclear |= result.as_ref().is_err_and(is_unreachable);
 
         // Close the connection, so that the device can be connected again.
         drop((device, driver));
 
         match result {
-            Err(err) if is_connection_lost(&err) && !ctx.stop.is_cancelled() => print_unreachable(&err),
+            Err(err) if !ctx.stop.is_cancelled()
+                && (is_connection_lost(&err) || (is_restarting && is_unreachable(&err))) =>
+            {
+                print_unreachable(&err);
+            },
             result => {
                 if unclear && let Some(recovery) = &recovery {
                     recover(ctx, recovery).await;
                 }
-                return result;
+
+                // Same as when stopped while connecting again.
+                return if is_restarting && ctx.stop.is_cancelled() { Ok(()) } else { result };
             },
         }
     }
