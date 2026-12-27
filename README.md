@@ -48,6 +48,9 @@ On macOS, the terminal app you run `hpctl` from needs permission to use Bluetoot
 macOS asks for this when you first run it.
 You can change this later in System Settings under Privacy & Security → Bluetooth.
 
+Some devices, such as the AMIRON 300, only accept a single connection for accessing settings.
+If `hpctl` cannot connect, close other apps for the device, e.g. the one of the vendor on your phone.
+
 By default, `hpctl` uses the first connected supported device.
 Use `hpctl devices` to list the paired supported devices, and `--device <address>` to choose one.
 

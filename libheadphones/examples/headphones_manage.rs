@@ -70,6 +70,9 @@ async fn print_device(device: ManagedDevice) {
         let name = status.name.unwrap_or_else(|| device.address().to_string());
         let state = status.state;
         println!("{name}: {state:?}");
+        if let Some(err) = &status.error {
+            println!("{name}: failed to connect: {err}");
+        }
 
         let print_changes = async {
             if let (State::Ready, Some(store)) = (state, status.store) {

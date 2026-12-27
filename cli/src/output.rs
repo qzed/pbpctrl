@@ -233,6 +233,7 @@ pub fn access(property: &PropertyInfo) -> String {
 pub fn error_kind(err: &Error) -> &'static str {
     match err {
         Error::Bluetooth(_) => "bluetooth",
+        Error::NotAccepted(_) => "not-accepted",
         Error::NoBackend => "no-backend",
         Error::Unsupported => "unsupported",
         Error::UnknownProperty(_) => "unknown-property",

@@ -205,7 +205,10 @@ async fn find_device(session: &rfcomm::Session, registry: &Registry, address: Op
 
 async fn connect(found: &Found) -> Result<Connection> {
     tokio::time::timeout(CONNECT_TIMEOUT, found.connect()).await
-        .map_err(|_| anyhow::anyhow!("timed out connecting to the device, try reconnecting it"))?
+        .unwrap_or_else(|_| Err(match found.info.connected {
+            true => Error::not_accepted(rfcomm::Error::Timeout),
+            false => Error::bluetooth(rfcomm::Error::Timeout),
+        }))
         .context("failed to connect to the device")
 }
 

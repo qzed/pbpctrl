@@ -206,7 +206,7 @@ impl Manager {
 
         let mut lost = false;
         loop {
-            let (device, mut driver) = connect(&*target, lost).await;
+            let (device, mut driver) = connect(&*target, lost, |err| managed.failed(err)).await;
 
             let err = tokio::select! {
                 res = &mut driver => res.err().unwrap_or(Error::ConnectionLost(None)),
@@ -291,6 +291,12 @@ pub struct Status {
 
     /// The connected device, while [`State::Ready`].
     pub device: Option<Device>,
+
+    /// Why the last attempt to connect has failed, while
+    /// [`State::Connecting`] or [`State::Reconnecting`], e.g.
+    /// [`Error::NotAccepted`] if the device may be in use by another app. The
+    /// manager keeps trying.
+    pub error: Option<Arc<Error>>,
 }
 
 /// A device of a [`Manager`]. Cheap to clone, all clones share the same status.
@@ -307,7 +313,7 @@ struct ManagedInner {
 
 impl ManagedDevice {
     fn new(address: Address, backend: &'static str, name: Option<String>) -> Self {
-        let status = Status { name, state: State::Disconnected, store: None, device: None };
+        let status = Status { name, state: State::Disconnected, store: None, device: None, error: None };
         let inner = ManagedInner { address, backend, status: watch::Sender::new(status) };
 
         Self { inner: Arc::new(inner) }
@@ -390,6 +396,7 @@ impl ManagedDevice {
                 self.inner.status.send_modify(|s| {
                     s.state = State::Ready;
                     s.device = Some(device.clone());
+                    s.error = None;
                 });
             }
 
@@ -405,11 +412,17 @@ impl ManagedDevice {
     /// Update the state to one without a connection.
     fn disconnected(&self, state: State) {
         self.inner.status.send_if_modified(|status| {
-            let changed = status.state != state;
+            let changed = status.state != state || status.error.is_some();
             status.state = state;
             status.device = None;
+            status.error = None;
             changed
         });
+    }
+
+    /// An attempt to connect has failed.
+    fn failed(&self, err: Error) {
+        self.inner.status.send_modify(|status| status.error = Some(Arc::new(err)));
     }
 
     fn rename(&self, name: Option<String>) {
@@ -461,7 +474,7 @@ async fn reconnect_with(system: &dyn System, target: &dyn Target) -> Result<Conn
             let _ = connected.wait_for(|connected| *connected).await;
 
             tokio::select! {
-                connection = connect(target, true) => return connection,
+                connection = connect(target, true, |_| {}) => return connection,
                 _ = connected.wait_for(|connected| !*connected) => {},
             }
         }
@@ -475,7 +488,8 @@ async fn reconnect_with(system: &dyn System, target: &dyn Target) -> Result<Conn
 
 /// Connect to a device that is connected to the system, trying until it
 /// succeeds. Waits before the first attempt if a connection has just been lost.
-async fn connect(target: &dyn Target, lost: bool) -> Connection {
+/// Calls `failed` with the error of each failed attempt.
+async fn connect(target: &dyn Target, lost: bool, failed: impl Fn(Error)) -> Connection {
     let address = target.address();
     let mut backoff = Backoff::new();
 
@@ -484,11 +498,14 @@ async fn connect(target: &dyn Target, lost: bool) -> Connection {
     }
 
     loop {
-        match timeout(CONNECT_TIMEOUT, target.connect()).await {
+        let err = match timeout(CONNECT_TIMEOUT, target.connect()).await {
             Ok(Ok(connection)) => return connection,
-            Ok(Err(err)) => tracing::debug!(%address, "failed to connect: {err}"),
-            Err(_) => tracing::debug!(%address, "failed to connect: timed out"),
-        }
+            Ok(Err(err)) => err,
+            Err(_) => Error::not_accepted(rfcomm::Error::Timeout),
+        };
+
+        tracing::debug!(%address, "failed to connect: {err}");
+        failed(err);
 
         backoff.wait().await;
     }
@@ -1000,6 +1017,38 @@ mod test {
         *fake.0.stuck.lock().unwrap() = false;
         wait(&device, State::Ready).await;
         assert_eq!(fake.attempts(), 7);
+    }
+
+    /// Failed attempts are reported while trying again.
+    #[tokio::test(start_paused = true)]
+    async fn test_connect_error() {
+        let fake = Fake::default();
+        *fake.0.connect_failures.lock().unwrap() = 1;
+        *fake.0.stuck.lock().unwrap() = true;
+
+        let (manager, _task) = start(&fake).await;
+        fake.event(rfcomm::Event::Connected(HEADPHONES));
+        let device = first_device(&manager).await;
+        assert!(wait(&device, State::Connecting).await.error.is_none());
+
+        // The attempt is aborted, e.g. as the device is in use.
+        let status = device.watch().wait_for(|s| s.error.is_some()).await.unwrap().clone();
+        assert_eq!(status.state, State::Connecting);
+        assert!(matches!(*status.error.unwrap(), Error::NotAccepted(_)));
+
+        // Replaced by the error of the next one.
+        *fake.0.stuck.lock().unwrap() = false;
+        device.watch().wait_for(|s| matches!(s.error.as_deref(), Some(Error::NoResponse))).await.unwrap();
+
+        assert!(wait(&device, State::Ready).await.error.is_none());
+
+        // Not kept when the device is disconnected.
+        *fake.0.stuck.lock().unwrap() = true;
+        fake.close();
+        let status = device.watch().wait_for(|s| s.error.is_some()).await.unwrap().clone();
+        assert_eq!(status.state, State::Reconnecting);
+        fake.event(rfcomm::Event::Disconnected(HEADPHONES));
+        assert!(wait(&device, State::Disconnected).await.error.is_none());
     }
 
     /// The services may not be known right after the device is connected.

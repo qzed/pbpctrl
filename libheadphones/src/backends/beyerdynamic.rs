@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::action::{ActionInfo, Record};
 use crate::backend::{ChangeStream, Connection, DeviceOps};
+use crate::backends::connect_error;
 use crate::change::Change;
 use crate::description::Description;
 use crate::info::Battery;
@@ -50,7 +51,7 @@ impl Backend for Beyerdynamic {
         async move {
             let transport = Transport::detect(info).ok_or(Error::Unsupported)?;
 
-            let stream = device.connect(transport.uuid()).await.map_err(Error::bluetooth)?;
+            let stream = device.connect(transport.uuid()).await.map_err(|err| connect_error(info, err))?;
             let (mut client, service) = beyerdynamic::connect(stream, transport);
 
             let driver: Driver = Box::pin(async move {

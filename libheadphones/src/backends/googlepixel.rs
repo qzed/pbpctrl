@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::action::{ActionInfo, MonitorInfo, Record};
 use crate::backend::{ChangeStream, Connection, DeviceOps, RecordStream};
-use crate::backends::until_error;
+use crate::backends::{connect_error, until_error};
 use crate::change::Change;
 use crate::description::Description;
 use crate::info::Battery;
@@ -45,10 +45,10 @@ impl Backend for GooglePixel {
     fn connect<'a>(
         &'a self,
         device: &'a rfcomm::Device,
-        _info: &'a rfcomm::DeviceInfo,
+        info: &'a rfcomm::DeviceInfo,
     ) -> BoxFuture<'a, Result<Connection, Error>> {
         async move {
-            let stream = device.connect(googlepixel::UUID).await.map_err(Error::bluetooth)?;
+            let stream = device.connect(googlepixel::UUID).await.map_err(|err| connect_error(info, err))?;
             let (mut client, service) = googlepixel::connect(stream).await?;
 
             let driver: Driver = Box::pin(async move {

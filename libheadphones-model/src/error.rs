@@ -18,6 +18,12 @@ pub enum Error {
     /// Bluetooth error, e.g. when connecting.
     Bluetooth(Source),
 
+    /// The device is connected to this system, but does not accept a
+    /// connection for accessing it. It may be in use by another app, also on
+    /// another system, as some devices only accept a single connection.
+    /// Systems do not always tell why it failed, so this is not certain.
+    NotAccepted(Source),
+
     /// No backend supports the device.
     NoBackend,
 
@@ -79,6 +85,12 @@ impl Error {
         Self::Bluetooth(Box::new(err))
     }
 
+    /// Wrap a Bluetooth error that a connected device does not accept a
+    /// connection.
+    pub fn not_accepted(err: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::NotAccepted(Box::new(err))
+    }
+
     /// Wrap an error of a vendor crate that the connection has been lost.
     pub fn connection_lost(err: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self::ConnectionLost(Some(Box::new(err)))
@@ -105,6 +117,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Bluetooth(err) => write!(f, "{err}"),
+            Self::NotAccepted(err) => write!(f, "{err}, it may be in use by another app"),
             Self::NoBackend => write!(f, "the device is not supported"),
             Self::Unsupported => write!(f, "not supported by the device"),
             Self::UnknownProperty(id) => write!(f, "the device has no setting or state '{id}'"),
@@ -130,7 +143,9 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             // Shown as this error, see above.
-            Self::Bluetooth(err) | Self::Backend(err) | Self::Rejected(Some(err)) => err.source(),
+            Self::Bluetooth(err) | Self::NotAccepted(err) | Self::Backend(err) | Self::Rejected(Some(err)) => {
+                err.source()
+            },
             Self::ConnectionLost(Some(err)) => Some(err.as_ref()),
             _ => None,
         }
