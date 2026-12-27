@@ -78,7 +78,11 @@ compile_error!("only Linux and macOS are supported");
 /// for all programs until the device disconnects.
 ///
 /// GUI applications do not need this, as their toolkit already runs the event loop
-/// of the main thread. Use this crate from a Tokio runtime on another thread there.
+/// of the main thread. Use this crate from a Tokio runtime on another thread there,
+/// and wait for [`wait_closed()`] before exiting. Connections continue to work while
+/// a menu is open or a control is being dragged. On macOS, however, they stall while
+/// anything run via the main dispatch queue blocks, including menus and modal dialogs
+/// opened from there. Open these from an event handler or timer instead.
 ///
 /// # Panics
 ///
@@ -91,6 +95,22 @@ where
     T: Send + 'static,
 {
     platform::run(f)
+}
+
+/// Wait until all connections that are not used any more have been closed.
+///
+/// Connections are closed in the background after dropping their [`Stream`], or the
+/// future returned by [`Device::connect()`]. GUI applications on macOS should drop
+/// these and then wait for this before exiting, see [`run()`] for the reason. Takes a
+/// few seconds at most. Does not wait for connections that are still in use.
+///
+/// The event loop of the main thread has to keep running in the meantime. Do not
+/// block that thread to wait for this. For example, return `terminateLater` from
+/// `applicationShouldTerminate`.
+///
+/// Not needed when using [`run()`], and does nothing on Linux.
+pub async fn wait_closed() -> Result<()> {
+    platform::wait_closed().await
 }
 
 /// Run an async function to completion on the current thread.
@@ -247,5 +267,8 @@ mod test {
 
         check_future(|device| async move { device.info().await });
         check_future(|device| async move { device.connect(Target::Channel(1)).await });
+
+        fn check_function<T: Send>(_: impl FnOnce() -> T) {}
+        check_function(wait_closed);
     }
 }

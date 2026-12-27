@@ -32,6 +32,11 @@ where
     crate::block_on(f)
 }
 
+pub async fn wait_closed() -> Result<()> {
+    // Sockets are closed on drop, and the system cleans up everything else.
+    Ok(())
+}
+
 
 #[derive(Debug, Clone)]
 pub struct Session {
