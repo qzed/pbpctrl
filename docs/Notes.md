@@ -103,7 +103,7 @@ Below, messages are given as group and command in hexadecimal.
 
 ### Touch and Hold
 
-This needs to be set to the assistant (`hpctl set gesture-control`), and the host needs to open a session first (see [here][gsound-prism] for the messages).
+This needs to be set to the assistant (`hpctl set touch-left-long-press assistant`, or `right` for the other bud), and the host needs to open a session first (see [here][gsound-prism] for the messages).
 - When touching the bud, it sends `0109` with gesture 3 on the control channel and immediately starts streaming audio.
 - After about 0.6 s, it sends `0109` with gesture 1, directly followed by gesture 33.
   The host accepts this via `0811`, after which the buds play a chime.
@@ -200,9 +200,9 @@ Commands used by the app and verified with the buds (read / write):
 | `37` | `38` | Adaptive ANC | 1: on, 0: off |
 | `41` | | Remaining battery time | Hours and minutes for left and right bud, e.g. `09 1e 09 00` for 9:30 h and 9:00 h, `ff ff` if not available |
 | | `48` | Media control | 0: play/pause, 1: previous, 2: next track |
-| `44` | `45` | EQ preset | 0: off, 5: custom ("My EQ"), 6, 8, 9, 10: presets (according to PairFree bass, loudness, neutral, speech) |
+| `44` | `45` | EQ preset | 0: off, 5: custom ("My EQ"), 6, 8, 9, 10: presets (according to PairFree bass, loudness, neutral, speech), 7: smooth treble as on the AVENTHO 300 (accepted, and returned when reading it) |
 | `49` | | Play status | 0: playing, 1: paused, also sent as notification when it changes (see below) |
-| `4a` | `4b` | Device name | UTF-8 string without terminator, 1 to 31 bytes (the app allows up to 30). The buds restart right after a write and close the connection, usually without responding. |
+| `4a` | `4b` | Device name | UTF-8 string without terminator, 1 to 31 bytes (the app allows up to 30). The buds restart right after a write and close the connection, usually without responding. With one bud in the closed case, writing the name that they already have did not restart them; whether they apply a different one is not known. |
 | `4c` | `4d` | Auto-off timer | Minutes: 15, 30, 60, 120, or 0 for never (as offered by the app) |
 | `4e` | `4f` | Voice assistant | 0: default assistant of the phone, 1: none (according to the app) |
 | `59` | `5a` | Touch controls | Pairs of slot `(side << 5) \| gesture` and action, always written as a whole (see below) |
