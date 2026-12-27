@@ -954,9 +954,6 @@ impl Service {
     async fn set_anc_mode(&self, value: SettingValue, payload: Bytes) -> Result<(), Error> {
         let id = SettingId::AncMode;
 
-        // Subscribe before sending the command so that we cannot miss the
-        // notification.
-        let mut notifications = self.handle.notifications()?;
         self.register_notifications().await?;
 
         let settles = self.model().await? != Model::Aventho300;
@@ -970,39 +967,19 @@ impl Service {
             written = Some(guard);
         }
 
-        let notified = async {
-            let command = CommandId::new(FEATURE, id.read_command());
-
-            while let Some(packet) = notifications.next().await {
-                if packet.vendor == VENDOR
-                    && packet.command == command
-                    && packet.kind == PacketKind::Notification
-                    && packet.payload == payload
-                {
-                    return;
-                }
-            }
-
-            // Disconnected: Let the call report the error.
-            std::future::pending().await
-        };
-
-        let response = tokio::select! {
-            // Poll the call first to make sure the command is queued.
-            biased;
-            result = self.write_raw(id.write_command(), payload.clone()) => Some(result?),
-            () = notified => None,
-        };
+        let command = CommandId::new(FEATURE, id.write_command());
+        let notification = (CommandId::new(FEATURE, id.read_command()), payload.clone());
+        let packet = self.handle.call_or_notified(VENDOR, command, payload, notification).await?;
 
         // The AMIRON 300 responds with the mode it is in afterwards, which is
         // the previous one if it does not switch, e.g. while a bud is not
         // worn. It still switches by touch then.
-        if let Some(response) = response
+        if packet.kind == PacketKind::Response
             && self.model().await? == Model::Amiron300
         {
-            let current = id.decode(&response).map_err(|_| Error::InvalidPayload {
+            let current = id.decode(&packet.payload).map_err(|_| Error::InvalidPayload {
                 command: id.write_command(),
-                payload: response.clone(),
+                payload: packet.payload.clone(),
             })?;
 
             if current != value {
