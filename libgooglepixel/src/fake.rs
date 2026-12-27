@@ -23,8 +23,12 @@ use tokio::time::Instant;
 use crate::Service;
 
 
-/// Channel between this host and the right bud.
-const CHANNEL: u32 = 19;
+/// Channels between this host and each bud.
+pub const LEFT: u32 = 19;
+pub const RIGHT: u32 = 21;
+
+/// Channel of the bud this host is connected to.
+const CHANNEL: u32 = RIGHT;
 
 /// Time until the response to a request arrives.
 pub const LATENCY: Duration = Duration::from_millis(50);
@@ -34,8 +38,14 @@ const DELAY: Duration = Duration::from_secs(60);
 
 /// Subscriptions, see [`Buds::report`].
 pub const QUIET_MODE: &str = "maestro_pw.Multipoint/SubscribeToQuietModeStatus";
+pub const EARTIP_FIT: &str = "maestro_pw.EartipFitTest/SubscribeToResults";
 pub const HEAD_GESTURES: &str = "maestro_pw.HeadGesture/SubscribeToResults";
 pub const SETTINGS: &str = "maestro_pw.Maestro/SubscribeToSettingsChanges";
+
+/// Key of a request in [`Buds::open`].
+fn key(request: &RpcPacket) -> (u32, u32, u32) {
+    (request.channel_id, request.service_id, request.method_id)
+}
 
 pub struct Buds {
     pub hold: Mutex<GestureControl>,
@@ -63,9 +73,9 @@ pub struct Buds {
     /// Number of requests changing something that the buds respond to too late.
     pub delayed: Mutex<u32>,
 
-    /// Requests that have not been responded to, i.e. subscriptions, by the
-    /// hashes of their service and method.
-    open: Mutex<HashMap<(u32, u32), RpcPacket>>,
+    /// Requests that have not been responded to, i.e. subscriptions, by their
+    /// channel and the hashes of their service and method.
+    open: Mutex<HashMap<(u32, u32, u32), RpcPacket>>,
 
     responses: mpsc::UnboundedSender<(Instant, RpcPacket)>,
     client: Mutex<Option<AbortHandle>>,
@@ -120,7 +130,7 @@ impl Buds {
                             buds.send(RpcPacket { status: status as _, ..request }, PacketType::ServerError);
                         },
                         None => {
-                            buds.open.lock().unwrap().insert((request.service_id, request.method_id), request);
+                            buds.open.lock().unwrap().insert(key(&request), request);
                         },
                     }
                 }
@@ -144,9 +154,9 @@ impl Buds {
     }
 
     /// Wait until the given stream is subscribed to.
-    async fn subscription(&self, path: &str) -> RpcPacket {
+    async fn subscription(&self, channel: u32, path: &str) -> RpcPacket {
         let path = Path::new(path);
-        let key = (path.service().hash(), path.method().hash());
+        let key = (channel, path.service().hash(), path.method().hash());
 
         loop {
             if let Some(request) = self.open.lock().unwrap().get(&key) {
@@ -156,16 +166,26 @@ impl Buds {
         }
     }
 
-    /// Send an item of the given stream.
+    /// Send an item of the given stream, as the bud this host is connected to.
     pub async fn report(&self, path: &str, item: &impl Message) {
-        let request = self.subscription(path).await;
+        self.report_from(CHANNEL, path, item).await;
+    }
+
+    /// Send an item of the given stream, as the bud with the given channel.
+    pub async fn report_from(&self, channel: u32, path: &str, item: &impl Message) {
+        let request = self.subscription(channel, path).await;
         self.send(RpcPacket { payload: item.encode_to_vec(), ..request }, PacketType::ServerStream);
     }
 
-    /// End the given stream.
+    /// End the given stream, as the bud this host is connected to.
     pub async fn end(&self, path: &str, status: Status) {
-        let request = self.subscription(path).await;
-        self.open.lock().unwrap().remove(&(request.service_id, request.method_id));
+        self.end_from(CHANNEL, path, status).await;
+    }
+
+    /// End the given stream, as the bud with the given channel.
+    pub async fn end_from(&self, channel: u32, path: &str, status: Status) {
+        let request = self.subscription(channel, path).await;
+        self.open.lock().unwrap().remove(&key(&request));
 
         let ty = if status == Status::Ok { PacketType::Response } else { PacketType::ServerError };
         self.send(RpcPacket { payload: Vec::new(), status: status as _, ..request }, ty);
@@ -239,6 +259,10 @@ impl Buds {
         if is("maestro_pw.HeadGesture/StartDetection") || is("maestro_pw.HeadGesture/EndDetection") {
             *self.detecting.lock().unwrap() = is("maestro_pw.HeadGesture/StartDetection");
             return self.done(request);
+        }
+
+        if is("maestro_pw.EartipFitTest/StartTest") || is("maestro_pw.EartipFitTest/EndTest") {
+            return Some(Ok(Vec::new()));
         }
 
         if is("maestro_pw.Maestro/GetHardwareInfo") {

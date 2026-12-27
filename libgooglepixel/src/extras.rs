@@ -740,9 +740,18 @@ async fn run_eartip_test(service: &mut EartipFitTestService) -> Result<EartipFit
         let mut last = None;
 
         while let Some(result) = stream.next().await {
-            let result = result?;
-            tracing::debug!(?result, "received eartip test result");
-            last = Some(result);
+            match result {
+                Ok(result) => {
+                    tracing::debug!(?result, "received eartip test result");
+                    last = Some(result);
+                },
+                // What the bud has measured counts, however it ends the stream.
+                Err(err) if last.is_some() => {
+                    tracing::debug!("the bud ended the eartip test with an error: {err}");
+                    break;
+                },
+                Err(err) => return Err(err.into()),
+            }
         }
 
         last.ok_or(Error::NoData)
@@ -857,6 +866,35 @@ mod test {
         *buds.silent.lock().unwrap() = false;
         service.end_eartip_fit_test().await.unwrap();
         assert!(!test_mode());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_fit_test() {
+        let (service, buds) = Buds::connect();
+
+        let run = async |left: Option<f32>, right: Option<f32>, status: Status| {
+            let respond = async {
+                for (channel, fit) in [(fake::LEFT, left), (fake::RIGHT, right)] {
+                    if let Some(fit_score) = fit {
+                        let result = EartipFitTestResult { fit_score, noise_score: 10.0 };
+                        buds.report_from(channel, fake::EARTIP_FIT, &result).await;
+                    }
+                    buds.end_from(channel, fake::EARTIP_FIT, status).await;
+                }
+            };
+
+            let (result, ()) = tokio::join!(service.test_eartip_fit(false, CancellationToken::new()), respond);
+            let fit = result.unwrap();
+
+            assert!(!*buds.test_mode.lock().unwrap());
+            (fit.left.verdict, fit.right.verdict)
+        };
+
+        // A result counts even if the bud ends the stream with an error.
+        for status in [Status::Ok, Status::Unavailable] {
+            assert_eq!(run(Some(120.0), Some(60.0), status).await, (FitVerdict::Good, FitVerdict::NeedsAdjustment));
+            assert_eq!(run(None, Some(120.0), status).await, (FitVerdict::NoResult, FitVerdict::Good));
+        }
     }
 
     #[tokio::test(start_paused = true)]

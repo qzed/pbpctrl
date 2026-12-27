@@ -956,12 +956,17 @@ impl SubscriptionState {
     }
 }
 
-/// Whether a setting is available, based on the result of reading it.
+/// Whether a setting is available, based on the result of reading it. Fails if
+/// the buds could not be reached.
 fn is_available<T>(result: Result<T, Error>) -> Result<bool, Error> {
     match result {
         Ok(_) => Ok(true),
         Err(Error::Unsupported) => Ok(false),
-        Err(err) => Err(err),
+        Err(err) if err.is_unreachable() => Err(err),
+        Err(err) => {
+            tracing::debug!("the buds do not provide a setting: {err}");
+            Ok(false)
+        },
     }
 }
 
@@ -989,6 +994,19 @@ mod test {
     use maestro::service::settings::{GestureControl, RegularActionTarget};
 
     use crate::fake::{self, Buds, LATENCY};
+
+    /// Settings that cannot be read are left out, unless the buds cannot be
+    /// reached at all.
+    #[test]
+    fn test_is_available() {
+        let rpc = |err| Err::<(), _>(Error::Rpc(err));
+
+        assert!(is_available(Ok(())).unwrap());
+        assert!(!is_available::<()>(Err(Error::Unsupported)).unwrap());
+        assert!(!is_available(rpc(maestro::pwrpc::Error::invalid_argument("no value"))).unwrap());
+        assert!(is_available(rpc(maestro::pwrpc::Error::connection_lost("closed"))).is_err());
+        assert!(is_available::<()>(Err(Error::NoResponse)).is_err());
+    }
 
     /// The hold gestures of both buds are written at once.
     #[tokio::test(start_paused = true)]

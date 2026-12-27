@@ -236,7 +236,6 @@ impl StateValue {
             Self::RightWeeklyDose(_) => StateId::RightWeeklyDose,
         }
     }
-
 }
 
 impl fmt::Display for StateValue {

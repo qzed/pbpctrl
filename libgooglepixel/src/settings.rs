@@ -415,7 +415,6 @@ impl SettingId {
             Self::OobeIsFinished => "Whether setup in the app has been completed.",
         }
     }
-
 }
 
 /// Group of related settings, see [`SettingId::group`], or details, e.g.
@@ -553,8 +552,7 @@ pub enum Values {
     List(&'static [SettingValue]),
 
     /// Any combination of the given values, with at least `min` of them, as
-    /// one value of the setting. Its number form is a bit mask with the bit
-    /// of the number form of each value set.
+    /// one value of the setting.
     Flags { values: &'static [SettingValue], min: usize },
 }
 
@@ -709,7 +707,7 @@ impl SettingValue {
             Self::AncMode(AncState::Aware) => Some("Hear the surroundings."),
             Self::AncMode(AncState::Adaptive) => Some("Adjust the noise cancelling to the surroundings."),
             Self::HoldLeft(A::AncControl) | Self::HoldRight(A::AncControl) => {
-                Some("Switch between noise control modes, see anc-gesture-loop.")
+                Some("Switch between the noise control modes selected for this.")
             },
             Self::HoldLeft(A::AssistantQuery) | Self::HoldRight(A::AssistantQuery) => {
                 Some("Talk to the assistant of the connected phone.")

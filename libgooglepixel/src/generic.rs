@@ -496,7 +496,7 @@ impl SettingId {
                 number: ANC_INACTIVE,
                 name: ChoiceName::from_static("inactive"),
                 label: "Inactive".into(),
-                description: Some("No bud is worn, as detected with in-ear detection (wear-detection) on.".into()),
+                description: Some("No bud is worn, as detected with in-ear detection on.".into()),
                 read_only: true,
             });
             return ValueKind::Choice(choices);
