@@ -326,14 +326,27 @@ Realtime changes sent to the bud connected to the host are applied to both buds.
 
 The DSP plays one PEQ group at a time, each with its own coefficients, stored in a separate NVKey.
 NVKey `0xe402` lists the groups: their count (u16), then for each group the number of entries (u16) and entries of audio path (u16) and coefficient NVKey (u16).
-On the AMIRON 300, group 1 (coefficients `0xe410`) is flat, group 2 (`0xe411`) is the bass boost, groups 3 to 6 use `0xe412` to `0xe415`, and group 7 uses `0xe42c`, the custom curve.
+On the AMIRON 300, groups 1 to 6 (coefficients `0xe410` to `0xe415`) hold the presets, see below, and group 7 uses `0xe42c`, the custom curve.
 Groups 1 and 2 have a second entry with more sections, for an audio path other than A2DP.
 `0900 00 00 <group>` selects a group (response `00 00 <status>`), and `0901 00 00` reads it (response `00 00 00 <group>`).
 
-The EQ preset (command `45`) also selects a group: off and custom select group 1, bass boost selects group 2.
+The EQ preset (command `45`) also selects a group: off and custom select group 1, and the other presets the group given below.
 The custom preset therefore plays a flat curve after switching presets, until group 7 is selected again.
 The app does this by saving the curve again whenever a custom preset is chosen (verified by switching to off and back to a custom preset in the app, which stored the same coefficients and selected group 7).
 The order of the sample rates in `0xe42c` differs between saves by the app.
+
+The filters of the presets are the ones of the custom EQ with the following gains in dB, without the bands that have none.
+Our calculation gives exactly the same coefficients at 44.1, 48, and 96 kHz.
+Unlike for the custom curve, there are no coefficients for 88.2 kHz, but for sample rate ID 9, which is 192 kHz according to the filter frequencies.
+
+| Preset | Group | 150 Hz | 250 Hz | 1 kHz | 4 kHz | 8 kHz |
+|---|---|---|---|---|---|---|
+| Off | 1 | 0 | 0 | 0 | 0 | 0 |
+| Bass | 2 | 4.5 | 2 | 0 | 1.5 | 0 |
+| Smooth treble | 3 | 2 | 2.5 | 2 | -2 | -4 |
+| Loudness | 4 | 3.5 | 1.5 | -1.5 | 3 | 3 |
+| Neutral | 5 | -5 | 1 | 1 | 0 | -2 |
+| Speech | 6 | -3.5 | 1 | 3 | 0 | -6 |
 
 Each bud stores the preset on its own: If it is changed while the other bud cannot be reached, e.g. in the closed case, that one keeps the previous preset, also once it is back.
 The preset reported is that of the bud connected to the host, so that it may change when the buds switch roles.
@@ -430,6 +443,7 @@ It is available directly, without any of Qualcomm's setup commands (e.g. getting
 The bands are a low shelf (type `0a`) at 150 Hz, peaking filters (type `0d`) at 250 Hz, 1 kHz, and 4 kHz, and a high shelf (type `0b`) at 8 kHz, all with Q 0.707 (filter type names inferred).
 The app labels them 80 Hz, 250 Hz, 1 kHz, 4 kHz, and 12 kHz, and offers gains from -6 to 6 dB in steps of 0.5 dB.
 Gains only take effect while the custom EQ is selected (`45` with value 5).
+Command `05` returns the bands of the custom EQ also while another preset is selected, so the gains of the presets cannot be read this way.
 
 The beyerdynamic and Qualcomm preset selections are linked: Writing the beyerdynamic preset (`45`) causes an additional Music Processing response for command 3 (set selected preset), and reading either preset (`44` or Music Processing `02`) causes an additional response for the other one.
 A client must not mistake these for responses to its own pending commands.
