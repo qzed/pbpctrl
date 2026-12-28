@@ -22,7 +22,7 @@ use std::fmt;
 
 use gaia::VendorId;
 
-use crate::types::InvalidPayload;
+use crate::types::{EqPreset, InvalidPayload};
 
 
 /// Qualcomm's GAIA vendor ID.
@@ -49,6 +49,23 @@ pub const GAIN_STEP: f32 = 0.5;
 ///
 /// [`Model::custom_eq_frequencies`]: crate::types::Model::custom_eq_frequencies
 pub const FREQUENCIES: [f32; 5] = [150.0, 250.0, 1000.0, 4000.0, 8000.0];
+
+/// Gains of the presets of the AMIRON 300 for the bands of the custom EQ, in
+/// dB. The device does not report these, but the filters of the presets are
+/// exactly the ones of the custom EQ with these gains.
+pub(crate) fn amiron_preset_gains(preset: EqPreset) -> Option<&'static [f32]> {
+    let gains: &[f32; FREQUENCIES.len()] = match preset {
+        EqPreset::Off => &[0.0; FREQUENCIES.len()],
+        EqPreset::Bass => &[4.5, 2.0, 0.0, 1.5, 0.0],
+        EqPreset::Smooth => &[2.0, 2.5, 2.0, -2.0, -4.0],
+        EqPreset::Loudness => &[3.5, 1.5, -1.5, 3.0, 3.0],
+        EqPreset::Neutral => &[-5.0, 1.0, 1.0, 0.0, -2.0],
+        EqPreset::Speech => &[-3.5, 1.0, 3.0, 0.0, -6.0],
+        EqPreset::Custom | EqPreset::Unknown(_) => return None,
+    };
+
+    Some(gains)
+}
 
 /// Units of gain and Q values per dB and per 1, respectively, on the AVENTHO
 /// 300.
@@ -166,6 +183,71 @@ pub fn encode_gain(band: u8, gain: f32) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// The filters of the presets, as read from an AMIRON 300, are those we
+    /// calculate for a custom EQ with the same gains.
+    #[test]
+    fn test_amiron_presets() {
+        use airoha::peq::{Coefficients, Filter, FilterType, SampleRate};
+
+        // For 48 kHz, from NVKeys 0xe411 to 0xe415.
+        let presets: [(EqPreset, &[&str]); 5] = [
+            (EqPreset::Bass, &[
+                "0300906b0022279600492e6800d6938100a0e27c0062ff7f00ff568300667579",
+                "0066ad8200cbc67a00caff7f00ff36b000b44238003480ac009fd4400052f502",
+                "002e",
+            ]),
+            (EqPreset::Smooth, &[
+                "0500906b0022519700d7e86500e59b820035eb7a00faff7f00ffe681009f407c",
+                "00b9b18100baa77c00a9ff7f00ff1c8d00ffc1670095d48a00c25c6c0023ff7f",
+                "00ffe9ab00eb3042005cdcb0007dc3360056ff7f00ff52e00090f91a00c5f1d0",
+                "004be62100ee6a02007c",
+            ]),
+            (EqPreset::Loudness, &[
+                "0500906b00221a9600d3476800019f810068cb7c0063ff7f00ff2eb20031b733",
+                "0072c3aa0032d84400feff7f00ffc9d20065eb2000b753de00bfb71b001aff7f",
+                "00ff3f83003ea37900bbc08200e5a07a0090ff7f00ff178b00ced46b00e3cd8c",
+                "00c26168006d4c0400d4",
+            ]),
+            (EqPreset::Neutral, &[
+                "0400906b0022179700755d6600b9d4820089797a0044ff7f00ff808c005cfd68",
+                "008f5c8b007f4a6b0052ff7f00ff59dc00d47e1c006da7d40098f81f0025ff7f",
+                "00ff8d8100dced7c00a41282007ceb7b009ca0030023",
+            ]),
+            (EqPreset::Speech, &[
+                "0400906b0022fe9f00c91a560073538a007a606d00efff7f00ff288300b7d079",
+                "00d0d4820089797a0044ff7f00ff9f810068cb7c0063fc810015177c000eff7f",
+                "00ff5de400eb9e19007954cd0001f223009d2d020085",
+            ]),
+        ];
+
+        let types = [
+            FilterType::LowShelf, FilterType::Peaking, FilterType::Peaking, FilterType::Peaking, FilterType::HighShelf,
+        ];
+
+        for (preset, data) in presets {
+            let data = data.concat();
+            let words: Vec<u16> = (0..data.len()).step_by(4)
+                .map(|i| u16::from_str_radix(&data[i..i + 4], 16).unwrap().swap_bytes())
+                .collect();
+            let stored = Coefficients::from_words(SampleRate::R48, &words).unwrap();
+
+            // Bands without gain are left out.
+            let filters: Vec<_> = types.into_iter().zip(FREQUENCIES).zip(amiron_preset_gains(preset).unwrap())
+                .filter(|(_, gain)| **gain != 0.0)
+                .map(|((filter, frequency), gain)| Filter {
+                    filter,
+                    frequency: frequency.into(),
+                    gain: (*gain).into(),
+                    q: 0.7,
+                })
+                .collect();
+            let generated = Coefficients::generate(&filters, SampleRate::R48).unwrap();
+
+            assert_eq!(generated.stages, stored.stages, "{preset}");
+            assert_eq!(generated.master, stored.master, "{preset}");
+        }
+    }
 
     #[test]
     fn test_decode() {

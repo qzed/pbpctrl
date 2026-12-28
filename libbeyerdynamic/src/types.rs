@@ -56,6 +56,16 @@ impl Model {
         self.has_custom_eq().then_some(&crate::eq::FREQUENCIES[..])
     }
 
+    /// Gains of an EQ preset in dB, one for each band of the custom EQ, see
+    /// [`Self::custom_eq_frequencies`]. `None` if they are not known, or for
+    /// the custom EQ. Only known for the AMIRON 300.
+    pub fn eq_preset_gains(&self, preset: EqPreset) -> Option<&'static [f32]> {
+        match self {
+            Self::Amiron300 => crate::eq::amiron_preset_gains(preset),
+            _ => None,
+        }
+    }
+
     /// Whether a custom EQ curve can be applied without storing it on this
     /// model, see [`Service::preview_custom_eq`](crate::Service::preview_custom_eq).
     pub fn can_preview_custom_eq(&self) -> bool {
@@ -441,6 +451,11 @@ pub enum EqPreset {
 }
 
 impl EqPreset {
+    /// All known presets, including the custom EQ.
+    pub const ALL: [Self; 7] = [
+        Self::Off, Self::Bass, Self::Smooth, Self::Loudness, Self::Neutral, Self::Speech, Self::Custom,
+    ];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Off => "off",
