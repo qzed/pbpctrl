@@ -121,6 +121,10 @@ pub enum Command {
         /// Apply the gains without storing them, if the device supports it
         #[arg(long, requires = "gains")]
         preview: bool,
+
+        /// Show the gains of the presets instead, as far as known
+        #[arg(long, conflicts_with = "gains")]
+        presets: bool,
     },
 
     /// List actions and monitors

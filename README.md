@@ -71,6 +71,7 @@ $ hpctl cycle anc-mode        # switch to the next mode, e.g. for key bindings
 $ hpctl eq                    # gains of the custom EQ
 $ hpctl eq -- -2 0 0 1 3      # set the gains, one for each band
 $ hpctl set eq-preset flat    # select a preset
+$ hpctl eq --presets          # gains of the presets, as far as known
 ```
 The noise control modes have the same names on all devices: `off`, `anc`, `transparency`, and, if supported, `adaptive`.
 Other values are named like the vendor names them.
