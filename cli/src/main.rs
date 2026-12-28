@@ -816,7 +816,7 @@ async fn cmd_eq(ctx: &Ctx, device: &Device, gains: &[f32], preview: bool) -> Res
     let description = device.describe().await?;
     let property = description.property(&known::property::CUSTOM_EQ).context("the device has no custom EQ")?;
 
-    let ValueKind::Gains { bands, min, max, step } = &property.kind else {
+    let ValueKind::Gains { bands, min, max, step, .. } = &property.kind else {
         anyhow::bail!("unexpected type of {}", property.id);
     };
 

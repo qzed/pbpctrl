@@ -11,7 +11,7 @@ use futures::StreamExt;
 
 use headphones_model as generic;
 use headphones_model::{
-    Access, ActionInfo, Change, Choice, ChoiceName, Condition, Description, EqBandInfo, FieldId,
+    Access, ActionInfo, Change, Choice, ChoiceName, Condition, Description, EqBandInfo, EqPresetCurve, FieldId,
     FieldInfo, FormFactor, GroupId, GroupInfo, Info, MonitorInfo, Part, Prominence, PropertyId, PropertyInfo,
     Record, Requirement, Unit, Value, ValueKind, known,
 };
@@ -412,6 +412,12 @@ impl Property {
                         min: *EQ_GAIN_RANGE.start(),
                         max: *EQ_GAIN_RANGE.end(),
                         step: None,
+                        presets: EQ_PRESETS.iter()
+                            .map(|preset| EqPresetCurve {
+                                preset: ChoiceName::from_static(preset.name),
+                                gains: preset.gains.to_vec(),
+                            })
+                            .collect(),
                     },
                     access,
                 )
@@ -1129,6 +1135,10 @@ mod test {
             assert!(preset.kind.accepts(&value) && preset.format(&value) == known.name);
             assert!(custom.kind.accepts(&Value::Gains(known.gains.to_vec())));
         }
+
+        let ValueKind::Gains { presets, .. } = &custom.kind else { panic!() };
+        assert_eq!(presets.len(), EQ_PRESETS.len());
+        assert!(presets.iter().all(|curve| preset.kind.choice_named(&curve.preset).is_some()));
 
         // Other gains are reported as custom, which cannot be selected.
         let gains = [1.5, 0.0, 0.0, 0.0, -3.0];

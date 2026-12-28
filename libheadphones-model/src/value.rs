@@ -4,7 +4,7 @@
 use std::fmt;
 
 use crate::action::{FieldInfo, Record};
-use crate::eq::EqBandInfo;
+use crate::eq::{EqBandInfo, EqPresetCurve};
 use crate::{ChoiceName, Error};
 
 
@@ -65,7 +65,16 @@ pub enum ValueKind {
 
     /// Gains of the bands of an EQ in dB, one for each band, in the given
     /// range, and in steps from the lowest one if the vendor uses any.
-    Gains { bands: Vec<EqBandInfo>, min: f32, max: f32, step: Option<f32> },
+    Gains {
+        bands: Vec<EqBandInfo>,
+        min: f32,
+        max: f32,
+        step: Option<f32>,
+
+        /// Curves of the presets, as far as these are known.
+        #[cfg_attr(feature = "serde", serde(default))]
+        presets: Vec<EqPresetCurve>,
+    },
 
     /// Text of the given length in bytes, as UTF-8. The maximum is optional,
     /// e.g. for text reported by the device.
@@ -213,7 +222,7 @@ impl ValueKind {
                 let unique = numbers.iter().enumerate().all(|(i, n)| !numbers[..i].contains(n));
                 numbers.len() >= *min as usize && unique && numbers.iter().all(|n| offered(choices, n))
             },
-            (Self::Gains { bands, min, max, step }, Value::Gains(gains)) => {
+            (Self::Gains { bands, min, max, step, .. }, Value::Gains(gains)) => {
                 let offered = |gain: &f32| {
                     (*min..=*max).contains(gain)
                         && step.is_none_or(|step| on_step((*gain).into(), (*min).into(), step.into()))
@@ -424,7 +433,7 @@ mod test {
     #[test]
     fn test_gains() {
         let bands = vec![EqBandInfo::with_frequency(100.0), EqBandInfo::with_frequency(1000.0)];
-        let gains = |step| ValueKind::Gains { bands: bands.clone(), min: -6.0, max: 6.0, step };
+        let gains = |step| ValueKind::Gains { bands: bands.clone(), min: -6.0, max: 6.0, step, presets: vec![] };
 
         let eq = gains(Some(0.5));
         assert!(eq.contains(&Value::Gains(vec![-6.0, 2.5])));

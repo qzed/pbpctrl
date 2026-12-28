@@ -212,7 +212,7 @@ pub fn offered(kind: &ValueKind) -> String {
             let at_least = if *min > 0 { format!(", at least {min}") } else { String::new() };
             format!("any of {}{at_least}, separated by commas", names(choices))
         },
-        ValueKind::Gains { bands, min, max, step } => {
+        ValueKind::Gains { bands, min, max, step, .. } => {
             let step = step.map(|s| format!(" in steps of {s}")).unwrap_or_default();
             format!("{} gains, {min}..{max} dB{step}, separated by commas", bands.len())
         },
