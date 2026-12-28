@@ -266,6 +266,7 @@ A bud in the case with the lid open cannot be told apart from a worn one either:
 Once the lid is closed, the other bud cannot reach it anymore, and reports its battery level and remaining time as unknown (`ff`), right away as notifications, together with a RACE indication `0d00 00 00` (no relay destination).
 Opening the lid again reports its battery level and remaining time, and the indication `0d00 05 06` (partner reachable).
 Other settings, e.g. the transparency level and wind noise reduction, are still applied then.
+If the transparency level is changed while a bud is in the closed case, both buds sound the same once it is back (judged by ear), unlike for the EQ preset, see below.
 
 The app refuses to connect while only one bud is out of the case, with the message "Only one earbud connected".
 If one disconnects while the app is connected, it leaves the settings page with the message "Warning - One earbud has disconnected and the app will exit this page".
