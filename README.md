@@ -32,7 +32,7 @@ You will need to install the following dependencies:
 
 To build install the binary via cargo, run
 ```sh
-cargo install hpctl --git https://github.com/qzed/pbpctrl/
+cargo install hpctl --git https://github.com/qzed/hpctl/
 ```
 Building with sound support (used for the eartip fit test of the Pixel Buds) requires ALSA on Linux.
 Use the `--no-default-features` option to build without it.

@@ -5,7 +5,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT/Apache-2.0"
 description = "Access to Google Pixel Buds via the Maestro protocol"
-repository = "https://github.com/qzed/pbpctrl"
+repository = "https://github.com/qzed/hpctl"
 
 [features]
 default = ["sound"]

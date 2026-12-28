@@ -5,7 +5,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT/Apache-2.0"
 description = "Data model for describing and controlling headphones and earbuds of different vendors"
-repository = "https://github.com/qzed/pbpctrl"
+repository = "https://github.com/qzed/hpctl"
 
 [features]
 # Serialization of the model, e.g. to JSON.

@@ -5,7 +5,7 @@ version = "0.2.0"
 edition = "2024"
 license = "MIT/Apache-2.0"
 description = "Command-line utility for controlling headphones and earbuds, e.g. Google Pixel Buds Pro"
-repository = "https://github.com/qzed/pbpctrl"
+repository = "https://github.com/qzed/hpctl"
 
 [features]
 default = ["sound"]
