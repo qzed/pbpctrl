@@ -455,7 +455,9 @@ message DosimeterSummary {
 }
 
 message DosimeterLiveDbMsg {
-    float intensity = 2;        // convert to dB via log10(x) * 10, zero if silent
+    // Convert to dB via log10(x) * 10. Zero or close to it if silent. The Pixel Buds Pro only send
+    // this once when the audio stops, and nothing if none is played when subscribing.
+    float intensity = 2;
 }
 
 service Dosimeter {
