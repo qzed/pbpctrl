@@ -27,7 +27,7 @@ message FirmwareVersion {
 }
 
 message HardwareInfo {
-    int32 device_type = 1;      // 4, 5: Pixel Buds Pro (presumably), 6: Pixel Buds Pro 2
+    int32 device_type = 1;      // 4: Pixel Buds Pro, 5: same (presumably), 6: Pixel Buds Pro 2
     optional int32 sku = 2;     // likely identifies the color
     optional HardwareVersion bud_version = 5;
     optional HardwareVersion case_version = 6;

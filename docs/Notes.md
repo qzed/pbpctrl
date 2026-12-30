@@ -41,6 +41,19 @@ With one bud worn, all modes can be set again, and with both worn, the previous 
 This depends on in-ear detection (`ohd`): With it turned off, the buds keep their mode while not worn, and it can be changed.
 Taking both buds out or putting them back in closes the connection, after which the new mode can be read.
 
+### Differences of the Pixel Buds Pro
+
+The first generation (firmware 5.11) uses the same protocol and settings as the Pixel Buds Pro 2, with some differences:
+- There is no adaptive noise control mode.
+  Setting it fails with the status `Unknown` (2), as for unsupported settings.
+  In the modes for touch and hold (`ancr_gesture_loop`), it is accepted but left out.
+- Settings for head gestures, tap to mute, case sounds, bedtime mode, and live translation are not supported, nor are any transient states and the head gesture service.
+- Whether updates are installed automatically (`auto_ota_enable`) is a setting, in contrast to the Pixel Buds Pro 2.
+- Setting the equalizer (`current_user_eq`) to an empty message is accepted, but ignored.
+  Protocol buffers normally leave out zeros, so a flat equalizer has to be sent with explicit ones.
+- The volume (`SubscribeToLiveDb`) is only reported while audio is played, about once a second, and once when it stops.
+  The Dosimeter and eartip fit test services work the same otherwise.
+
 
 ## Spatial Audio and Head Tracking
 

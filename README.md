@@ -120,7 +120,7 @@ The connection is kept open and reestablished if it is lost.
 
 ## Tap to Mute
 
-On Pixel phones, tapping a bud during a call mutes the microphone.
+On Pixel phones, tapping a bud of the Pixel Buds Pro 2 during a call mutes the microphone.
 The buds only report the tap, muting has to be done by the connected device.
 Use `hpctl monitor mic-mute` during a call to get these reports, for example to mute the default microphone via PulseAudio or PipeWire:
 ```sh
