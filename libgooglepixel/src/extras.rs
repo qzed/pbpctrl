@@ -596,7 +596,8 @@ impl Service {
     }
 
     /// Report the current volume in dB as it changes, until stopped. `None`
-    /// while nothing is played.
+    /// while nothing is played. The Pixel Buds Pro only report that once the
+    /// audio stops, and nothing until some is played.
     ///
     /// The stream ends after cancelling `stop`, or with an error if the buds
     /// stopped reporting.

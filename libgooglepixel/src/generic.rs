@@ -81,6 +81,31 @@ impl Service {
     /// Read several properties, in the given order. Properties stored
     /// together, e.g. both touch and hold gestures, are read once.
     pub async fn read_properties(&self, properties: &[Property]) -> Vec<Result<Value, Error>> {
+        const VOLUME: Property = Property::State(StateId::Volume);
+
+        // The volume takes longer than the others, so read it at the same time.
+        let volume = async {
+            match properties.contains(&VOLUME) {
+                true => Some(self.current_volume().await.map(|value| value.to_value())),
+                false => None,
+            }
+        };
+
+        let others: Vec<_> = properties.iter().copied().filter(|p| *p != VOLUME).collect();
+        let (mut volume, others) = tokio::join!(volume, self.read_in_order(&others));
+        let mut others = others.into_iter();
+
+        properties.iter()
+            .map(|property| match property {
+                &VOLUME => volume.take(),
+                _ => others.next(),
+            })
+            .map(|value| value.unwrap_or(Err(Error::NoData)))
+            .collect()
+    }
+
+    /// Read several properties one after the other.
+    async fn read_in_order(&self, properties: &[Property]) -> Vec<Result<Value, Error>> {
         let mut silence = Silence::default();
 
         let settings: Vec<_> = properties.iter()

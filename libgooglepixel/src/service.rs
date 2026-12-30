@@ -36,6 +36,11 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// not connected, e.g. while in the closed case.
 const OTHER_BUD_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Time to wait for the current volume. While something is played, the buds
+/// report it about once a second. The Pixel Buds Pro do not report anything
+/// otherwise.
+const VOLUME_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Time to wait before subscribing again to changes of settings if the
 /// subscription ends. Doubles each time, up to [`RESUBSCRIBE_DELAY_MAX`].
 const RESUBSCRIBE_DELAY: Duration = Duration::from_secs(1);
@@ -455,10 +460,7 @@ impl Service {
                 let status = self.timed(first(self.subscribe_to_quiet_mode_status()?)).await?;
                 Ok(StateValue::OtherDevicePlaying(status.quiet))
             },
-            StateId::Volume => {
-                let live = self.timed(first(self.subscribe_to_live_db()?)).await?;
-                live.volume_db().map(StateValue::Volume).ok_or(Error::Unavailable)
-            },
+            StateId::Volume => self.current_volume().await,
             StateId::LeftDailyExposure
             | StateId::LeftWeeklyExposure
             | StateId::LeftDailyDose
@@ -490,6 +492,15 @@ impl Service {
                 Ok(value)
             },
         }
+    }
+
+    /// Current volume. Fails with [`Error::Unavailable`] while nothing is
+    /// played.
+    pub(crate) async fn current_volume(&self) -> Result<StateValue, Error> {
+        let live = tokio::time::timeout(VOLUME_TIMEOUT, first(self.subscribe_to_live_db()?)).await
+            .map_err(|_| Error::Unavailable)??;
+
+        live.volume_db().map(StateValue::Volume).ok_or(Error::Unavailable)
     }
 
     /// Sound exposure tracked by the given bud, read once. Fails with
@@ -1092,6 +1103,34 @@ mod test {
 
         assert_eq!(service.get(SettingId::Multipoint).await.unwrap(), SettingValue::Multipoint(true));
         assert_eq!(service.get(SettingId::Mono).await.unwrap(), SettingValue::Mono(true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_volume() {
+        use crate::generic::Property;
+        use crate::settings::SettingId;
+
+        let (service, buds) = Buds::connect();
+        let playing = DosimeterLiveDbMsg { intensity: 1e6 };
+        let silent = DosimeterLiveDbMsg { intensity: 1.6e-17 };
+
+        let (volume, _) = tokio::join!(service.state(StateId::Volume), buds.report(fake::LIVE_DB, &playing));
+        assert_eq!(volume.unwrap(), StateValue::Volume(60.0));
+
+        // Silence, whether it is reported or not. The buds still respond.
+        let (volume, _) = tokio::join!(service.state(StateId::Volume), buds.report(fake::LIVE_DB, &silent));
+        assert!(matches!(volume, Err(Error::Unavailable)));
+
+        let start = Instant::now();
+        assert!(matches!(service.state(StateId::Volume).await, Err(Error::Unavailable)));
+        assert_eq!(start.elapsed().as_secs(), VOLUME_TIMEOUT.as_secs());
+
+        // Does not delay reading others.
+        let start = Instant::now();
+        let mono = Property::Setting(SettingId::Mono);
+        let values = service.read_properties(&[mono, Property::State(StateId::Volume), mono]).await;
+        assert!(matches!(values[..], [Ok(_), Err(Error::Unavailable), Ok(_)]));
+        assert_eq!(start.elapsed().as_secs(), VOLUME_TIMEOUT.as_secs());
     }
 
     #[test]
