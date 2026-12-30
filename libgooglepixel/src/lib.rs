@@ -2,7 +2,7 @@
 //!
 //! Builds on [`maestro`] and handles what depends on the device, such as
 //! detecting compatible devices, the model, and setting up the connection.
-//! Verified with the Pixel Buds Pro 2.
+//! Verified with the Pixel Buds Pro and Pixel Buds Pro 2.
 
 pub mod extras;
 pub mod generic;

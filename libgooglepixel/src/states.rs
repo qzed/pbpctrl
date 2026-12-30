@@ -72,12 +72,12 @@ impl StateId {
         StateId::RightWeeklyDose,
     ];
 
-    /// States supported by the given model. The volume and sound exposure
-    /// are only known to be supported by the Pixel Buds Pro 2.
+    /// States supported by the given model. For unknown models, the volume and
+    /// sound exposure are left out.
     pub fn supported(model: Model) -> &'static [StateId] {
         match model {
-            Model::PixelBudsPro2 => &Self::ALL,
-            Model::PixelBudsPro | Model::Unknown(_) => &Self::ALL[..4],
+            Model::PixelBudsPro | Model::PixelBudsPro2 => &Self::ALL,
+            Model::Unknown(_) => &Self::ALL[..4],
         }
     }
 
@@ -271,8 +271,10 @@ mod test {
 
     #[test]
     fn test_supported() {
-        assert_eq!(StateId::supported(Model::PixelBudsPro2).len(), StateId::ALL.len());
-        assert!(!StateId::supported(Model::PixelBudsPro).contains(&StateId::Volume));
+        for model in [Model::PixelBudsPro, Model::PixelBudsPro2] {
+            assert_eq!(StateId::supported(model).len(), StateId::ALL.len());
+        }
+        assert!(!StateId::supported(Model::Unknown(0)).contains(&StateId::Volume));
         assert!(StateId::supported(Model::Unknown(0)).contains(&StateId::LeftInCase));
     }
 

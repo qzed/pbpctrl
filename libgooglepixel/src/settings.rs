@@ -159,9 +159,30 @@ impl SettingId {
             SettingId::OobeIsFinished,
         ];
 
+        // With firmware 5.11.
+        const PIXEL_BUDS_PRO: &[SettingId] = &[
+            SettingId::AncMode,
+            SettingId::SpeechDetection,
+            SettingId::Gestures,
+            SettingId::HoldLeft,
+            SettingId::HoldRight,
+            SettingId::AncGestureLoop,
+            SettingId::VolumeEq,
+            SettingId::Mono,
+            SettingId::Balance,
+            SettingId::VolumeExposureNotifications,
+            SettingId::WearDetection,
+            SettingId::Multipoint,
+            SettingId::Diagnostics,
+            SettingId::AutoOta,
+            SettingId::OobeMode,
+            SettingId::OobeIsFinished,
+        ];
+
         match model {
+            Model::PixelBudsPro => Some(PIXEL_BUDS_PRO),
             Model::PixelBudsPro2 => Some(PIXEL_BUDS_PRO_2),
-            Model::PixelBudsPro | Model::Unknown(_) => None,
+            Model::Unknown(_) => None,
         }
     }
 
@@ -265,9 +286,8 @@ impl SettingId {
 
     /// Values the Pixel Buds app offers for this setting on the given model.
     ///
-    /// Only the Pixel Buds Pro 2 have been verified. For other models, the
-    /// values of the Pixel Buds Pro 2 are assumed.
-    pub fn values(&self, _model: Model) -> Values {
+    /// For unknown models, the values of the Pixel Buds Pro 2 are assumed.
+    pub fn values(&self, model: Model) -> Values {
         const ANC_MODES: &[SettingValue] = &[
             SettingValue::AncMode(AncState::Off),
             SettingValue::AncMode(AncState::Active),
@@ -275,9 +295,16 @@ impl SettingId {
             SettingValue::AncMode(AncState::Adaptive),
         ];
 
+        // The Pixel Buds Pro reject the adaptive mode, and leave it out of the
+        // gesture loop without an error.
+        let anc_modes = match model {
+            Model::PixelBudsPro => &ANC_MODES[..3],
+            Model::PixelBudsPro2 | Model::Unknown(_) => ANC_MODES,
+        };
+
         match self {
-            Self::AncMode => Values::List(ANC_MODES),
-            Self::AncGestureLoop => Values::Flags { values: ANC_MODES, min: 2 },
+            Self::AncMode => Values::List(anc_modes),
+            Self::AncGestureLoop => Values::Flags { values: anc_modes, min: 2 },
             Self::HoldLeft => Values::List(&[
                 SettingValue::HoldLeft(RegularActionTarget::AncControl),
                 SettingValue::HoldLeft(RegularActionTarget::AssistantQuery),
@@ -390,7 +417,7 @@ impl SettingId {
     /// Human-readable description of this setting.
     pub fn description(&self) -> &'static str {
         match self {
-            Self::AncMode => "Noise cancelling, transparency, adaptive, or neither.",
+            Self::AncMode => "How to handle sound from the surroundings.",
             Self::AncGestureLoop => "Modes that touching and holding a bud switches between. At least two modes must be included.",
             Self::HoldLeft => "Action when touching and holding the left bud.",
             Self::HoldRight => "Action when touching and holding the right bud.",
@@ -773,7 +800,14 @@ mod test {
         let ordered: Vec<_> = SettingId::ALL.into_iter().filter(|id| supported.contains(id)).collect();
         assert_eq!(ordered, supported);
 
-        assert_eq!(SettingId::supported(Model::PixelBudsPro), None);
+        // Settings for features that the first generation does not have.
+        let supported = SettingId::supported(Model::PixelBudsPro).unwrap();
+        assert!(supported.contains(&SettingId::AutoOta));
+        assert!(!supported.contains(&SettingId::HeadGestures));
+        let ordered: Vec<_> = SettingId::ALL.into_iter().filter(|id| supported.contains(id)).collect();
+        assert_eq!(ordered, supported);
+
+        assert_eq!(SettingId::supported(Model::Unknown(0)), None);
     }
 
     #[test]
@@ -781,6 +815,16 @@ mod test {
         let balance = SettingId::Balance.values(Model::PixelBudsPro2);
         assert!(balance.contains(&SettingValue::Balance(-100)));
         assert!(!balance.contains(&SettingValue::Balance(101)));
+
+        // Only the second generation has the adaptive mode.
+        let adaptive = SettingValue::AncMode(AncState::Adaptive);
+        for (model, offered) in [(Model::PixelBudsPro, false), (Model::PixelBudsPro2, true)] {
+            assert_eq!(SettingId::AncMode.values(model).contains(&adaptive), offered);
+            assert!(SettingId::AncMode.values(model).contains(&SettingValue::AncMode(AncState::Aware)));
+
+            let Values::Flags { values, .. } = SettingId::AncGestureLoop.values(model) else { panic!() };
+            assert_eq!(values.contains(&adaptive), offered);
+        }
 
         let hold = SettingId::HoldLeft.values(Model::PixelBudsPro2);
         assert!(hold.contains(&SettingValue::HoldLeft(RegularActionTarget::AncControl)));
