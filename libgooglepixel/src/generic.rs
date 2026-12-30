@@ -216,8 +216,8 @@ impl Service {
         Ok(self.battery().await?.into())
     }
 
-    /// Firmware versions, serial numbers, and hardware details of the buds,
-    /// as far as they provide them, see [`details`].
+    /// Firmware versions, serial numbers, color, and hardware details of the
+    /// buds, as far as they provide them, see [`details`].
     pub async fn details(&self) -> Result<Record, Error> {
         let software = self.software_info().await?;
         let hardware = self.hardware_info().await?;
@@ -246,6 +246,9 @@ impl Service {
         }
 
         if let Some(sku) = hardware.sku {
+            if let Some(color) = types::color_name(Model::from_device_type(hardware.device_type), sku) {
+                text(known::detail::COLOR, color.into());
+            }
             text(DETAIL_SKU, sku.to_string());
         }
 
@@ -261,7 +264,8 @@ impl Service {
 }
 
 
-/// Field of [`Service::details`] with the SKU of the buds.
+/// Field of [`Service::details`] with the SKU of the buds, which stands for
+/// their color, see [`types::color_name`].
 pub const DETAIL_SKU: FieldId = FieldId::from_static("sku");
 
 /// Field of [`Service::details`] with the hardware version of the buds.
@@ -272,12 +276,13 @@ pub const DETAIL_HARDWARE_CASE: FieldId = FieldId::from_static("hardware-version
 
 /// Fields of [`Service::details`].
 pub fn details() -> Vec<FieldInfo> {
-    use known::detail::{firmware_info, serial_number_info};
+    use known::detail::{color_info, firmware_info, serial_number_info};
 
     let parts = [Part::Left, Part::Right, Part::Case];
 
     parts.into_iter().map(firmware_info)
         .chain(parts.into_iter().map(serial_number_info))
+        .chain([color_info()])
         .chain([
             (DETAIL_SKU, "SKU"),
             (DETAIL_HARDWARE_BUDS, "Hardware version (buds)"),

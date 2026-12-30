@@ -39,6 +39,24 @@ impl fmt::Display for Model {
 }
 
 
+/// Name of the color of the buds, from the SKU in the hardware info. `None` if
+/// not known.
+// TODO: Confirm these with the Pixel Buds app. Only coral has been checked with
+// actual buds. The others are assumed from the order of the names in that app
+// (carbon, fog, standard black, real red, limoncello, porcelain, approx grey,
+// and clear), which includes colors that have never been sold. Bay is missing,
+// as are all colors of the Pixel Buds Pro 2.
+pub fn color_name(model: Model, sku: i32) -> Option<&'static str> {
+    match (model, sku) {
+        (Model::PixelBudsPro, 1) => Some("Charcoal"),
+        (Model::PixelBudsPro, 2) => Some("Fog"),
+        (Model::PixelBudsPro, 4) => Some("Coral"),
+        (Model::PixelBudsPro, 5) => Some("Lemongrass"),
+        (Model::PixelBudsPro, 6) => Some("Porcelain"),
+        _ => None,
+    }
+}
+
 /// Name of a hardware version of the buds or the case, e.g. `PVT`. `None` if
 /// not known.
 pub fn hardware_version_name(version: i32) -> Option<String> {
@@ -225,6 +243,10 @@ mod test {
         assert_eq!(Model::from_device_type(6), Model::PixelBudsPro2);
         assert_eq!(Model::from_device_type(4), Model::PixelBudsPro);
         assert_eq!(Model::from_device_type(9).to_string(), "unknown (9)");
+
+        assert_eq!(color_name(Model::PixelBudsPro, 4), Some("Coral"));
+        assert_eq!(color_name(Model::PixelBudsPro, 3), None);
+        assert_eq!(color_name(Model::PixelBudsPro2, 4), None);
     }
 
     #[test]
