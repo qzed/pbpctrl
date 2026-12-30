@@ -95,10 +95,17 @@ pub struct EqPreset {
     pub gains: [f32; EQ_BANDS.len()],
 }
 
-/// Known presets.
-// TODO: Add the ones of the Pixel Buds app, whose gains are not known yet.
+/// Presets of the Pixel Buds app, where the flat one is the default.
+///
+/// The gains are the ones the app sets on the Pixel Buds Pro. We assume that
+/// they are the same for other models.
 pub const EQ_PRESETS: &[EqPreset] = &[
     EqPreset { name: "flat", label: "Flat", gains: [0.0; EQ_BANDS.len()] },
+    EqPreset { name: "heavy-bass", label: "Heavy bass", gains: [5.0, 3.0, 0.0, 0.0, 0.0] },
+    EqPreset { name: "light-bass", label: "Light bass", gains: [-5.0, -1.5, 0.0, 0.0, 0.0] },
+    EqPreset { name: "balanced", label: "Balanced", gains: [-3.5, 0.5, 1.0, -1.0, 2.5] },
+    EqPreset { name: "vocal-boost", label: "Vocal boost", gains: [-1.0, 0.0, 4.0, 2.0, 0.0] },
+    EqPreset { name: "clarity", label: "Clarity", gains: [-2.0, 0.0, 2.0, 3.0, 5.0] },
 ];
 
 impl EqPreset {

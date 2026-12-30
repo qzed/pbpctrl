@@ -41,6 +41,22 @@ With one bud worn, all modes can be set again, and with both worn, the previous 
 This depends on in-ear detection (`ohd`): With it turned off, the buds keep their mode while not worn, and it can be changed.
 Taking both buds out or putting them back in closes the connection, after which the new mode can be read.
 
+### Equalizer Presets
+
+The buds only store the gains of the equalizer (`current_user_eq`), the presets are part of the Pixel Buds app.
+It sets the following gains in dB, read from the Pixel Buds Pro while selecting each preset:
+
+| Preset      | Low bass | Bass | Mid | Treble | Upper treble |
+|-------------|---------:|-----:|----:|-------:|-------------:|
+| Default     |        0 |    0 |   0 |      0 |            0 |
+| Heavy bass  |        5 |    3 |   0 |      0 |            0 |
+| Light bass  |       -5 | -1.5 |   0 |      0 |            0 |
+| Balanced    |     -3.5 |  0.5 |   1 |     -1 |          2.5 |
+| Vocal boost |       -1 |    0 |   4 |      2 |            0 |
+| Clarity     |       -2 |    0 |   2 |      3 |            5 |
+
+We have not checked whether these are the same for the Pixel Buds Pro 2.
+
 ### Differences of the Pixel Buds Pro
 
 The first generation (firmware 5.11) uses the same protocol and settings as the Pixel Buds Pro 2, with some differences:
