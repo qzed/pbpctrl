@@ -942,8 +942,8 @@ impl FitFields {
 
         let fields = vec![
             field("seal", "Seal", ValueKind::Choice(verdicts)),
-            field("fit", "Fit score", score.clone()),
-            field("noise", "Noise score", score),
+            described_field("fit", "Fit score", "A fit score between 80 and 200 is good.", score.clone()),
+            described_field("noise", "Noise score", "A noise score of up to 40 is good.", score),
         ];
 
         FieldInfo::record(FieldId::from_static(self.id), self.label, fields)
