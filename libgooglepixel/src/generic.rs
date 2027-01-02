@@ -11,7 +11,7 @@ use futures::StreamExt;
 
 use headphones_model as generic;
 use headphones_model::{
-    Access, ActionInfo, Change, Choice, ChoiceName, Condition, Description, EqBandInfo, FieldId,
+    Access, ActionInfo, Change, Choice, ChoiceName, Condition, Description, EqBandInfo, EqPresetCurve, FieldId,
     FieldInfo, FormFactor, GroupId, GroupInfo, Info, MonitorInfo, Part, Prominence, PropertyId, PropertyInfo,
     Record, Requirement, Unit, Value, ValueKind, known,
 };
@@ -81,6 +81,31 @@ impl Service {
     /// Read several properties, in the given order. Properties stored
     /// together, e.g. both touch and hold gestures, are read once.
     pub async fn read_properties(&self, properties: &[Property]) -> Vec<Result<Value, Error>> {
+        const VOLUME: Property = Property::State(StateId::Volume);
+
+        // The volume takes longer than the others, so read it at the same time.
+        let volume = async {
+            match properties.contains(&VOLUME) {
+                true => Some(self.current_volume().await.map(|value| value.to_value())),
+                false => None,
+            }
+        };
+
+        let others: Vec<_> = properties.iter().copied().filter(|p| *p != VOLUME).collect();
+        let (mut volume, others) = tokio::join!(volume, self.read_in_order(&others));
+        let mut others = others.into_iter();
+
+        properties.iter()
+            .map(|property| match property {
+                &VOLUME => volume.take(),
+                _ => others.next(),
+            })
+            .map(|value| value.unwrap_or(Err(Error::NoData)))
+            .collect()
+    }
+
+    /// Read several properties one after the other.
+    async fn read_in_order(&self, properties: &[Property]) -> Vec<Result<Value, Error>> {
         let mut silence = Silence::default();
 
         let settings: Vec<_> = properties.iter()
@@ -191,8 +216,8 @@ impl Service {
         Ok(self.battery().await?.into())
     }
 
-    /// Firmware versions, serial numbers, and hardware details of the buds,
-    /// as far as they provide them, see [`details`].
+    /// Firmware versions, serial numbers, color, and hardware details of the
+    /// buds, as far as they provide them, see [`details`].
     pub async fn details(&self) -> Result<Record, Error> {
         let software = self.software_info().await?;
         let hardware = self.hardware_info().await?;
@@ -221,6 +246,9 @@ impl Service {
         }
 
         if let Some(sku) = hardware.sku {
+            if let Some(color) = types::color_name(Model::from_device_type(hardware.device_type), sku) {
+                text(known::detail::COLOR, color.into());
+            }
             text(DETAIL_SKU, sku.to_string());
         }
 
@@ -236,7 +264,8 @@ impl Service {
 }
 
 
-/// Field of [`Service::details`] with the SKU of the buds.
+/// Field of [`Service::details`] with the SKU of the buds, which stands for
+/// their color, see [`types::color_name`].
 pub const DETAIL_SKU: FieldId = FieldId::from_static("sku");
 
 /// Field of [`Service::details`] with the hardware version of the buds.
@@ -247,12 +276,13 @@ pub const DETAIL_HARDWARE_CASE: FieldId = FieldId::from_static("hardware-version
 
 /// Fields of [`Service::details`].
 pub fn details() -> Vec<FieldInfo> {
-    use known::detail::{firmware_info, serial_number_info};
+    use known::detail::{color_info, firmware_info, serial_number_info};
 
     let parts = [Part::Left, Part::Right, Part::Case];
 
     parts.into_iter().map(firmware_info)
         .chain(parts.into_iter().map(serial_number_info))
+        .chain([color_info()])
         .chain([
             (DETAIL_SKU, "SKU"),
             (DETAIL_HARDWARE_BUDS, "Hardware version (buds)"),
@@ -412,6 +442,12 @@ impl Property {
                         min: *EQ_GAIN_RANGE.start(),
                         max: *EQ_GAIN_RANGE.end(),
                         step: None,
+                        presets: EQ_PRESETS.iter()
+                            .map(|preset| EqPresetCurve {
+                                preset: ChoiceName::from_static(preset.name),
+                                gains: preset.gains.to_vec(),
+                            })
+                            .collect(),
                     },
                     access,
                 )
@@ -911,8 +947,8 @@ impl FitFields {
 
         let fields = vec![
             field("seal", "Seal", ValueKind::Choice(verdicts)),
-            field("fit", "Fit score", score.clone()),
-            field("noise", "Noise score", score),
+            described_field("fit", "Fit score", "A fit score between 80 and 200 is good.", score.clone()),
+            described_field("noise", "Noise score", "A noise score of up to 40 is good.", score),
         ];
 
         FieldInfo::record(FieldId::from_static(self.id), self.label, fields)
@@ -1129,6 +1165,10 @@ mod test {
             assert!(preset.kind.accepts(&value) && preset.format(&value) == known.name);
             assert!(custom.kind.accepts(&Value::Gains(known.gains.to_vec())));
         }
+
+        let ValueKind::Gains { presets, .. } = &custom.kind else { panic!() };
+        assert_eq!(presets.len(), EQ_PRESETS.len());
+        assert!(presets.iter().all(|curve| preset.kind.choice_named(&curve.preset).is_some()));
 
         // Other gains are reported as custom, which cannot be selected.
         let gains = [1.5, 0.0, 0.0, 0.0, -3.0];

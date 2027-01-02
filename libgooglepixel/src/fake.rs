@@ -40,6 +40,7 @@ const DELAY: Duration = Duration::from_secs(60);
 pub const QUIET_MODE: &str = "maestro_pw.Multipoint/SubscribeToQuietModeStatus";
 pub const EARTIP_FIT: &str = "maestro_pw.EartipFitTest/SubscribeToResults";
 pub const HEAD_GESTURES: &str = "maestro_pw.HeadGesture/SubscribeToResults";
+pub const LIVE_DB: &str = "maestro_pw.Dosimeter/SubscribeToLiveDb";
 pub const SETTINGS: &str = "maestro_pw.Maestro/SubscribeToSettingsChanges";
 
 /// Key of a request in [`Buds::open`].

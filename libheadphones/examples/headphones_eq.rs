@@ -45,7 +45,7 @@ async fn command(device: &Device, gains: &[f32], preview: bool) -> Result<()> {
     let description = device.describe().await?;
     let property = description.property(&known::property::CUSTOM_EQ).context("no custom EQ")?;
 
-    let ValueKind::Gains { bands, min, max, step } = &property.kind else {
+    let ValueKind::Gains { bands, min, max, step, .. } = &property.kind else {
         anyhow::bail!("unexpected type of the custom EQ");
     };
 

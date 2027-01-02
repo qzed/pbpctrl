@@ -32,7 +32,7 @@ You will need to install the following dependencies:
 
 To build install the binary via cargo, run
 ```sh
-cargo install hpctl --git https://github.com/qzed/pbpctrl/
+cargo install hpctl --git https://github.com/qzed/hpctl/
 ```
 Building with sound support (used for the eartip fit test of the Pixel Buds) requires ALSA on Linux.
 Use the `--no-default-features` option to build without it.
@@ -71,6 +71,7 @@ $ hpctl cycle anc-mode        # switch to the next mode, e.g. for key bindings
 $ hpctl eq                    # gains of the custom EQ
 $ hpctl eq -- -2 0 0 1 3      # set the gains, one for each band
 $ hpctl set eq-preset flat    # select a preset
+$ hpctl eq --presets          # gains of the presets, as far as known
 ```
 The noise control modes have the same names on all devices: `off`, `anc`, `transparency`, and, if supported, `adaptive`.
 Other values are named like the vendor names them.
@@ -119,7 +120,7 @@ The connection is kept open and reestablished if it is lost.
 
 ## Tap to Mute
 
-On Pixel phones, tapping a bud during a call mutes the microphone.
+On Pixel phones, tapping a bud of the Pixel Buds Pro 2 during a call mutes the microphone.
 The buds only report the tap, muting has to be done by the connected device.
 Use `hpctl monitor mic-mute` during a call to get these reports, for example to mute the default microphone via PulseAudio or PipeWire:
 ```sh

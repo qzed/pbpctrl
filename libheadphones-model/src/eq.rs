@@ -1,4 +1,6 @@
-//! Bands of an EQ, see [`ValueKind::Gains`](crate::ValueKind::Gains).
+//! Bands and presets of an EQ, see [`ValueKind::Gains`](crate::ValueKind::Gains).
+
+use crate::ChoiceName;
 
 
 /// Description of a band of an EQ.
@@ -17,6 +19,20 @@ impl EqBandInfo {
     pub fn with_frequency(frequency: f32) -> Self {
         Self { label: frequency_label(frequency), frequency: Some(frequency) }
     }
+}
+
+
+/// Curve of a preset of an EQ, given by gains for the bands of the custom EQ.
+/// The custom EQ sounds the same with these gains.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct EqPresetCurve {
+    /// The preset, i.e. the name of a choice of
+    /// [`EQ_PRESET`](crate::known::property::EQ_PRESET).
+    pub preset: ChoiceName,
+
+    /// Gains in dB, one for each band.
+    pub gains: Vec<f32>,
 }
 
 

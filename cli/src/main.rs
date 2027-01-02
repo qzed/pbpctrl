@@ -205,7 +205,8 @@ async fn execute_on(ctx: &Ctx, device: &Device, recovery: &mut Option<ActionId>,
         Command::Get { ids } => cmd_get(ctx, device, &ids).await,
         Command::Set { id, value, force } => cmd_set(device, &id, &value, force).await,
         Command::Cycle { id, reverse } => cmd_cycle(ctx, device, &id, reverse).await,
-        Command::Eq { gains, preview } => cmd_eq(ctx, device, &gains, preview).await,
+        Command::Eq { presets: true, .. } => cmd_eq_presets(ctx, device).await,
+        Command::Eq { gains, preview, .. } => cmd_eq(ctx, device, &gains, preview).await,
         Command::Actions { all } => cmd_actions(ctx, device, all).await,
         Command::Run { id, params } => cmd_run(ctx, device, recovery, id.parse()?, &params).await,
         Command::Source { command: SourceCommand::Show } => cmd_source_show(ctx, device).await,
@@ -816,7 +817,7 @@ async fn cmd_eq(ctx: &Ctx, device: &Device, gains: &[f32], preview: bool) -> Res
     let description = device.describe().await?;
     let property = description.property(&known::property::CUSTOM_EQ).context("the device has no custom EQ")?;
 
-    let ValueKind::Gains { bands, min, max, step } = &property.kind else {
+    let ValueKind::Gains { bands, min, max, step, .. } = &property.kind else {
         anyhow::bail!("unexpected type of {}", property.id);
     };
 
@@ -880,6 +881,30 @@ async fn cmd_eq(ctx: &Ctx, device: &Device, gains: &[f32], preview: bool) -> Res
     }
 
     Ok(())
+}
+
+async fn cmd_eq_presets(ctx: &Ctx, device: &Device) -> Result<()> {
+    let description = device.describe().await?;
+    let property = description.property(&known::property::CUSTOM_EQ).context("the device has no custom EQ")?;
+
+    let ValueKind::Gains { bands, presets, .. } = &property.kind else {
+        anyhow::bail!("unexpected type of {}", property.id);
+    };
+
+    if ctx.json {
+        let bands: Vec<_> = bands.iter()
+            .map(|band| json!({ "label": band.label, "frequency": band.frequency }))
+            .collect();
+        let presets: serde_json::Map<_, _> = presets.iter()
+            .map(|curve| (curve.preset.to_string(), json!(curve.gains)))
+            .collect();
+
+        return print_line(json!({ "bands": bands, "presets": presets }));
+    }
+
+    anyhow::ensure!(!presets.is_empty(), "the gains of the presets of this device are not known");
+
+    print_line(output::eq_presets(bands, presets))
 }
 
 async fn cmd_actions(ctx: &Ctx, device: &Device, all: bool) -> Result<()> {

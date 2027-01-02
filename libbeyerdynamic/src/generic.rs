@@ -8,7 +8,7 @@
 
 use headphones_model as generic;
 use headphones_model::{
-    Access, ActionInfo, Change, Choice, ChoiceName, Condition, Description, EqBandInfo, FieldInfo,
+    Access, ActionInfo, Change, Choice, ChoiceName, Condition, Description, EqBandInfo, EqPresetCurve, FieldInfo,
     FormFactor, GroupId, GroupInfo, Info, Interruption, Part, Prominence, PropertyId, PropertyInfo, Record,
     Requirement, Value, ValueKind, known,
 };
@@ -514,6 +514,12 @@ impl Property {
                         min: *eq::GAIN_RANGE.start(),
                         max: *eq::GAIN_RANGE.end(),
                         step: Some(eq::GAIN_STEP),
+                        presets: EqPreset::ALL.iter()
+                            .filter_map(|preset| Some(EqPresetCurve {
+                                preset: ChoiceName::from_static(preset.as_str()),
+                                gains: model.eq_preset_gains(*preset)?.to_vec(),
+                            }))
+                            .collect(),
                     },
                     Access::SETTING.preview(model.can_preview_custom_eq()),
                 )
@@ -1071,6 +1077,19 @@ mod test {
         // The custom EQ can be selected.
         let custom = SettingId::EqPreset.info(Model::Amiron300).kind.choice_named(&known::choice::CUSTOM).unwrap().number;
         assert_eq!(Value::Choice(custom), SettingValue::EqPreset(EqPreset::Custom).to_value());
+
+        // The custom EQ can be set to the curve of each preset.
+        for (model, count) in [(Model::Amiron300, 6), (Model::Aventho300, 0)] {
+            let preset = SettingId::EqPreset.info(model).kind;
+            let custom = Property::CustomEq.info(model).kind;
+            let ValueKind::Gains { presets, .. } = &custom else { panic!() };
+
+            assert_eq!(presets.len(), count);
+            for curve in presets {
+                assert!(preset.choice_named(&curve.preset).is_some(), "{}", curve.preset);
+                assert!(custom.accepts(&Value::Gains(curve.gains.clone())), "{}", curve.preset);
+            }
+        }
 
         // The noise control mode can be used without knowing the vendor.
         for model in MODELS {

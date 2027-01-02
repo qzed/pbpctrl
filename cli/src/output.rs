@@ -5,8 +5,8 @@ use std::io::Write;
 use serde_json::{json, Map, Value as Json};
 
 use headphones::{
-    Battery, BatteryLevel, Choice, Condition, Description, Error, FieldInfo, Interruption, PropertyId, PropertyInfo,
-    Record, Value, ValueKind,
+    Battery, BatteryLevel, Choice, Condition, Description, EqBandInfo, EqPresetCurve, Error, FieldInfo, Interruption,
+    PropertyId, PropertyInfo, Record, Value, ValueKind,
 };
 
 
@@ -212,7 +212,7 @@ pub fn offered(kind: &ValueKind) -> String {
             let at_least = if *min > 0 { format!(", at least {min}") } else { String::new() };
             format!("any of {}{at_least}, separated by commas", names(choices))
         },
-        ValueKind::Gains { bands, min, max, step } => {
+        ValueKind::Gains { bands, min, max, step, .. } => {
             let step = step.map(|s| format!(" in steps of {s}")).unwrap_or_default();
             format!("{} gains, {min}..{max} dB{step}, separated by commas", bands.len())
         },
@@ -330,6 +330,29 @@ pub fn error(err: &anyhow::Error) -> Json {
         Some(kind) => json!({ "error": format!("{err:#}"), "kind": kind }),
         None => json!({ "error": format!("{err:#}") }),
     }
+}
+
+
+/// Table with the gains of the presets of an EQ in dB, one column per band.
+pub fn eq_presets(bands: &[EqBandInfo], presets: &[EqPresetCurve]) -> String {
+    let title = "dB";
+    let first = presets.iter().map(|curve| curve.preset.as_str().len()).max().unwrap_or(0).max(title.len());
+    let width = |band: &EqBandInfo| band.label.chars().count().max(4);
+
+    let mut lines = vec![format!("{title:<first$}")];
+    for band in bands {
+        lines[0] += &format!("  {:>width$}", band.label, width = width(band));
+    }
+
+    for curve in presets {
+        let mut line = format!("{:<first$}", curve.preset.as_str());
+        for (band, gain) in bands.iter().zip(&curve.gains) {
+            line += &format!("  {gain:>+width$.1}", width = width(band));
+        }
+        lines.push(line);
+    }
+
+    lines.join("\n")
 }
 
 
@@ -494,6 +517,19 @@ mod test {
 
         let kind = ValueKind::Float { min: Some(-6.0), max: Some(6.0), step: Some(0.5), unit: Some(Unit::Decibel) };
         assert_eq!(offered(&kind), "-6..6 dB in steps of 0.5");
+    }
+
+    #[test]
+    fn test_eq_presets() {
+        let bands = [150.0, 1000.0].map(EqBandInfo::with_frequency);
+        let presets = [("bass", [4.5, 0.0]), ("loudness", [3.5, -1.5])]
+            .map(|(name, gains)| EqPresetCurve { preset: ChoiceName::from_static(name), gains: gains.to_vec() });
+
+        assert_eq!(eq_presets(&bands, &presets), concat!(
+            "dB        150 Hz  1 kHz\n",
+            "bass        +4.5   +0.0\n",
+            "loudness    +3.5   -1.5",
+        ));
     }
 
     #[test]

@@ -39,6 +39,32 @@ impl fmt::Display for Model {
 }
 
 
+/// Name of the color of the buds, from the SKU in the hardware info. `None` if
+/// not known.
+///
+/// The numbers are the ones in the Pixel Buds app (version 1.0.996096625), which
+/// has code names for the colors: carbon, fog, real red, limoncello, porcelain,
+/// and sky, and for the second generation porcelain, dark haze, raspberry,
+/// mojito, and sterling.
+pub fn color_name(model: Model, sku: i32) -> Option<&'static str> {
+    let name = match (model, sku) {
+        (Model::PixelBudsPro, 1) => "Charcoal",
+        (Model::PixelBudsPro, 2) => "Fog",
+        (Model::PixelBudsPro, 4) => "Coral",
+        (Model::PixelBudsPro, 5) => "Lemongrass",
+        (Model::PixelBudsPro, 6) => "Porcelain",
+        (Model::PixelBudsPro, 9) => "Bay",
+        (Model::PixelBudsPro2, 6) => "Porcelain",
+        (Model::PixelBudsPro2, 10) => "Hazel",
+        (Model::PixelBudsPro2, 11) => "Peony",
+        (Model::PixelBudsPro2, 12) => "Wintergreen",
+        (Model::PixelBudsPro2, 17) => "Moonstone",
+        _ => return None,
+    };
+
+    Some(name)
+}
+
 /// Name of a hardware version of the buds or the case, e.g. `PVT`. `None` if
 /// not known.
 pub fn hardware_version_name(version: i32) -> Option<String> {
@@ -95,10 +121,17 @@ pub struct EqPreset {
     pub gains: [f32; EQ_BANDS.len()],
 }
 
-/// Known presets.
-// TODO: Add the ones of the Pixel Buds app, whose gains are not known yet.
+/// Presets of the Pixel Buds app, where the flat one is the default.
+///
+/// The gains are the ones the app sets on the Pixel Buds Pro. We assume that
+/// they are the same for other models.
 pub const EQ_PRESETS: &[EqPreset] = &[
     EqPreset { name: "flat", label: "Flat", gains: [0.0; EQ_BANDS.len()] },
+    EqPreset { name: "heavy-bass", label: "Heavy bass", gains: [5.0, 3.0, 0.0, 0.0, 0.0] },
+    EqPreset { name: "light-bass", label: "Light bass", gains: [-5.0, -1.5, 0.0, 0.0, 0.0] },
+    EqPreset { name: "balanced", label: "Balanced", gains: [-3.5, 0.5, 1.0, -1.0, 2.5] },
+    EqPreset { name: "vocal-boost", label: "Vocal boost", gains: [-1.0, 0.0, 4.0, 2.0, 0.0] },
+    EqPreset { name: "clarity", label: "Clarity", gains: [-2.0, 0.0, 2.0, 3.0, 5.0] },
 ];
 
 impl EqPreset {
@@ -218,6 +251,11 @@ mod test {
         assert_eq!(Model::from_device_type(6), Model::PixelBudsPro2);
         assert_eq!(Model::from_device_type(4), Model::PixelBudsPro);
         assert_eq!(Model::from_device_type(9).to_string(), "unknown (9)");
+
+        assert_eq!(color_name(Model::PixelBudsPro, 4), Some("Coral"));
+        assert_eq!(color_name(Model::PixelBudsPro, 3), None);
+        assert_eq!(color_name(Model::PixelBudsPro2, 10), Some("Hazel"));
+        assert_eq!(color_name(Model::PixelBudsPro2, 4), None);
     }
 
     #[test]

@@ -64,14 +64,18 @@ impl ActionId {
         ActionId::MicMuteEnd,
     ];
 
-    /// Actions supported by the given model. The eartip fit test and head
-    /// gestures are only known to be supported by the Pixel Buds Pro 2.
+    /// Actions supported by the given model. For unknown models, the eartip
+    /// fit test and head gestures are left out.
     pub fn supported(model: Model) -> &'static [ActionId] {
         match model {
             Model::PixelBudsPro2 => &Self::ALL,
-            Model::PixelBudsPro | Model::Unknown(_) => {
-                &[ActionId::TakeAudio, ActionId::TakeAudioEnd, ActionId::MicMuteEnd]
-            },
+            Model::PixelBudsPro => &[
+                ActionId::TakeAudio,
+                ActionId::TakeAudioEnd,
+                ActionId::EartipFitTest,
+                ActionId::EartipFitTestEnd,
+            ],
+            Model::Unknown(_) => &[ActionId::TakeAudio, ActionId::TakeAudioEnd, ActionId::MicMuteEnd],
         }
     }
 
@@ -175,12 +179,13 @@ pub enum MonitorId {
 impl MonitorId {
     pub const ALL: [MonitorId; 3] = [MonitorId::HeadGestures, MonitorId::MicMute, MonitorId::Volume];
 
-    /// Monitors supported by the given model. Head gestures and the volume
-    /// are only known to be supported by the Pixel Buds Pro 2.
+    /// Monitors supported by the given model. For unknown models, head
+    /// gestures and the volume are left out.
     pub fn supported(model: Model) -> &'static [MonitorId] {
         match model {
             Model::PixelBudsPro2 => &Self::ALL,
-            Model::PixelBudsPro | Model::Unknown(_) => &[MonitorId::MicMute],
+            Model::PixelBudsPro => &[MonitorId::Volume],
+            Model::Unknown(_) => &[MonitorId::MicMute],
         }
     }
 
@@ -596,7 +601,8 @@ impl Service {
     }
 
     /// Report the current volume in dB as it changes, until stopped. `None`
-    /// while nothing is played.
+    /// while nothing is played. The Pixel Buds Pro only report that once the
+    /// audio stops, and nothing until some is played.
     ///
     /// The stream ends after cancelling `stop`, or with an error if the buds
     /// stopped reporting.

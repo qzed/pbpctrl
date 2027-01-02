@@ -476,11 +476,11 @@ impl Default for EqBands {
 impl From<types::EqBands> for EqBands {
     fn from(other: types::EqBands) -> Self {
         Self {
-            low_bass: other.low_bass,
-            bass: other.bass,
-            mid: other.mid,
-            treble: other.treble,
-            upper_treble: other.upper_treble,
+            low_bass: other.low_bass(),
+            bass: other.bass(),
+            mid: other.mid(),
+            treble: other.treble(),
+            upper_treble: other.upper_treble(),
         }
     }
 }
@@ -488,11 +488,11 @@ impl From<types::EqBands> for EqBands {
 impl From<EqBands> for types::EqBands {
     fn from(other: EqBands) -> Self {
         Self {
-            low_bass: other.low_bass.clamp(EqBands::MIN_VALUE, EqBands::MAX_VALUE),
-            bass: other.bass.clamp(EqBands::MIN_VALUE, EqBands::MAX_VALUE),
-            mid: other.mid.clamp(EqBands::MIN_VALUE, EqBands::MAX_VALUE),
-            treble: other.treble.clamp(EqBands::MIN_VALUE, EqBands::MAX_VALUE),
-            upper_treble: other.upper_treble.clamp(EqBands::MIN_VALUE, EqBands::MAX_VALUE),
+            low_bass: Some(other.low_bass.clamp(EqBands::MIN_VALUE, EqBands::MAX_VALUE)),
+            bass: Some(other.bass.clamp(EqBands::MIN_VALUE, EqBands::MAX_VALUE)),
+            mid: Some(other.mid.clamp(EqBands::MIN_VALUE, EqBands::MAX_VALUE)),
+            treble: Some(other.treble.clamp(EqBands::MIN_VALUE, EqBands::MAX_VALUE)),
+            upper_treble: Some(other.upper_treble.clamp(EqBands::MIN_VALUE, EqBands::MAX_VALUE)),
         }
     }
 }
@@ -962,6 +962,21 @@ mod test {
         for i in 0..=200 {
             assert_eq!(VolumeAsymmetry::from_raw(i).raw(), i)
         }
+    }
+
+    /// Zeros are sent as well, as the Pixel Buds Pro ignore an empty message.
+    #[test]
+    fn test_eq_bands_flat() {
+        use prost::Message;
+
+        let message = types::EqBands::from(EqBands::default());
+        assert_eq!(message.encoded_len(), 5 * 5);
+
+        let decoded = types::EqBands::decode(&message.encode_to_vec()[..]).unwrap();
+        assert_eq!(EqBands::from(decoded), EqBands::default());
+
+        // Left out by the buds.
+        assert_eq!(EqBands::from(types::EqBands::default()), EqBands::default());
     }
 
     #[test]

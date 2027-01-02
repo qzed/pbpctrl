@@ -27,8 +27,8 @@ message FirmwareVersion {
 }
 
 message HardwareInfo {
-    int32 device_type = 1;      // 4, 5: Pixel Buds Pro (presumably), 6: Pixel Buds Pro 2
-    optional int32 sku = 2;     // likely identifies the color
+    int32 device_type = 1;      // 4: Pixel Buds Pro, 5: same (presumably), 6: Pixel Buds Pro 2
+    optional int32 sku = 2;     // identifies the color, depends on the device type
     optional HardwareVersion bud_version = 5;
     optional HardwareVersion case_version = 6;
     SerialNumbers serial_number = 7;
@@ -296,12 +296,13 @@ enum AncState {
 }
 
 message EqBands {
-    // bands go from -6.0 to 6.0
-    float low_bass = 1;
-    float bass = 2;
-    float mid = 3;
-    float treble = 4;
-    float upper_treble = 5;
+    // Bands go from -6.0 to 6.0. These are optional so that zeros are sent as well: the Pixel Buds
+    // Pro accept an empty message, but ignore it.
+    optional float low_bass = 1;
+    optional float bass = 2;
+    optional float mid = 3;
+    optional float treble = 4;
+    optional float upper_treble = 5;
 }
 
 message OobeActionRsp {
@@ -454,7 +455,9 @@ message DosimeterSummary {
 }
 
 message DosimeterLiveDbMsg {
-    float intensity = 2;        // convert to dB via log10(x) * 10, zero if silent
+    // Convert to dB via log10(x) * 10. Zero or close to it if silent. The Pixel Buds Pro only send
+    // this once when the audio stops, and nothing if none is played when subscribing.
+    float intensity = 2;
 }
 
 service Dosimeter {

@@ -81,7 +81,7 @@ async fn command(device: &Device, args: &[&str], force: bool) -> Result<()> {
                     },
                     ValueKind::Choice(c) => choices(c),
                     ValueKind::Flags { choices: c, min } => format!("at least {min} of: {}", choices(c)),
-                    ValueKind::Gains { bands, min, max, step } => {
+                    ValueKind::Gains { bands, min, max, step, .. } => {
                         let step = step.map(|s| format!(" by {s}")).unwrap_or_default();
                         format!("{} gains, {min}..{max}{step}", bands.len())
                     },

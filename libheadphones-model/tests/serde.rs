@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use headphones_model::{
-    Access, ActionId, ActionInfo, Battery, BatteryLevel, Choice, ChoiceName, Condition, EqBandInfo, Error, ErrorInfo,
+    Access, ActionId, ActionInfo, Battery, BatteryLevel, Choice, ChoiceName, Condition, EqBandInfo, EqPresetCurve, Error, ErrorInfo,
     ErrorKind, FieldId, GroupId, Info, Interruption, Part, Prominence, PropertyId, PropertyInfo, Record, Requirement,
     Unit, Value, ValueKind,
 };
@@ -68,7 +68,13 @@ fn test_property() {
                 .part(Part::Left)
                 .prominence(Prominence::Main)
                 .relevant_when(Condition::Any(vec![on.clone(), Condition::All(vec![on])])),
-            ValueKind::Gains { bands: vec![EqBandInfo::with_frequency(100.0)], min: -6.0, max: 6.0, step: None },
+            ValueKind::Gains {
+                bands: vec![EqBandInfo::with_frequency(100.0)],
+                min: -6.0,
+                max: 6.0,
+                step: None,
+                presets: vec![EqPresetCurve { preset: ChoiceName::from_static("bass"), gains: vec![4.5] }],
+            },
             Access::SETTING.preview(true),
         )
     };

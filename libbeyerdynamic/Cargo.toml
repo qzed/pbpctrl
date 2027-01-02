@@ -5,7 +5,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT/Apache-2.0"
 description = "Client for the settings protocol of beyerdynamic headphones, such as the AMIRON 300"
-repository = "https://github.com/qzed/pbpctrl"
+repository = "https://github.com/qzed/hpctl"
 
 [dependencies]
 airoha = { path = "../libairoha" }

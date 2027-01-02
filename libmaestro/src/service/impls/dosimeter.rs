@@ -8,7 +8,8 @@ use crate::pwrpc::Error;
 impl DosimeterLiveDbMsg {
     /// The current volume in dB, or `None` if there is no sound being played.
     pub fn volume_db(&self) -> Option<f32> {
-        (self.intensity > 0.0).then(|| self.intensity.log10() * 10.0)
+        // The buds do not necessarily report exactly zero if there is none.
+        (self.intensity >= 1.0).then(|| self.intensity.log10() * 10.0)
     }
 }
 
@@ -90,6 +91,7 @@ mod test {
     #[test]
     fn test_volume_db() {
         assert_eq!(DosimeterLiveDbMsg { intensity: 0.0 }.volume_db(), None);
+        assert_eq!(DosimeterLiveDbMsg { intensity: 1.5614533e-17 }.volume_db(), None);
         assert_eq!(DosimeterLiveDbMsg { intensity: 1.0 }.volume_db(), Some(0.0));
         assert_eq!(DosimeterLiveDbMsg { intensity: 1e8 }.volume_db(), Some(80.0));
     }

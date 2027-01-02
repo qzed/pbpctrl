@@ -5,7 +5,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT/Apache-2.0"
 description = "Bluetooth Classic RFCOMM connections for Linux and macOS"
-repository = "https://github.com/qzed/pbpctrl"
+repository = "https://github.com/qzed/hpctl"
 
 [features]
 # Serialization of addresses, as text.

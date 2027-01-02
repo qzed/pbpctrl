@@ -35,7 +35,7 @@ mod error;
 
 pub use action::{ActionInfo, ActionStatus, FieldInfo, FieldValue, MonitorInfo, Record};
 pub use description::{Description, FormFactor, GroupInfo, Model};
-pub use eq::EqBandInfo;
+pub use eq::{EqBandInfo, EqPresetCurve};
 pub use error::{Error, ErrorInfo, ErrorKind};
 pub use change::Change;
 pub use condition::{Condition, Requirement};
