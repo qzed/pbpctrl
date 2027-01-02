@@ -1,8 +1,10 @@
 //! Properties of a device: settings that can be changed, and states the
 //! device reports.
 
+use crate::condition::Requirement;
+use crate::info::{Battery, Info};
 use crate::value::{Value, ValueKind};
-use crate::{Error, GroupId, PropertyId};
+use crate::{Error, PropertyId};
 
 
 /// Description of a property of a device: a named value that can be read,
@@ -17,15 +19,8 @@ pub struct PropertyInfo {
     /// different values, and may differ in access.
     pub id: PropertyId,
 
-    /// Short human-readable name, e.g. `Noise control`.
-    pub label: String,
-
-    /// Human-readable description, e.g. for tooltips.
-    pub description: Option<String>,
-
-    /// ID of the group this belongs to, see
-    /// [`Description::groups`](crate::Description::groups).
-    pub group: Option<GroupId>,
+    #[cfg_attr(feature = "serde", serde(flatten))]
+    pub info: Info,
 
     /// Type of the values and the values offered.
     pub kind: ValueKind,
@@ -33,23 +28,45 @@ pub struct PropertyInfo {
     /// How the value can be accessed.
     pub access: Access,
 
-    /// Whether the device closes the connection after changing this
-    /// property, e.g. because it restarts. Connecting again may fail for a
-    /// while.
-    pub disconnects: bool,
-
-    /// Whether this is only relevant for diagnostics or setup, and should not
-    /// be shown by default.
-    pub advanced: bool,
-
-    /// Condition under which a setting can be changed, e.g. a level that
-    /// only applies in one mode. Frontends may check it against the current
-    /// values, see [`Condition::holds`]. It can always be changed if `None`.
+    /// Whether changing this interrupts the connection, and for how long.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub writable_when: Option<Condition>,
+    pub interruption: Option<Interruption>,
+
+    /// What is required to change a setting, e.g. for a level that is only
+    /// applied in one mode, or a curve that is stored on both buds. It can always
+    /// be changed if `None`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub writable_when: Option<Requirement>,
+
+    /// What is required for previews to have an effect, see
+    /// [`Access::preview`], e.g. that the custom EQ is selected. They always
+    /// have one if `None`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub previewable_when: Option<Requirement>,
+
+    /// Other properties that may change when changing this one, e.g. the EQ
+    /// preset when changing the custom EQ. Read them again after that, as the
+    /// device does not necessarily report it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub affects: Vec<PropertyId>,
 }
 
 impl PropertyInfo {
+    /// Property that can always be changed if it is a setting, without any
+    /// side effects.
+    pub fn new(id: PropertyId, info: Info, kind: ValueKind, access: Access) -> Self {
+        Self {
+            id,
+            info,
+            kind,
+            access,
+            interruption: None,
+            writable_when: None,
+            previewable_when: None,
+            affects: Vec::new(),
+        }
+    }
+
     /// Whether this is a setting, i.e. can be changed.
     pub fn is_setting(&self) -> bool {
         self.access.write
@@ -71,46 +88,81 @@ impl PropertyInfo {
         self.kind.label(value)
     }
 
-    /// Why this setting cannot be changed right now, given the current
-    /// value of the property its condition depends on, see
-    /// [`Self::writable_when`]. `None` if it can be changed, or if that value
-    /// is not known.
-    pub fn blocked_by(&self, current: impl FnOnce(&PropertyId) -> Option<Value>) -> Option<&str> {
-        let condition = self.writable_when.as_ref()?;
+    /// Why this setting cannot be changed right now, given the current values
+    /// of other properties and battery levels, see [`Self::writable_when`] and
+    /// [`Condition::holds`](crate::Condition::holds). `None` if it can be
+    /// changed, or if that depends on something that is not known.
+    pub fn blocked_by(
+        &self,
+        current: &dyn Fn(&PropertyId) -> Option<Value>,
+        battery: Option<&Battery>,
+    ) -> Option<&str> {
+        self.writable_when.as_ref()?.unmet(current, battery)
+    }
 
-        if condition.holds(current(&condition.property).as_ref()) {
-            None
-        } else {
-            Some(&condition.reason)
-        }
+    /// Same as [`Self::blocked_by`], but for previews, which also require
+    /// [`Self::previewable_when`].
+    pub fn preview_blocked_by(
+        &self,
+        current: &dyn Fn(&PropertyId) -> Option<Value>,
+        battery: Option<&Battery>,
+    ) -> Option<&str> {
+        self.blocked_by(current, battery)
+            .or_else(|| self.previewable_when.as_ref()?.unmet(current, battery))
     }
 }
 
 
-/// Condition under which a setting can be changed: another property, or the
-/// setting itself, has one of the given values. For example, a level that
-/// only applies in one mode, or a mode that cannot be changed while the
-/// device reports that it is not worn.
+/// Current status of a property of a device.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Condition {
-    /// The property it depends on.
-    pub property: PropertyId,
+pub struct PropertyStatus {
+    /// Last known value. `None` if it is not known or not available, e.g.
+    /// while a bud is in the case.
+    pub value: Option<Value>,
 
-    /// Values of that property under which the setting can be changed.
-    pub values: Vec<Value>,
+    /// Value the setting is being changed to, until the device has applied it.
+    /// This may take a few seconds. See also [`Self::shown`].
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub pending: Option<Value>,
 
-    /// Human-readable reason why it cannot be changed otherwise, e.g. `Only
-    /// applied in noise cancelling mode.`
-    pub reason: String,
+    /// Why the setting cannot be changed right now, e.g. to disable its
+    /// control and show the reason, see [`PropertyInfo::writable_when`].
+    /// `None` if it can be changed, or if that depends on something that is
+    /// not known.
+    pub blocked: Option<String>,
+
+    /// Whether values can be previewed right now, e.g. while the user moves a
+    /// slider, see [`Access::preview`]. Otherwise, only change the setting.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub previewable: bool,
+
+    /// Whether the property is of any use right now, e.g. to hide its control
+    /// otherwise, see [`Info::relevant_when`].
+    pub relevant: bool,
 }
 
-impl Condition {
-    /// Whether the setting can be changed with the given value of the
-    /// property it depends on. Holds if that value is not known.
-    pub fn holds(&self, value: Option<&Value>) -> bool {
-        value.is_none_or(|v| self.values.contains(v))
+impl PropertyStatus {
+    /// The value a control should show: the one the setting is being changed
+    /// to, or otherwise the last known one. Goes back to the latter if changing
+    /// it fails.
+    pub fn shown(&self) -> Option<&Value> {
+        self.pending.as_ref().or(self.value.as_ref())
     }
+}
+
+
+/// How changing a setting interrupts the connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
+pub enum Interruption {
+    /// The device connects again by itself within a few seconds.
+    Reconnect,
+
+    /// The device restarts and is not available for a while, e.g. half a
+    /// minute. Ask the user before changing it.
+    Restart,
 }
 
 
@@ -128,50 +180,65 @@ pub struct Access {
     /// [`Change::Property`](crate::Change::Property). Changes of other
     /// properties are only noticed by reading them again.
     pub notify: bool,
+
+    /// Whether values can be applied without storing them, e.g. while the
+    /// user moves a slider, see `Device::preview`. May require something, see
+    /// [`PropertyInfo::previewable_when`].
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub preview: bool,
 }
 
 impl Access {
     /// Setting that can be read and changed, without reported changes.
-    pub const SETTING: Self = Self { read: true, write: true, notify: false };
+    pub const SETTING: Self = Self { read: true, write: true, notify: false, preview: false };
 
     /// State that can only be read, without reported changes.
-    pub const STATE: Self = Self { read: true, write: false, notify: false };
+    pub const STATE: Self = Self { read: true, write: false, notify: false, preview: false };
 
     /// The same access, with or without reported changes.
     pub const fn notify(self, notify: bool) -> Self {
         Self { notify, ..self }
+    }
+
+    /// The same access, with or without applying values without storing them.
+    pub const fn preview(self, preview: bool) -> Self {
+        Self { preview, ..self }
     }
 }
 
 
 #[cfg(test)]
 mod test {
+    use crate::condition::Condition;
+
     use super::*;
 
     #[test]
     fn test_blocked_by() {
-        let mode = PropertyId::from_static("anc-mode");
         let level = PropertyInfo {
-            id: PropertyId::from_static("anc-level"),
-            label: "ANC level".into(),
-            description: None,
-            group: None,
-            kind: ValueKind::Int { min: Some(0), max: Some(5), unit: None },
-            access: Access::SETTING,
-            disconnects: false,
-            advanced: false,
-            writable_when: Some(Condition {
-                property: mode.clone(),
-                values: vec![Value::Choice(2)],
+            writable_when: Some(Requirement {
+                condition: Condition::is(PropertyId::from_static("anc-mode"), Value::Choice(2)),
                 reason: "Only applied in noise cancelling mode.".into(),
             }),
+            ..PropertyInfo::new(
+                PropertyId::from_static("anc-level"),
+                Info::new("ANC level"),
+                ValueKind::Int { min: Some(0), max: Some(5), unit: None },
+                Access::SETTING,
+            )
         };
 
-        assert_eq!(level.blocked_by(|_| Some(Value::Choice(2))), None);
-        assert_eq!(level.blocked_by(|_| Some(Value::Choice(1))), Some("Only applied in noise cancelling mode."));
-        assert_eq!(level.blocked_by(|_| None), None);
+        assert_eq!(level.blocked_by(&|_| Some(Value::Choice(2)), None), None);
+        assert_eq!(level.blocked_by(&|_| Some(Value::Choice(1)), None), Some("Only applied in noise cancelling mode."));
+        assert_eq!(level.blocked_by(&|_| None, None), None);
 
-        let other = PropertyInfo { writable_when: None, ..level };
-        assert_eq!(other.blocked_by(|_| Some(Value::Choice(1))), None);
+        let other = PropertyInfo { writable_when: None, previewable_when: level.writable_when.clone(), ..level.clone() };
+        assert_eq!(other.blocked_by(&|_| Some(Value::Choice(1)), None), None);
+
+        // Previews require both.
+        for property in [&level, &other] {
+            assert!(property.preview_blocked_by(&|_| Some(Value::Choice(1)), None).is_some());
+            assert_eq!(property.preview_blocked_by(&|_| Some(Value::Choice(2)), None), None);
+        }
     }
 }

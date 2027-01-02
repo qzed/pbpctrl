@@ -4,7 +4,6 @@
 //! [`beyerdynamic::generic`]. This only forwards calls.
 
 use std::any::Any;
-use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
@@ -16,7 +15,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::action::{ActionInfo, Record};
 use crate::backend::{ChangeStream, Connection, DeviceOps};
-use crate::change::Change;
+use crate::backends::connect_error;
+use crate::device::merge;
 use crate::description::Description;
 use crate::info::Battery;
 use crate::property::PropertyInfo;
@@ -50,7 +50,7 @@ impl Backend for Beyerdynamic {
         async move {
             let transport = Transport::detect(info).ok_or(Error::Unsupported)?;
 
-            let stream = device.connect(transport.uuid()).await.map_err(Error::bluetooth)?;
+            let stream = device.connect(transport.uuid()).await.map_err(|err| connect_error(info, err))?;
             let (mut client, service) = beyerdynamic::connect(stream, transport);
 
             let driver: Driver = Box::pin(async move {
@@ -86,25 +86,15 @@ impl DeviceOps for Headphones {
 
     fn get_many<'a>(&'a self, properties: &'a [&'a PropertyInfo]) -> BoxFuture<'a, Vec<Result<Value, Error>>> {
         async move {
-            let mut known = Vec::new();
             let mut checked = Vec::with_capacity(properties.len());
-
             for property in properties {
-                let property = self.property(property).await;
-                if let Ok(property) = &property {
-                    known.push(*property);
-                }
-                checked.push(property);
+                checked.push(self.property(property).await);
             }
 
-            let mut values = self.service.read_properties(&known).await.into_iter();
+            let known: Vec<_> = checked.iter().filter_map(|property| property.as_ref().ok().copied()).collect();
+            let values = self.service.read_properties(&known).await;
 
-            checked.into_iter()
-                .map(|property| match property {
-                    Ok(_) => values.next().unwrap_or(Err(beyerdynamic::Error::Unsupported)).map_err(Error::from),
-                    Err(err) => Err(err),
-                })
-                .collect()
+            merge(checked, values.into_iter().map(|value| value.map_err(Error::from)))
         }.boxed()
     }
 
@@ -119,11 +109,14 @@ impl DeviceOps for Headphones {
         &'a self,
         action: &'a ActionInfo,
         _params: Record,
-        _stop: CancellationToken,
+        stop: CancellationToken,
     ) -> BoxFuture<'a, Result<Record, Error>> {
         async move {
-            self.service.run_action(&action.id).await?;
-            Ok(Record::new())
+            // There is nothing to restore, this only waits for the response.
+            tokio::select! {
+                result = self.service.run_action(&action.id) => Ok(result?),
+                () = stop.cancelled() => Err(Error::Cancelled),
+            }
         }.boxed()
     }
 
@@ -139,34 +132,16 @@ impl DeviceOps for Headphones {
         }.boxed()
     }
 
-    fn equalizer(&self) -> BoxFuture<'_, Result<Vec<f32>, Error>> {
+    fn preview<'a>(&'a self, property: &'a PropertyInfo, value: Value) -> BoxFuture<'a, Result<(), Error>> {
         async move {
-            let bands = self.service.custom_eq().await.map_err(Error::from)?;
-            Ok(bands.into_iter().map(|band| band.gain).collect())
+            let property = self.property(property).await?;
+            Ok(self.service.preview_property(property, &value).await?)
         }.boxed()
     }
 
-    fn set_equalizer<'a>(&'a self, gains: &'a [f32]) -> BoxFuture<'a, Result<(), Error>> {
-        async move {
-            self.service.set_custom_eq(gains).await.map_err(Error::from)
-        }.boxed()
-    }
-
-    fn preview_equalizer<'a>(&'a self, gains: &'a [f32]) -> BoxFuture<'a, Result<(), Error>> {
-        async move {
-            self.service.preview_custom_eq(gains).await.map_err(Error::from)
-        }.boxed()
-    }
-
-    fn changes(&self, description: Arc<Description>) -> BoxFuture<'_, Result<ChangeStream, Error>> {
+    fn changes(&self) -> BoxFuture<'_, Result<ChangeStream, Error>> {
         async move {
             let changes = self.service.changes().await?
-                .filter(move |change| {
-                    std::future::ready(match change {
-                        Change::Property { id, .. } => description.property(id).is_some(),
-                        _ => true,
-                    })
-                })
                 .map(Ok)
                 // Events end when the connection is closed.
                 .chain(futures::stream::once(async { Err(Error::ConnectionLost(None)) }));
@@ -184,3 +159,40 @@ impl Headphones {
     }
 }
 
+
+#[cfg(test)]
+mod test {
+    use std::time::Duration;
+
+    use beyerdynamic::controls::MediaControl;
+    use tokio::io::AsyncReadExt;
+    use tokio::time::timeout;
+
+    use super::*;
+
+    /// Media controls take effect right away, but the response may take several
+    /// seconds, which must not hold up stopping.
+    #[tokio::test(start_paused = true)]
+    async fn test_stop_action() {
+        let (local, mut remote) = tokio::io::duplex(1024);
+        let (mut client, service) = beyerdynamic::connect(local, Transport::Spp);
+        let headphones = Headphones { service };
+
+        let action = MediaControl::NextTrack.info();
+        let stop = CancellationToken::new();
+
+        let stopped = async {
+            assert!(remote.read(&mut [0; 64]).await.unwrap() > 0);
+            stop.cancel();
+            std::future::pending::<()>().await;
+        };
+
+        tokio::select! {
+            result = timeout(Duration::from_secs(1), headphones.run(&action, Record::new(), stop.clone())) => {
+                assert!(matches!(result, Ok(Err(Error::Cancelled))), "{result:?}");
+            },
+            res = client.run() => panic!("client terminated: {res:?}"),
+            () = stopped => unreachable!(),
+        }
+    }
+}

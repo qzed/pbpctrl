@@ -57,7 +57,7 @@ where
             biased;
 
             res = tokio::time::timeout(ANNOUNCE_TIMEOUT, announced) => res,
-            res = client.run() => { res?; return Err(Error::aborted("client terminated")) }
+            res = client.run() => { res?; return Err(Error::connection_lost("client terminated")) }
         }
     };
 
@@ -72,7 +72,7 @@ where
                 biased;
 
                 res = requested => res?,
-                res = client.run() => { res?; return Err(Error::aborted("client terminated")) }
+                res = client.run() => { res?; return Err(Error::connection_lost("client terminated")) }
             }
         },
     };

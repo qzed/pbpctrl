@@ -84,12 +84,12 @@ impl Gesture {
     /// Short human-readable name of this gesture.
     pub fn label(&self) -> &'static str {
         match self {
-            Self::SingleTap => "Single tap",
+            Self::SingleTap => "Tap",
             Self::DoubleTap => "Double tap",
             Self::TripleTap => "Triple tap",
             Self::LongPress => "Touch and hold",
-            Self::SingleTapLongPress => "Tap, then touch and hold",
-            Self::DoubleTapLongPress => "Double tap, then touch and hold",
+            Self::SingleTapLongPress => "Tap, then hold",
+            Self::DoubleTapLongPress => "Double tap, then hold",
             Self::FourTaps => "Four taps",
             Self::Unknown(_) => "Unknown",
         }
@@ -172,7 +172,7 @@ impl Action {
     /// Short human-readable name of this action.
     pub fn label(&self) -> &'static str {
         match self {
-            Self::None => "None",
+            Self::None => "Nothing",
             Self::PlayPause => "Play or pause",
             Self::NextTrack => "Next track",
             Self::PreviousTrack => "Previous track",
@@ -373,7 +373,7 @@ impl VoicePrompts {
             "battery" => "Battery",
             "anc-on" => "Noise cancelling on",
             "anc-off" => "Noise cancelling off",
-            "anc-mode" => "Noise control mode",
+            "anc-mode" => "Noise control",
             "transparency" => "Transparency",
             "pairing" => "Pairing",
             "connected" => "Connected",
@@ -395,6 +395,25 @@ impl VoicePrompts {
         };
 
         Some(label)
+    }
+
+    /// Heading for showing a voice prompt type together with related ones, if
+    /// the given model has many of them.
+    pub fn heading(model: Model, ty: u8) -> Option<&'static str> {
+        if model != Model::Amiron300 {
+            return None;
+        }
+
+        let heading = match Self::name(model, ty)? {
+            "power-off" | "power-on" | "battery-low" => "Power",
+            "anc-on" | "transparency" | "anc-off" => "Noise control",
+            "pairing" | "connected" => "Connection",
+            "volume-max" | "volume-min" => "Volume",
+            "single-tap" | "double-tap" | "triple-tap" => "Touches",
+            _ => return None,
+        };
+
+        Some(heading)
     }
 
     /// Types the app offers on the given model.

@@ -7,9 +7,8 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use futures::StreamExt;
 
-use headphones::{Battery, Change, Registry, Store};
+use headphones::{Battery, Registry, Store};
 
 
 fn main() -> Result<()> {
@@ -29,30 +28,38 @@ async fn run() -> Result<()> {
 
     let store = tokio::select! {
         res = &mut driver => { res?; anyhow::bail!("connection closed") },
-        res = Store::for_device(&device) => res?,
+        res = device.describe() => Store::new(res?),
     };
 
-    // Each part of a user interface would rather watch its own values via
-    // `Store::watch`.
-    let mut changes = store.changes();
+    let mut watch = store.watch();
     let print = async {
-        while let Some(change) = changes.next().await {
-            match change {
-                Change::Property { id, value } => {
-                    let property = store.description().property(&id).context("unknown property")?;
-                    let value = value.map(|v| property.format(&v)).unwrap_or("unavailable".into());
-                    println!("{}: {value}", property.label);
-                },
-                Change::Battery(battery) => println!("battery: {}", battery_line(&battery)),
+        let mut last = watch.borrow_and_update().clone();
+
+        while watch.changed().await.is_ok() {
+            let snapshot = watch.borrow_and_update().clone();
+
+            for ((property, state), (_, old)) in snapshot.properties().zip(last.properties()) {
+                if state.value != old.value {
+                    let value = state.value.as_ref().map(|v| property.format(v)).unwrap_or("unavailable".into());
+                    println!("{}: {value}", property.info.title());
+                }
+                if state.blocked != old.blocked {
+                    println!("{}: blocked: {}", property.info.title(), state.blocked.as_deref().unwrap_or("no"));
+                }
             }
+
+            if let Some(battery) = snapshot.battery() && last.battery() != Some(battery) {
+                println!("battery: {}", battery_line(battery));
+            }
+
+            last = snapshot;
         }
-        anyhow::Ok(())
     };
 
     tokio::select! {
         res = &mut driver => res.map_err(Into::into),
         err = store.sync(&device) => Err(err.into()),
-        res = print => res,
+        () = print => Ok(()),
         res = tokio::signal::ctrl_c() => res.map_err(Into::into),
     }
 }

@@ -2,6 +2,8 @@ mod cli;
 mod output;
 
 use std::future::Future;
+use std::mem::MaybeUninit;
+use std::pin::pin;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -9,21 +11,32 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use futures::StreamExt;
 use serde_json::{json, Map, Value as Json};
+use tokio::signal::unix::SignalKind;
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use headphones::{
     known, ActionId, Battery, CancellationToken, Connection, Description, Device, Driver, Error, FieldInfo,
-    Found, GroupId, Model, MonitorId, PropertyId, PropertyInfo, Record, Registry, Store, Value, ValueKind,
+    Found, GroupId, Info, Model, MonitorId, Prominence, PropertyId, PropertyInfo, Record, Registry, Snapshot, Store,
+    Value, ValueKind,
 };
 
 use cli::{Args, Command, SourceCommand, TestCommand};
-use output::print_line;
+use output::{print_line, print_note};
 
 
 /// Time limit for connecting to a device.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Time limit for completing a task after the connection has been closed.
+const CLOSED_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Time limit for connecting again to restore a device.
+const RECOVER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Time limit for completing what the device is still doing when interrupted.
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 
 fn main() -> ExitCode {
@@ -33,7 +46,7 @@ fn main() -> ExitCode {
         .unwrap_or_else(|| Targets::new().with_default(LevelFilter::INFO));
 
     tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr).log_internal_errors(false))
         .with(filter)
         .init();
 
@@ -46,49 +59,77 @@ fn main() -> ExitCode {
 
     // Fall back to stderr if we cannot write to stdout.
     if !json || print_line(output::error(&err)).is_err() {
-        eprintln!("Error: {err:#}");
+        print_note(format_args!("Error: {err:#}"));
     }
 
     ExitCode::FAILURE
 }
 
 async fn run(args: Args) -> Result<()> {
-    // Commands that stop gracefully on Ctrl-C, e.g. to restore the normal
-    // operation of the device. Others stop right away.
-    let graceful = matches!(
-        args.command,
-        Command::Run { .. } | Command::Monitor { .. } | Command::Test { .. } | Command::Source { .. },
-    );
-
     let stop = CancellationToken::new();
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+    let interrupted = async {
+        tokio::select! {
+            () = signalled(SignalKind::interrupt()) => {},
+            () = signalled(SignalKind::terminate()) => {},
+            () = signalled(SignalKind::hangup()) => {},
+        }
         stop.cancel();
 
-        if graceful {
-            eprintln!("Stopping, press Ctrl-C again to quit right away...");
-            let _ = tokio::signal::ctrl_c().await;
-        }
+        // May take a moment, e.g. to restore the normal operation of the
+        // device. The other signals may be sent twice when stopping this once,
+        // e.g. by timeout, so they do not quit right away.
+        print_note("Stopping, press Ctrl-C again to quit right away...");
+        signalled(SignalKind::interrupt()).await;
     };
 
     // Stop properly instead of being terminated. On macOS, the latter may
     // block the connection for all programs until the device disconnects.
     tokio::select! {
         res = command(args, stop.clone()) => res,
-        _ = ctrl_c => anyhow::bail!("interrupted"),
+        () = interrupted => anyhow::bail!("interrupted"),
+    }
+}
+
+/// Wait for a signal. Never completes if it is ignored, e.g. for SIGHUP as this
+/// has been started with nohup, or if that is not possible.
+async fn signalled(kind: SignalKind) {
+    if !is_ignored(kind) {
+        match tokio::signal::unix::signal(kind) {
+            Ok(mut signal) => if signal.recv().await.is_some() { return },
+            Err(err) => tracing::debug!(?kind, "failed to listen for a signal: {err}"),
+        }
+    }
+
+    std::future::pending().await
+}
+
+/// Whether this process has been set up to ignore a signal.
+fn is_ignored(kind: SignalKind) -> bool {
+    let mut action = MaybeUninit::<libc::sigaction>::zeroed();
+
+    // SAFETY: Only reads the current action, which has been initialized if this
+    // succeeds.
+    unsafe {
+        libc::sigaction(kind.as_raw_value(), std::ptr::null(), action.as_mut_ptr()) == 0
+            && action.assume_init().sa_sigaction == libc::SIG_IGN
     }
 }
 
 async fn command(args: Args, stop: CancellationToken) -> Result<()> {
     let json = args.json;
-    let session = rfcomm::Session::new().await?;
     let registry = Registry::with_builtin();
 
-    if let Command::Devices = args.command {
-        return cmd_devices(&session, &registry, json).await;
-    }
+    let found = unless_stopped(&stop, async {
+        let session = rfcomm::Session::new().await?;
 
-    let found = find_device(&session, &registry, args.device).await?;
+        if let Command::Devices = args.command {
+            cmd_devices(&session, &registry, json).await?;
+            return Ok(None);
+        }
+        find_device(&session, &registry, args.device).await.map(Some)
+    });
+
+    let Some(found) = found.await? else { return Ok(()) };
     let ctx = Ctx { found, json, stop };
 
     match args.command {
@@ -100,25 +141,56 @@ async fn command(args: Args, stop: CancellationToken) -> Result<()> {
             },
         },
         command => {
-            let (device, mut driver) = connect(&ctx.found).await?;
-
             let mut recovery = None;
-            let result = drive(&mut driver, execute(&ctx, &device, &mut recovery, command)).await;
+            let result = execute(&ctx, &mut recovery, command).await;
 
-            match (result, recovery) {
-                (Err(err), Some(recovery)) if is_connection_lost(&err) => {
-                    recover(&ctx, &recovery).await;
-                    Err(err)
-                },
-                (result, _) => result,
+            if let (Err(err), Some(recovery)) = (&result, recovery) && is_unreachable(err) {
+                recover(&ctx, &recovery).await;
             }
+            result
         },
     }
 }
 
-/// Run a command on a connected device. Sets `recovery` to the action that
+/// Run a task until it has completed or is interrupted.
+async fn unless_stopped<T>(stop: &CancellationToken, task: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::select! {
+        res = task => res,
+        () = stop.cancelled() => anyhow::bail!("interrupted"),
+    }
+}
+
+/// Connect to the device and run a command. Sets `recovery` to the action that
 /// restores the normal operation of the device while it is changed.
-async fn execute(ctx: &Ctx, device: &Device, recovery: &mut Option<ActionId>, command: Command) -> Result<()> {
+async fn execute(ctx: &Ctx, recovery: &mut Option<ActionId>, command: Command) -> Result<()> {
+    let (device, mut driver) = connect(ctx).await?;
+
+    // Actions take care of being interrupted.
+    let is_action = matches!(
+        command,
+        Command::Run { .. } | Command::Test { .. } | Command::Source { command: SourceCommand::Take },
+    );
+    let command = execute_on(ctx, &device, recovery, command);
+
+    let task = async {
+        if is_action { command.await } else { unless_stopped(&ctx.stop, command).await }
+    };
+
+    drive(&mut driver, finish(&device, task)).await
+}
+
+/// Run a task using the device, and then wait until the device has completed
+/// what it is still doing, also if the task has failed or been interrupted:
+/// Settings are changed completely, and the normal operation of the device is
+/// restored after monitoring.
+async fn finish<T>(device: &Device, task: impl Future<Output = Result<T>>) -> Result<T> {
+    let result = task.await;
+    let _ = tokio::time::timeout(STOP_TIMEOUT, device.shut_down()).await;
+    result
+}
+
+/// Run a command on a connected device, see [`execute`].
+async fn execute_on(ctx: &Ctx, device: &Device, recovery: &mut Option<ActionId>, command: Command) -> Result<()> {
     match command {
         Command::Info => cmd_info(ctx, device).await,
         Command::Battery => cmd_battery(ctx, device).await,
@@ -135,14 +207,14 @@ async fn execute(ctx: &Ctx, device: &Device, recovery: &mut Option<ActionId>, co
         Command::Cycle { id, reverse } => cmd_cycle(ctx, device, &id, reverse).await,
         Command::Eq { gains, preview } => cmd_eq(ctx, device, &gains, preview).await,
         Command::Actions { all } => cmd_actions(ctx, device, all).await,
-        Command::Run { id, params } => cmd_run(ctx, device, recovery, &id, &params).await,
+        Command::Run { id, params } => cmd_run(ctx, device, recovery, id.parse()?, &params).await,
         Command::Source { command: SourceCommand::Show } => cmd_source_show(ctx, device).await,
         Command::Source { command: SourceCommand::Take } => {
-            cmd_run(ctx, device, recovery, "take-audio", &[]).await
+            cmd_run(ctx, device, recovery, known::action::TAKE_AUDIO, &[]).await
         },
-        Command::Test { command: TestCommand::EartipSeal { no_sound } } => {
-            let sound = format!("sound={}", if no_sound { "off" } else { "on" });
-            cmd_run(ctx, device, recovery, "eartip-seal-test", &[sound]).await
+        Command::Test { command: TestCommand::EartipFit { no_sound } } => {
+            let sound = format!("{}={}", known::param::SOUND, if no_sound { "off" } else { "on" });
+            cmd_run(ctx, device, recovery, known::action::EARTIP_FIT_TEST, &[sound]).await
         },
         Command::Devices | Command::Monitor { .. } => unreachable!("handled before connecting"),
     }
@@ -154,32 +226,48 @@ struct Ctx {
     found: Found,
     json: bool,
 
-    /// Cancelled on Ctrl-C.
+    /// Cancelled on Ctrl-C, or if asked to stop otherwise, see [`signalled`].
     stop: CancellationToken,
 }
 
 /// Run a task using a device while keeping its connection running. Fails
-/// with [`Error::ConnectionLost`] if the connection is closed first.
+/// with [`Error::ConnectionLost`] if the connection is closed first, unless the
+/// task succeeds nevertheless, e.g. as the device restarts after renaming it.
+/// Can be called again, also after the connection has been closed.
 async fn drive<T>(driver: &mut Driver, task: impl Future<Output = Result<T>>) -> Result<T> {
-    tokio::select! {
-        res = driver => {
-            let err = match res {
-                Ok(()) => Error::ConnectionLost(None),
-                Err(err) if err.is_connection_lost() => err,
-                Err(err) => Error::connection_lost(err),
-            };
+    let mut task = pin!(task);
 
-            Err(err.into())
+    let err = tokio::select! {
+        res = &mut *driver => match res {
+            Ok(()) => Error::ConnectionLost(None),
+            Err(err) if err.is_connection_lost() => err,
+            Err(err) => Error::connection_lost(err),
         },
-        res = task => res,
+        res = &mut task => return res,
+    };
+
+    // It has completed, and must not be polled any more.
+    *driver = Box::pin(std::future::ready(Ok(())));
+
+    // It is told right away that the connection has been lost.
+    match tokio::time::timeout(CLOSED_TIMEOUT, task).await {
+        Ok(Ok(value)) => Ok(value),
+        _ => Err(err.into()),
     }
 }
 
 /// Whether the error means that the connection has been lost.
 fn is_connection_lost(err: &anyhow::Error) -> bool {
-    err.chain()
-        .filter_map(|e| e.downcast_ref::<Error>())
-        .any(Error::is_connection_lost)
+    errors(err).any(Error::is_connection_lost)
+}
+
+/// Whether the error means that the device could not be reached.
+fn is_unreachable(err: &anyhow::Error) -> bool {
+    errors(err).any(Error::is_unreachable)
+}
+
+fn errors(err: &anyhow::Error) -> impl Iterator<Item = &Error> {
+    err.chain().filter_map(|e| e.downcast_ref())
 }
 
 /// The supported device with the given address, or the first connected one.
@@ -199,47 +287,36 @@ async fn find_device(session: &rfcomm::Session, registry: &Registry, address: Op
     }
 }
 
-async fn connect(found: &Found) -> Result<Connection> {
-    tokio::time::timeout(CONNECT_TIMEOUT, found.connect()).await
-        .map_err(|_| anyhow::anyhow!("timed out connecting to the device, try reconnecting it"))?
-        .context("failed to connect to the device")
+async fn connect(ctx: &Ctx) -> Result<Connection> {
+    let connect = async {
+        tokio::time::timeout(CONNECT_TIMEOUT, ctx.found.connect()).await
+            .unwrap_or_else(|_| Err(match ctx.found.info.connected {
+                true => Error::not_accepted(rfcomm::Error::Timeout),
+                false => Error::bluetooth(rfcomm::Error::Timeout),
+            }))
+            .context("failed to connect to the device")
+    };
+
+    unless_stopped(&ctx.stop, connect).await
 }
 
-/// Connect to the device again after the connection has been lost.
-async fn reconnect(found: &Found) -> Result<Connection> {
-    const MAX_TRIES: u32 = 20;
-    const RETRY_DELAY: Duration = Duration::from_secs(3);
-    const TIMEOUT: Duration = Duration::from_secs(10);
-
-    for i in 1..=MAX_TRIES {
-        // Devices tend to refuse new connections for a couple of seconds
-        // after a connection has been reset.
-        tokio::time::sleep(RETRY_DELAY).await;
-
-        match tokio::time::timeout(TIMEOUT, found.connect()).await {
-            Ok(Ok(connection)) => return Ok(connection),
-            Ok(Err(err)) => tracing::debug!("failed to reconnect ({i}/{MAX_TRIES}): {err:#}"),
-            Err(_) => tracing::debug!("failed to reconnect ({i}/{MAX_TRIES}): timed out"),
-        }
-    }
-
-    anyhow::bail!("failed to reconnect")
-}
-
-/// Restore the normal operation of the device with the given action after
-/// the connection has been lost while it was changed, e.g. during a test.
+/// Restore the normal operation of the device with the given action if it could
+/// not be reached for that before, e.g. as the connection has been lost during
+/// a test.
 async fn recover(ctx: &Ctx, action: &ActionId) {
-    eprintln!("Connection lost, reconnecting to restore the device...");
+    print_note("The device could not be reached, reconnecting to restore it...");
 
     let task = async {
-        let (device, mut driver) = reconnect(&ctx.found).await?;
+        let (device, mut driver) = tokio::time::timeout(RECOVER_TIMEOUT, ctx.found.reconnect()).await
+            .map_err(|_| anyhow::anyhow!("timed out reconnecting to the device"))??;
+
         let task = async { Ok(device.run(action, Record::new(), CancellationToken::new()).await?) };
         drive(&mut driver, task).await
     };
 
     match task.await {
-        Ok(_) => eprintln!("Restored the device."),
-        Err(err) => eprintln!("Failed to restore the device: {err:#}"),
+        Ok(_) => print_note("Restored the device."),
+        Err(err) => print_note(format_args!("Failed to restore the device: {err:#}")),
     }
 }
 
@@ -261,7 +338,7 @@ async fn cmd_devices(session: &rfcomm::Session, registry: &Registry, json: bool)
     }
 
     if found.is_empty() {
-        eprintln!("No supported devices paired.");
+        print_note("No supported devices paired.");
     }
 
     for f in &found {
@@ -325,8 +402,8 @@ async fn cmd_info(ctx: &Ctx, device: &Device) -> Result<()> {
 
     for (id, label) in groups {
         let lines: Vec<_> = description.details.iter()
-            .filter(|field| field.group.as_ref() == id)
-            .filter_map(|field| Some((field.label.clone(), field.kind.label(details.get(&field.id)?))))
+            .filter(|field| field.info.group.as_ref() == id)
+            .filter_map(|field| Some((field.info.title(), field.kind.label(details.get(&field.id)?))))
             .collect();
 
         if !lines.is_empty() {
@@ -383,8 +460,8 @@ async fn cmd_properties(ctx: &Ctx, device: &Device, kind: Kind, group: Option<St
 
     let properties: Vec<_> = description.properties.iter()
         .filter(|p| p.is_setting() == (kind == Kind::Settings))
-        .filter(|p| all || !p.advanced)
-        .filter(|p| group.is_none() || p.group == group)
+        .filter(|p| all || p.info.prominence < Prominence::Internal)
+        .filter(|p| group.is_none() || p.info.group == group)
         .collect();
 
     let readable: Vec<_> = properties.iter().filter(|p| p.access.read).map(|p| p.id.clone()).collect();
@@ -394,9 +471,14 @@ async fn cmd_properties(ctx: &Ctx, device: &Device, kind: Kind, group: Option<St
         .map(|p| p.access.read.then(|| values.next().unwrap_or(Err(Error::Unavailable))))
         .collect();
 
-    // Battery levels are part of the state, if not asking for a group.
-    let battery = if kind == Kind::States && group.is_none() && description.features.battery {
-        Some(device.battery().await?)
+    // Battery levels are part of the state, if not asking for a group. They
+    // also tell whether some settings can be changed.
+    let show_battery = kind == Kind::States && group.is_none();
+    let requires_battery = !ctx.json && properties.iter()
+        .any(|p| p.writable_when.as_ref().is_some_and(|r| r.condition.depends_on_battery()));
+
+    let battery = if show_battery || requires_battery {
+        Error::if_known(device.battery().await)?
     } else {
         None
     };
@@ -425,7 +507,7 @@ async fn cmd_properties(ctx: &Ctx, device: &Device, kind: Kind, group: Option<St
 
     let mut sections = Vec::new();
 
-    if let Some(battery) = &battery {
+    if show_battery && let Some(battery) = &battery {
         let rows = battery.levels.iter()
             .map(|level| (level.part.label().to_string(), output::battery_level(level), String::new()))
             .collect();
@@ -440,7 +522,7 @@ async fn cmd_properties(ctx: &Ctx, device: &Device, kind: Kind, group: Option<St
 
     for (id, label) in groups {
         let rows: Vec<_> = properties.iter().zip(&values)
-            .filter(|(p, _)| p.group.as_ref() == id)
+            .filter(|(p, _)| p.info.group.as_ref() == id)
             .map(|(property, value)| {
                 let value = match value {
                     Some(Ok(value)) => output::show(&property.kind, value),
@@ -459,7 +541,7 @@ async fn cmd_properties(ctx: &Ctx, device: &Device, kind: Kind, group: Option<St
                         .and_then(|(_, v)| v.as_ref()?.as_ref().ok().cloned())
                 };
 
-                if let Some(reason) = property.blocked_by(current) {
+                if let Some(reason) = property.blocked_by(&current, battery.as_ref()) {
                     offered = format!("{offered} (blocked: {reason})");
                 }
 
@@ -525,57 +607,67 @@ async fn cmd_describe(ctx: &Ctx, device: &Device, id: &str) -> Result<()> {
         return print_line(out);
     }
 
-    let group = |group: &Option<GroupId>| group.as_ref().map(|id| {
-        let label = description.group(id).map(|g| g.label.clone()).unwrap_or_else(|| id.to_string());
-        ("Group".to_string(), label)
-    });
+    // Where and when to show it.
+    let shown = |info: &Info| {
+        let group = info.group.as_ref().map(|id| {
+            description.group(id).map(|g| g.label.clone()).unwrap_or_else(|| id.to_string())
+        });
+
+        let relevant = info.relevant_when.as_ref().map(|c| output::condition(&description, c));
+        let internal = (info.prominence == Prominence::Internal).then(|| "advanced, e.g. for debugging".into());
+
+        [("Group", group), ("Relevant", relevant), ("Note", internal)].into_iter()
+            .filter_map(|(label, value)| Some((label.to_string(), value?)))
+            .collect::<Vec<_>>()
+    };
 
     let mut lines = Vec::new();
 
-    let (label, text) = if let Some(property) = &property {
+    let info = if let Some(property) = &property {
         let kind = if property.is_setting() { "setting" } else { "value" };
         lines.push(("Type".to_string(), kind.to_string()));
-        lines.extend(group(&property.group));
+        lines.extend(shown(&property.info));
         lines.push(("Access".into(), output::access(property)));
         lines.push(("Values".into(), output::offered(&property.kind)));
 
-        if let Some(condition) = &property.writable_when {
-            let when = output::condition(&description, condition);
-            lines.push(("Writable".into(), format!("{when}. {}", condition.reason)));
+        if let Some(required) = &property.writable_when {
+            let when = output::condition(&description, &required.condition);
+            lines.push(("Writable".into(), format!("{when}. {}", required.reason)));
         }
 
-        if property.disconnects {
-            lines.push(("Note".into(), "changing it disconnects the device".into()));
+        if let Some(interruption) = property.interruption {
+            lines.push(("Note".into(), output::interruption(interruption).into()));
         }
-        if property.advanced {
-            lines.push(("Note".into(), "advanced, e.g. for debugging".into()));
+        if !property.affects.is_empty() {
+            let ids: Vec<_> = property.affects.iter().map(|id| id.as_str()).collect();
+            lines.push(("Note".into(), format!("changing it may also change {}", ids.join(", "))));
         }
 
-        (&property.label, &property.description)
+        &property.info
     } else if let Some(action) = &action {
         lines.push(("Type".into(), "action".into()));
-        lines.extend(group(&action.group));
+        lines.extend(shown(&action.info));
         lines.extend(fields("Parameter", &action.params));
         lines.extend(fields("Result", &action.result));
 
-        if action.long_running {
+        if action.duration.is_some() {
             lines.push(("Note".into(), "runs until done or stopped via Ctrl-C".into()));
         }
 
-        (&action.label, &action.description)
+        &action.info
     } else if let Some(monitor) = &monitor {
         lines.push(("Type".into(), "monitor".into()));
-        lines.extend(group(&monitor.group));
+        lines.extend(shown(&monitor.info));
         lines.extend(fields("Parameter", &monitor.params));
         lines.extend(fields("Field", &monitor.fields));
 
-        (&monitor.label, &monitor.description)
+        &monitor.info
     } else {
         anyhow::bail!("unknown setting, value, action, or monitor: {id}");
     };
 
-    print_line(format!("{id}: {label}"))?;
-    if let Some(text) = text {
+    print_line(format!("{id}: {}", info.title()))?;
+    if let Some(text) = &info.description {
         print_line(format!("  {text}"))?;
     }
     print_line("")?;
@@ -603,7 +695,8 @@ fn fields(kind: &str, fields: &[FieldInfo]) -> Vec<(String, String)> {
                 .map(|v| format!(", default: {}", field.kind.format(v)))
                 .unwrap_or_default();
 
-            (kind.to_string(), format!("{} ({}): {}{default}", field.id, field.label, output::offered(&field.kind)))
+            let offered = output::offered(&field.kind);
+            (kind.to_string(), format!("{} ({}): {offered}{default}", field.id, field.info.label))
         })
         .collect()
 }
@@ -664,27 +757,6 @@ async fn cmd_set(device: &Device, id: &str, value: &str, force: bool) -> Result<
 
     let value = property.kind.parse(value).map_err(|_| invalid())?;
 
-    // Refuse what cannot be changed right now, e.g. a level that only
-    // applies in another mode, unless forced.
-    if let Some(condition) = &property.writable_when
-        && !force
-    {
-        // If it cannot be read, leave it to the device.
-        let current = match device.get(&condition.property).await {
-            Ok(value) => Some(value),
-            Err(err) if err.is_connection_lost() => return Err(err.into()),
-            Err(_) => None,
-        };
-
-        if let Some(reason) = property.blocked_by(|_| current) {
-            return Err(Error::Blocked { id, reason: reason.into() }.into());
-        }
-    }
-
-    if property.disconnects {
-        eprintln!("The device disconnects to apply this change.");
-    }
-
     let result = if force {
         device.set_unchecked(&id, value).await
     } else {
@@ -692,8 +764,18 @@ async fn cmd_set(device: &Device, id: &str, value: &str, force: bool) -> Result<
     };
 
     match result {
-        Err(Error::InvalidValue) => Err(invalid()),
-        result => Ok(result?),
+        Err(Error::InvalidValue) => return Err(invalid()),
+        result => result?,
+    }
+
+    print_interruption(&property);
+    Ok(())
+}
+
+/// Tell what happens after changing a setting, if there is anything.
+fn print_interruption(property: &PropertyInfo) {
+    if let Some(interruption) = property.interruption {
+        print_note(output::interruption(interruption));
     }
 }
 
@@ -704,8 +786,12 @@ async fn cmd_cycle(ctx: &Ctx, device: &Device, id: &str, reverse: bool) -> Resul
 
     let next = match (&property.kind, &current) {
         (ValueKind::Switch | ValueKind::Bool, Value::Bool(on)) => Value::Bool(!on),
-        (ValueKind::Choice(choices), Value::Choice(number)) if !choices.is_empty() => {
+        (ValueKind::Choice(choices), Value::Choice(number)) => {
+            // Some may only be reported by the device.
+            let choices: Vec<_> = choices.iter().filter(|c| !c.read_only).collect();
             let n = choices.len();
+            anyhow::ensure!(n > 0, "{id} has no choices");
+
             let next = match choices.iter().position(|c| c.number == *number) {
                 Some(i) if reverse => (i + n - 1) % n,
                 Some(i) => (i + 1) % n,
@@ -716,11 +802,8 @@ async fn cmd_cycle(ctx: &Ctx, device: &Device, id: &str, reverse: bool) -> Resul
         _ => anyhow::bail!("{id} is no switch or choice, use \"set\" instead"),
     };
 
-    if property.disconnects {
-        eprintln!("The device disconnects to apply this change.");
-    }
-
     device.set(&id, next.clone()).await?;
+    print_interruption(&property);
 
     if ctx.json {
         print_line(json!({ id.to_string(): output::value(&property.kind, &next) }))
@@ -731,55 +814,69 @@ async fn cmd_cycle(ctx: &Ctx, device: &Device, id: &str, reverse: bool) -> Resul
 
 async fn cmd_eq(ctx: &Ctx, device: &Device, gains: &[f32], preview: bool) -> Result<()> {
     let description = device.describe().await?;
-    let info = description.features.equalizer.as_ref().context("the device has no custom EQ")?;
+    let property = description.property(&known::property::CUSTOM_EQ).context("the device has no custom EQ")?;
+
+    let ValueKind::Gains { bands, min, max, step } = &property.kind else {
+        anyhow::bail!("unexpected type of {}", property.id);
+    };
 
     if !gains.is_empty() {
-        if !info.accepts(gains) {
-            let step = info.step.map(|s| format!(" in steps of {s}")).unwrap_or_default();
-            anyhow::bail!("expected {} gains from {} to {} dB{step}", info.bands.len(), info.min, info.max);
+        let value = Value::Gains(gains.to_vec());
+
+        if !property.kind.accepts(&value) {
+            let step = step.map(|s| format!(" in steps of {s}")).unwrap_or_default();
+            anyhow::bail!("expected {} gains from {min} to {max} dB{step}", bands.len());
         }
 
         if preview {
-            anyhow::ensure!(info.preview, "the device cannot apply gains without storing them");
-            device.preview_equalizer(gains).await?;
+            anyhow::ensure!(property.access.preview, "the device cannot apply gains without storing them");
+            device.preview(&property.id, value).await?;
         } else {
-            device.set_equalizer(gains).await?;
+            device.set(&property.id, value).await?;
         }
 
         return Ok(());
     }
 
-    let current = device.equalizer().await?;
+    let Value::Gains(current) = device.get(&property.id).await? else {
+        anyhow::bail!("unexpected value of {}", property.id);
+    };
 
-    // Whether the custom EQ is selected, if it can be selected and read.
-    let selected = match &info.selected_by {
-        Some((id, value)) => match description.property(id) {
-            Some(property) if property.access.read => Some((property, value, device.get(id).await? == *value)),
-            _ => None,
+    // The preset, and whether it is the custom EQ, if it can be read.
+    let preset = match description.property(&known::property::EQ_PRESET) {
+        Some(preset) if preset.access.read => {
+            let value = device.get(&preset.id).await?;
+            let custom = preset.kind.choice_named(&known::choice::CUSTOM).map(|c| Value::Choice(c.number));
+            Some((preset, preset.format(&value), custom == Some(value)))
         },
-        None => None,
+        _ => None,
     };
 
     if ctx.json {
-        let bands: Vec<_> = info.bands.iter().zip(&current)
+        let bands: Vec<_> = bands.iter().zip(&current)
             .map(|(band, gain)| json!({ "label": band.label, "frequency": band.frequency, "gain": gain }))
             .collect();
 
         return print_line(json!({
             "bands": bands,
-            "min": info.min,
-            "max": info.max,
-            "step": info.step,
-            "selected": selected.map(|(_, _, selected)| selected),
+            "min": min,
+            "max": max,
+            "step": step,
+            "preset": preset.map(|(_, name, _)| name),
         }));
     }
 
-    for (band, gain) in info.bands.iter().zip(&current) {
+    for (band, gain) in bands.iter().zip(&current) {
         print_line(format!("{:<14} {gain:+.1} dB", band.label))?;
     }
 
-    if let Some((property, value, false)) = selected {
-        eprintln!("Note: the custom EQ only applies while {} is {}.", property.id, property.format(value));
+    // On some devices, presets replace the custom EQ, and are what it shows.
+    if let Some((preset, name, false)) = preset {
+        if preset.affects.contains(&property.id) {
+            print_note(format_args!("These are the gains of the preset {name}."));
+        } else {
+            print_note(format_args!("Note: the custom EQ only applies while {} is {}.", preset.id, known::choice::CUSTOM));
+        }
     }
 
     Ok(())
@@ -788,8 +885,9 @@ async fn cmd_eq(ctx: &Ctx, device: &Device, gains: &[f32], preview: bool) -> Res
 async fn cmd_actions(ctx: &Ctx, device: &Device, all: bool) -> Result<()> {
     let description = device.describe().await?;
 
-    let actions: Vec<_> = description.actions.iter().filter(|a| all || !a.advanced).collect();
-    let monitors: Vec<_> = description.monitors.iter().filter(|m| all || !m.advanced).collect();
+    let is_shown = |info: &Info| all || info.prominence < Prominence::Internal;
+    let actions: Vec<_> = description.actions.iter().filter(|a| is_shown(&a.info)).collect();
+    let monitors: Vec<_> = description.monitors.iter().filter(|m| is_shown(&m.info)).collect();
 
     if ctx.json {
         return print_line(json!({
@@ -799,13 +897,13 @@ async fn cmd_actions(ctx: &Ctx, device: &Device, all: bool) -> Result<()> {
     }
 
     if actions.is_empty() && monitors.is_empty() && cli_monitors(&description).next().is_none() {
-        eprintln!("The device has no actions or monitors.");
+        print_note("The device has no actions or monitors.");
         return Ok(());
     }
 
-    let actions: Vec<_> = actions.iter().map(|a| (a.id.as_str(), a.label.as_str())).collect();
+    let actions: Vec<_> = actions.iter().map(|a| (a.id.as_str(), a.info.label.as_str())).collect();
     let monitors: Vec<_> = cli_monitors(&description).map(|m| (m.id, m.label))
-        .chain(monitors.iter().map(|m| (m.id.as_str(), m.label.as_str())))
+        .chain(monitors.iter().map(|m| (m.id.as_str(), m.info.label.as_str())))
         .collect();
 
     let sections = [("Actions", actions), ("Monitors", monitors)];
@@ -858,7 +956,11 @@ const CLI_MONITORS: [CliMonitor; 3] = [
 
 /// The monitors of hpctl itself, if the device reports changes.
 fn cli_monitors(description: &Description) -> impl Iterator<Item = &'static CliMonitor> {
-    CLI_MONITORS.iter().filter(|_| description.features.changes)
+    CLI_MONITORS.iter().filter(|_| reports_changes(description))
+}
+
+fn reports_changes(description: &Description) -> bool {
+    description.properties.iter().any(|p| p.access.notify)
 }
 
 /// Describe a monitor of hpctl itself.
@@ -901,15 +1003,14 @@ fn parse_params(params: &[FieldInfo], args: &[String]) -> Result<Record> {
             "invalid value '{value}' for {id}, expected {}", output::offered(&param.kind),
         ))?;
 
-        record.push(param.id.clone(), value);
+        record.set(param.id.clone(), value);
     }
 
     Ok(record)
 }
 
-async fn cmd_run(ctx: &Ctx, device: &Device, recovery: &mut Option<ActionId>, id: &str, params: &[String]) -> Result<()> {
+async fn cmd_run(ctx: &Ctx, device: &Device, recovery: &mut Option<ActionId>, id: ActionId, params: &[String]) -> Result<()> {
     let description = device.describe().await?;
-    let id: ActionId = id.parse()?;
 
     let Some(action) = description.action(&id) else {
         if description.monitors.iter().any(|m| m.id == id.as_str()) {
@@ -920,8 +1021,8 @@ async fn cmd_run(ctx: &Ctx, device: &Device, recovery: &mut Option<ActionId>, id
 
     let params = parse_params(&action.params, params)?;
 
-    if action.long_running {
-        eprintln!("Running, press Ctrl-C to stop...");
+    if action.duration.is_some() {
+        print_note("Running, press Ctrl-C to stop...");
     }
 
     recovery.clone_from(&action.recovery);
@@ -958,7 +1059,7 @@ fn print_lines(lines: &[output::Line], indent: &str) -> Result<()> {
 }
 
 async fn cmd_source_show(ctx: &Ctx, device: &Device) -> Result<()> {
-    let id = PropertyId::from_static("other-device-playing");
+    let id = known::property::OTHER_DEVICE_PLAYING;
 
     let description = device.describe().await?;
     anyhow::ensure!(description.property(&id).is_some(), Error::Unsupported);
@@ -1004,38 +1105,37 @@ impl Watch {
 
         property.access.notify
             && self.kind.is_none_or(|k| k == kind)
-            && (self.all || !property.advanced)
-            && (group.is_none() || property.group == *group)
+            && (self.all || property.info.prominence < Prominence::Internal)
+            && (group.is_none() || property.info.group == *group)
     }
 
     /// Whether to watch the battery levels, which are part of the status if
     /// not asking for a group.
-    fn battery(&self, description: &Description) -> bool {
-        self.kind != Some(Kind::Settings) && self.group.is_none() && description.features.battery
+    fn battery(&self) -> bool {
+        self.kind != Some(Kind::Settings) && self.group.is_none()
     }
 }
 
 /// Print the values that the device reports changes of, followed by the
 /// changes, reconnecting when the connection is lost.
 async fn cmd_monitor_changes(ctx: &Ctx, watch: Watch) -> Result<()> {
-    let (device, mut driver) = connect(&ctx.found).await?;
-    let store = drive(&mut driver, async { Ok(Store::for_device(&device).await?) }).await?;
-
-    let description = store.description().clone();
-    anyhow::ensure!(description.features.changes, "the device does not report changes");
+    let (device, mut driver) = connect(ctx).await?;
+    let description = drive(&mut driver, async { Ok(device.describe().await?) }).await?;
+    anyhow::ensure!(reports_changes(&description), "the device does not report changes");
+    let store = Store::new(description.clone());
 
     let group = parse_group(&description, watch.group.as_deref())?;
     let mut printed = Printed {
-        values: store.properties()
+        values: description.properties.iter()
             .filter(|p| watch.includes(p, &group))
             .map(|p| (p.clone(), None))
             .collect(),
-        battery: watch.battery(&description).then_some(None),
+        battery: watch.battery().then_some(None),
         first: true,
     };
     anyhow::ensure!(!printed.values.is_empty() || printed.battery.is_some(), "the device reports no changes of these");
 
-    eprintln!("Waiting for changes, press Ctrl-C to stop...");
+    print_note("Waiting for changes, press Ctrl-C to stop...");
 
     tokio::select! {
         res = print_changes(ctx, &store, &mut printed) => res,
@@ -1045,7 +1145,7 @@ async fn cmd_monitor_changes(ctx: &Ctx, watch: Watch) -> Result<()> {
 }
 
 /// Keep the store in sync with the device, reconnecting when the connection
-/// is lost.
+/// is lost or the device does not respond any more.
 async fn sync(ctx: &Ctx, store: &Store, connection: Connection) -> Result<()> {
     let mut connection = Some(connection);
 
@@ -1053,37 +1153,42 @@ async fn sync(ctx: &Ctx, store: &Store, connection: Connection) -> Result<()> {
         let (device, mut driver) = match connection.take() {
             Some(connection) => connection,
             None => {
-                let connection = reconnect(&ctx.found).await?;
-                eprintln!("Reconnected.");
+                let connection = ctx.found.reconnect().await?;
+                print_note("Reconnected.");
                 connection
             },
         };
 
         match drive(&mut driver, async { Err::<(), _>(store.sync(&device).await.into()) }).await {
-            Err(err) if is_connection_lost(&err) => {
-                tracing::debug!("connection lost: {err:#}");
-                eprintln!("Connection lost, reconnecting...");
-            },
+            Err(err) if is_unreachable(&err) => print_unreachable(&err),
             result => return result,
         }
     }
 }
 
+/// Tell why the device is connected again.
+fn print_unreachable(err: &anyhow::Error) {
+    tracing::debug!("device not reachable: {err:#}");
+
+    if is_connection_lost(err) {
+        print_note("Connection lost, reconnecting...");
+    } else {
+        print_note("The device does not respond, reconnecting...");
+    }
+}
+
 /// Print the values of the store once connected, and then their changes.
 async fn print_changes(ctx: &Ctx, store: &Store, printed: &mut Printed) -> Result<()> {
-    let mut changes = store.changes();
-    let mut connected = store.watch_connected();
+    let mut watch = store.watch();
 
     loop {
         // Values read while connecting are printed once all are known.
-        if *connected.borrow_and_update() {
-            printed.update(ctx, store)?;
+        let snapshot = watch.borrow_and_update().clone();
+        if snapshot.is_current() {
+            printed.update(ctx, &snapshot)?;
         }
 
-        tokio::select! {
-            _ = changes.next() => {},
-            res = connected.changed() => res?,
-        }
+        watch.changed().await?;
     }
 }
 
@@ -1099,13 +1204,13 @@ struct Printed {
 }
 
 impl Printed {
-    /// Print what has changed in the store.
-    fn update(&mut self, ctx: &Ctx, store: &Store) -> Result<()> {
+    /// Print what has changed.
+    fn update(&mut self, ctx: &Ctx, snapshot: &Snapshot) -> Result<()> {
         let first = std::mem::replace(&mut self.first, false);
 
         let battery = match &mut self.battery {
-            Some(old) if *old != store.battery() || first => {
-                *old = store.battery();
+            Some(old) if old.as_ref() != snapshot.battery() || first => {
+                *old = snapshot.battery().cloned();
                 old.clone()
             },
             _ => None,
@@ -1113,7 +1218,7 @@ impl Printed {
 
         let mut changed = Vec::new();
         for (property, old) in &mut self.values {
-            let value = store.get(&property.id);
+            let value = snapshot.value(&property.id).cloned();
             if *old != value || first {
                 old.clone_from(&value);
                 changed.push((&*property, value));
@@ -1157,23 +1262,33 @@ impl Printed {
 /// Print the records of a monitor, reconnecting when the connection is lost.
 async fn cmd_monitor(ctx: &Ctx, id: &str, params: &[String]) -> Result<()> {
     let id: MonitorId = id.parse()?;
-    let mut connection = Some(connect(&ctx.found).await?);
+    let mut connection = Some(connect(ctx).await?);
 
     // Last reported record, to start with its state after reconnecting.
     let mut last: Option<Record> = None;
+
+    // Action restoring the normal operation of the device, and whether this is
+    // needed, as it may still be in the state for monitoring.
+    let mut recovery: Option<ActionId> = None;
+    let mut unclear = false;
 
     loop {
         let reconnected = connection.is_none();
         let (device, mut driver) = match connection.take() {
             Some(connection) => connection,
             None => tokio::select! {
-                res = reconnect(&ctx.found) => res?,
-                _ = ctx.stop.cancelled() => return Ok(()),
+                res = ctx.found.reconnect() => res?,
+                _ = ctx.stop.cancelled() => {
+                    if let Some(recovery) = &recovery {
+                        recover(ctx, recovery).await;
+                    }
+                    return Ok(());
+                },
             },
         };
 
         if reconnected {
-            eprintln!("Reconnected.");
+            print_note("Reconnected.");
         }
 
         let task = async {
@@ -1187,18 +1302,16 @@ async fn cmd_monitor(ctx: &Ctx, id: &str, params: &[String]) -> Result<()> {
             };
 
             let mut params = parse_params(&monitor.params, params)?;
-
-            // Parameters with the ID of a field are the state to start with.
-            for param in &monitor.params {
-                if let Some(value) = last.as_ref().and_then(|last| last.get(&param.id)) {
-                    params.set(param.id.clone(), value.clone());
-                }
+            if let Some(last) = &last {
+                params = monitor.resume(params, last);
             }
 
+            recovery.clone_from(&monitor.recovery);
             let mut records = device.monitor(&id, params, ctx.stop.clone()).await?;
+            unclear = false;
 
             if !reconnected {
-                eprintln!("Monitoring, press Ctrl-C to stop...");
+                print_note("Monitoring, press Ctrl-C to stop...");
             }
 
             while let Some(record) = records.next().await {
@@ -1216,12 +1329,29 @@ async fn cmd_monitor(ctx: &Ctx, id: &str, params: &[String]) -> Result<()> {
             anyhow::Ok(())
         };
 
-        match drive(&mut driver, task).await {
-            Err(err) if is_connection_lost(&err) && !ctx.stop.is_cancelled() => {
-                tracing::debug!("connection lost: {err:#}");
-                eprintln!("Connection lost, reconnecting...");
+        let result = drive(&mut driver, finish(&device, task)).await;
+
+        // Connected again, but not monitoring again.
+        let is_restarting = unclear;
+        unclear |= result.as_ref().is_err_and(is_unreachable);
+
+        // Close the connection, so that the device can be connected again.
+        drop((device, driver));
+
+        match result {
+            Err(err) if !ctx.stop.is_cancelled()
+                && (is_connection_lost(&err) || (is_restarting && is_unreachable(&err))) =>
+            {
+                print_unreachable(&err);
             },
-            result => return result,
+            result => {
+                if unclear && let Some(recovery) = &recovery {
+                    recover(ctx, recovery).await;
+                }
+
+                // Same as when stopped while connecting again.
+                return if is_restarting && ctx.stop.is_cancelled() { Ok(()) } else { result };
+            },
         }
     }
 }
@@ -1241,4 +1371,150 @@ fn print_labelled_indented(lines: &[(String, String)], indent: &str) -> Result<(
     }
 
     Ok(())
+}
+
+
+#[cfg(test)]
+mod test {
+    use futures::future::BoxFuture;
+    use headphones::{DeviceOps, MonitorInfo, RecordStream};
+    use tokio::sync::{mpsc, oneshot};
+
+    use super::*;
+
+    /// Signals that are ignored on purpose, e.g. with nohup, do not stop this.
+    #[tokio::test]
+    async fn test_signalled() {
+        let (used, ignored) = (SignalKind::user_defined1(), SignalKind::user_defined2());
+
+        // SAFETY: Nothing else uses this signal, and ignoring it does not run
+        // any code.
+        unsafe { libc::signal(ignored.as_raw_value(), libc::SIG_IGN) };
+
+        let raise = async |kind: SignalKind| {
+            // SAFETY: The signal is either handled or ignored.
+            assert_eq!(unsafe { libc::raise(kind.as_raw_value()) }, 0);
+        };
+
+        // Starts waiting before the signal is raised.
+        tokio::join!(biased; signalled(used), raise(used));
+
+        tokio::select! {
+            biased;
+            () = signalled(ignored) => panic!("not ignored"),
+            () = async { raise(ignored).await; tokio::time::sleep(Duration::from_millis(100)).await } => {},
+        }
+    }
+
+    /// Device with a monitor that reports a record and then has to be ended by
+    /// a request, which the driver completes.
+    struct Monitored(mpsc::UnboundedSender<oneshot::Sender<()>>);
+
+    impl DeviceOps for Monitored {
+        fn vendor(&self) -> &dyn std::any::Any {
+            &()
+        }
+
+        fn describe(&self) -> BoxFuture<'_, Result<Description, Error>> {
+            Box::pin(async {
+                Ok(Description {
+                    vendor: "test".into(),
+                    model: Model::Known("test".into()),
+                    form_factor: None,
+                    properties: Vec::new(),
+                    actions: Vec::new(),
+                    monitors: vec![MonitorInfo {
+                        id: MonitorId::from_static("monitor"),
+                        info: Info::new("Monitor"),
+                        params: Vec::new(),
+                        fields: Vec::new(),
+                        recovery: None,
+                    }],
+                    details: Vec::new(),
+                    groups: Vec::new(),
+                })
+            })
+        }
+
+        fn get<'a>(&'a self, _: &'a PropertyInfo) -> BoxFuture<'a, Result<Value, Error>> {
+            unreachable!()
+        }
+
+        fn set<'a>(&'a self, _: &'a PropertyInfo, _: Value) -> BoxFuture<'a, Result<(), Error>> {
+            unreachable!()
+        }
+
+        fn monitor<'a>(
+            &'a self,
+            _: &'a MonitorInfo,
+            _: Record,
+            stop: CancellationToken,
+        ) -> BoxFuture<'a, Result<RecordStream, Error>> {
+            let requests = self.0.clone();
+
+            let end = async move {
+                stop.cancelled().await;
+
+                let (done, response) = oneshot::channel();
+                let _ = requests.send(done);
+                response.await.err().map(|_| Err(Error::ConnectionLost(None)))
+            };
+
+            let records = futures::stream::iter([Ok(Record::new())])
+                .chain(futures::stream::once(end).filter_map(std::future::ready));
+
+            Box::pin(async { Ok(records.boxed()) })
+        }
+    }
+
+    /// Monitors are ended before closing the connection, also if this fails for
+    /// another reason, e.g. as the output has been closed.
+    #[tokio::test(start_paused = true)]
+    async fn test_finish() {
+        let (requests, mut received) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+        let (ended, mut is_ended) = oneshot::channel();
+        let device = Device::new("test", Monitored(requests));
+
+        let mut driver: Driver = Box::pin(async move {
+            let _ = received.recv().await.unwrap().send(());
+            let _ = ended.send(());
+            std::future::pending().await
+        });
+
+        let task = async {
+            let id = MonitorId::from_static("monitor");
+            let mut records = device.monitor(&id, Record::new(), CancellationToken::new()).await?;
+
+            records.next().await.context("no record")??;
+            anyhow::bail!("output closed")
+        };
+
+        let result: Result<()> = drive(&mut driver, finish(&device, task)).await;
+        assert_eq!(result.unwrap_err().to_string(), "output closed");
+        assert!(is_ended.try_recv().is_ok());
+    }
+
+    /// The result of the task counts if the connection is closed while it is
+    /// running, but only if it succeeds.
+    #[tokio::test(start_paused = true)]
+    async fn test_drive_closed() {
+        let run = async |task: fn(bool) -> Result<()>| {
+            let (connection, closed) = tokio::sync::oneshot::channel::<()>();
+            let mut driver: Driver = Box::pin(async move {
+                drop(connection);
+                Ok(())
+            });
+            drive(&mut driver, async { task(closed.await.is_err()) }).await
+        };
+
+        run(|closed| closed.then_some(()).context("not closed")).await.unwrap();
+        assert!(is_connection_lost(&run(|_| anyhow::bail!("failed")).await.unwrap_err()));
+
+        // It may also wait for something else, and there may be another one.
+        let mut driver: Driver = Box::pin(async { Ok(()) });
+        for _ in 0..2 {
+            let task = std::future::pending::<Result<()>>();
+            assert!(is_connection_lost(&drive(&mut driver, task).await.unwrap_err()));
+        }
+    }
 }

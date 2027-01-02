@@ -2,7 +2,8 @@
 //!
 //! Settings that the buds store together are split into separate settings
 //! here, e.g. the action of the hold gesture on each side. These are changed
-//! by reading and writing the combined setting. The custom EQ is not a setting here, see
+//! by reading and writing the combined setting. The custom EQ is not a setting
+//! here, see
 //! [`Service::custom_eq`](crate::Service::custom_eq).
 
 use std::fmt;
@@ -102,28 +103,29 @@ pub enum SettingId {
 }
 
 impl SettingId {
+    /// All settings, in the order to show them.
     pub const ALL: [SettingId; 23] = [
         SettingId::AncMode,
-        SettingId::AncGestureLoop,
+        SettingId::SpeechDetection,
+        SettingId::LiveTranslateAnc,
+        SettingId::Gestures,
         SettingId::HoldLeft,
         SettingId::HoldRight,
-        SettingId::Gestures,
+        SettingId::AncGestureLoop,
         SettingId::HeadGestures,
         SettingId::TapToMute,
-        SettingId::WearDetection,
-        SettingId::Multipoint,
         SettingId::VolumeEq,
-        SettingId::Balance,
         SettingId::Mono,
-        SettingId::SpeechDetection,
+        SettingId::Balance,
+        SettingId::VolumeExposureNotifications,
+        SettingId::WearDetection,
         SettingId::CaseSounds,
         SettingId::BudReturnSound,
-        SettingId::VolumeExposureNotifications,
-        SettingId::AutoOta,
-        SettingId::Diagnostics,
+        SettingId::Multipoint,
         SettingId::BedtimeMode,
         SettingId::BedtimeModeActive,
-        SettingId::LiveTranslateAnc,
+        SettingId::Diagnostics,
+        SettingId::AutoOta,
         SettingId::OobeMode,
         SettingId::OobeIsFinished,
     ];
@@ -134,25 +136,25 @@ impl SettingId {
     pub fn supported(model: Model) -> Option<&'static [SettingId]> {
         const PIXEL_BUDS_PRO_2: &[SettingId] = &[
             SettingId::AncMode,
-            SettingId::AncGestureLoop,
+            SettingId::SpeechDetection,
+            SettingId::LiveTranslateAnc,
+            SettingId::Gestures,
             SettingId::HoldLeft,
             SettingId::HoldRight,
-            SettingId::Gestures,
+            SettingId::AncGestureLoop,
             SettingId::HeadGestures,
             SettingId::TapToMute,
-            SettingId::WearDetection,
-            SettingId::Multipoint,
             SettingId::VolumeEq,
-            SettingId::Balance,
             SettingId::Mono,
-            SettingId::SpeechDetection,
+            SettingId::Balance,
+            SettingId::VolumeExposureNotifications,
+            SettingId::WearDetection,
             SettingId::CaseSounds,
             SettingId::BudReturnSound,
-            SettingId::VolumeExposureNotifications,
-            SettingId::Diagnostics,
+            SettingId::Multipoint,
             SettingId::BedtimeMode,
             SettingId::BedtimeModeActive,
-            SettingId::LiveTranslateAnc,
+            SettingId::Diagnostics,
             SettingId::OobeMode,
             SettingId::OobeIsFinished,
         ];
@@ -203,18 +205,14 @@ impl SettingId {
     /// Group this setting belongs to.
     pub fn group(&self) -> Group {
         match self {
-            Self::AncMode | Self::AncGestureLoop | Self::SpeechDetection | Self::LiveTranslateAnc => {
-                Group::NoiseControl
-            },
-            Self::HoldLeft | Self::HoldRight | Self::Gestures | Self::HeadGestures | Self::WearDetection => {
-                Group::Controls
-            },
-            Self::TapToMute => Group::Calls,
+            Self::AncMode | Self::SpeechDetection | Self::LiveTranslateAnc => Group::NoiseControl,
+            Self::Gestures | Self::HoldLeft | Self::HoldRight | Self::AncGestureLoop => Group::TouchControls,
+            Self::HeadGestures | Self::TapToMute => Group::Calls,
             Self::VolumeEq | Self::Balance | Self::Mono => Group::Sound,
             Self::VolumeExposureNotifications => Group::Hearing,
-            Self::Multipoint => Group::Connection,
-            Self::CaseSounds
-            | Self::BudReturnSound
+            Self::WearDetection => Group::Wearing,
+            Self::CaseSounds | Self::BudReturnSound => Group::Case,
+            Self::Multipoint
             | Self::AutoOta
             | Self::Diagnostics
             | Self::BedtimeMode
@@ -365,17 +363,16 @@ impl SettingId {
     pub fn label(&self) -> &'static str {
         match self {
             Self::AncMode => "Noise control",
-            Self::AncGestureLoop => "Noise control gesture",
-            Self::HoldLeft => "Left: Touch and hold",
-            Self::HoldRight => "Right: Touch and hold",
+            Self::AncGestureLoop => "Noise control modes to switch between",
+            Self::HoldLeft | Self::HoldRight => "Touch and hold",
             Self::Gestures => "Touch controls",
             Self::HeadGestures => "Head gestures",
             Self::TapToMute => "Tap to mute",
             Self::WearDetection => "In-ear detection",
             Self::Multipoint => "Multipoint",
             Self::VolumeEq => "Volume EQ",
-            Self::Balance => "Volume balance",
-            Self::Mono => "Mono audio",
+            Self::Balance => "Balance",
+            Self::Mono => "Mono",
             Self::SpeechDetection => "Conversation detection",
             Self::CaseSounds => "Case sounds",
             Self::BudReturnSound => "Bud return sound",
@@ -384,7 +381,7 @@ impl SettingId {
             Self::Diagnostics => "Diagnostics",
             Self::BedtimeMode => "Bedtime mode",
             Self::BedtimeModeActive => "Bedtime mode active",
-            Self::LiveTranslateAnc => "Noise cancellation for live translation",
+            Self::LiveTranslateAnc => "Noise cancelling for live translation",
             Self::OobeMode => "Setup mode",
             Self::OobeIsFinished => "Setup completed",
         }
@@ -393,8 +390,8 @@ impl SettingId {
     /// Human-readable description of this setting.
     pub fn description(&self) -> &'static str {
         match self {
-            Self::AncMode => "Active noise cancellation, transparency, adaptive, or neither.",
-            Self::AncGestureLoop => "Modes the noise control gesture switches between. At least two modes must be included.",
+            Self::AncMode => "Noise cancelling, transparency, adaptive, or neither.",
+            Self::AncGestureLoop => "Modes that touching and holding a bud switches between. At least two modes must be included.",
             Self::HoldLeft => "Action when touching and holding the left bud.",
             Self::HoldRight => "Action when touching and holding the right bud.",
             Self::Gestures => "Control playback and noise control by touching the buds.",
@@ -413,24 +410,26 @@ impl SettingId {
             Self::Diagnostics => "Send diagnostics data to Google.",
             Self::BedtimeMode => "Allow bedtime mode, normally controlled via a Pixel Watch.",
             Self::BedtimeModeActive => "Whether bedtime mode is currently active.",
-            Self::LiveTranslateAnc => "Turn on noise cancellation during live translation.",
+            Self::LiveTranslateAnc => "Turn on noise cancelling during live translation.",
             Self::OobeMode => "Mode used by the app during setup.",
             Self::OobeIsFinished => "Whether setup in the app has been completed.",
         }
     }
-
 }
 
 /// Group of related settings, see [`SettingId::group`], or details, e.g.
 /// firmware versions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Group {
-    NoiseControl,
+    Source,
     Sound,
-    Controls,
+    NoiseControl,
+    Equalizer,
+    TouchControls,
     Calls,
     Hearing,
-    Connection,
+    Wearing,
+    Case,
     Device,
     Firmware,
     SerialNumbers,
@@ -439,13 +438,16 @@ pub enum Group {
 
 impl Group {
     /// All groups, in the order to show them.
-    pub const ALL: [Group; 10] = [
-        Group::NoiseControl,
+    pub const ALL: [Group; 13] = [
+        Group::Source,
         Group::Sound,
-        Group::Controls,
+        Group::NoiseControl,
+        Group::Equalizer,
+        Group::TouchControls,
         Group::Calls,
         Group::Hearing,
-        Group::Connection,
+        Group::Wearing,
+        Group::Case,
         Group::Device,
         Group::Firmware,
         Group::SerialNumbers,
@@ -455,12 +457,15 @@ impl Group {
     /// Name of this group, in kebab case.
     pub fn name(&self) -> &'static str {
         match self {
-            Self::NoiseControl => "noise-control",
+            Self::Source => "source",
             Self::Sound => "sound",
-            Self::Controls => "controls",
+            Self::NoiseControl => "noise-control",
+            Self::Equalizer => "equalizer",
+            Self::TouchControls => "touch-controls",
             Self::Calls => "calls",
             Self::Hearing => "hearing",
-            Self::Connection => "connection",
+            Self::Wearing => "wearing",
+            Self::Case => "case",
             Self::Device => "device",
             Self::Firmware => "firmware",
             Self::SerialNumbers => "serial-numbers",
@@ -471,13 +476,16 @@ impl Group {
     /// Short human-readable name of this group.
     pub fn label(&self) -> &'static str {
         match self {
-            Self::NoiseControl => "Noise control",
+            Self::Source => "Audio source",
             Self::Sound => "Sound",
-            Self::Controls => "Controls",
+            Self::NoiseControl => "Noise control",
+            Self::Equalizer => "Equalizer",
+            Self::TouchControls => "Touch controls",
             Self::Calls => "Calls",
-            Self::Hearing => "Hearing wellness",
-            Self::Connection => "Connection",
-            Self::Device => "Device",
+            Self::Hearing => "Volume exposure",
+            Self::Wearing => "Fit",
+            Self::Case => "Case",
+            Self::Device => "Other",
             Self::Firmware => "Firmware",
             Self::SerialNumbers => "Serial numbers",
             Self::Hardware => "Hardware",
@@ -544,8 +552,7 @@ pub enum Values {
     List(&'static [SettingValue]),
 
     /// Any combination of the given values, with at least `min` of them, as
-    /// one value of the setting. Its number form is a bit mask with the bit
-    /// of the number form of each value set.
+    /// one value of the setting.
     Flags { values: &'static [SettingValue], min: usize },
 }
 
@@ -669,7 +676,7 @@ impl SettingValue {
 
         let label = match self {
             Self::AncMode(AncState::Off) => "Off",
-            Self::AncMode(AncState::Active) => "Active noise cancellation",
+            Self::AncMode(AncState::Active) => "Noise cancelling",
             Self::AncMode(AncState::Aware) => "Transparency",
             Self::AncMode(AncState::Adaptive) => "Adaptive",
             Self::HoldLeft(action) | Self::HoldRight(action) => match action {
@@ -698,9 +705,9 @@ impl SettingValue {
         match self {
             Self::AncMode(AncState::Active) => Some("Reduce noise from the surroundings."),
             Self::AncMode(AncState::Aware) => Some("Hear the surroundings."),
-            Self::AncMode(AncState::Adaptive) => Some("Adjust the noise cancellation to the surroundings."),
+            Self::AncMode(AncState::Adaptive) => Some("Adjust the noise cancelling to the surroundings."),
             Self::HoldLeft(A::AncControl) | Self::HoldRight(A::AncControl) => {
-                Some("Switch between the noise control modes of the noise control gesture.")
+                Some("Switch between the noise control modes selected for this.")
             },
             Self::HoldLeft(A::AssistantQuery) | Self::HoldRight(A::AssistantQuery) => {
                 Some("Talk to the assistant of the connected phone.")
@@ -792,7 +799,7 @@ mod test {
         assert!(!values.contains(&SettingValue::AncGestureLoop(one)));
         assert!(SettingValue::AncGestureLoop(two).to_raw().is_some());
         assert_eq!(SettingValue::AncGestureLoop(one).to_raw(), None);
-        assert_eq!(SettingValue::AncGestureLoop(two).label(), "Active noise cancellation, Transparency");
+        assert_eq!(SettingValue::AncGestureLoop(two).label(), "Noise cancelling, Transparency");
     }
 
     #[test]

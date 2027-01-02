@@ -42,24 +42,23 @@ impl Registry {
 
     /// Paired devices supported by any backend. Devices that are currently
     /// connected come first.
+    ///
+    /// Devices that are not connected are not included if the system does not
+    /// know their services. If it does not for a connected device, this asks
+    /// the device, which may take a moment.
     pub async fn discover(&self, session: &rfcomm::Session) -> Result<Vec<Found>, Error> {
         let mut found = Vec::new();
 
         for device in session.paired_devices().await.map_err(Error::bluetooth)? {
-            let info = match device.info().await {
-                Ok(info) => info,
-                Err(err) => {
-                    tracing::debug!(address=%device.address(), "failed to get device info: {err}");
-                    continue;
-                },
-            };
+            let address = device.address();
 
-            match self.probe(&info) {
-                Some(backend) => {
-                    tracing::debug!(address=%device.address(), backend=backend.id(), "found supported device");
-                    found.push(Found { device, info, backend });
+            match self.identify(device).await {
+                Ok(Some(device)) => {
+                    tracing::debug!(%address, backend=device.backend.id(), "found supported device");
+                    found.push(device);
                 },
-                None => tracing::trace!(address=%device.address(), "device not supported"),
+                Ok(None) => tracing::trace!(%address, "device not supported"),
+                Err(err) => tracing::debug!(%address, "failed to get device info: {err}"),
             }
         }
 
@@ -71,10 +70,42 @@ impl Registry {
 
     /// Find the backend for a specific device.
     pub async fn find(&self, device: rfcomm::Device) -> Result<Found, Error> {
-        let info = device.info().await.map_err(Error::bluetooth)?;
-        let backend = self.probe(&info).ok_or(Error::NoBackend)?;
+        self.identify(device).await.map_err(Error::bluetooth)?.ok_or(Error::NoBackend)
+    }
 
-        Ok(Found { device, info, backend })
+    /// Find the backend for a device, asking the device for its services if
+    /// it is connected and the system does not know them.
+    async fn identify(&self, device: rfcomm::Device) -> Result<Option<Found>, rfcomm::Error> {
+        let info = device.info().await?;
+
+        if info.connected {
+            self.identify_connected(device, info).await
+        } else {
+            Ok(self.found(device, info))
+        }
+    }
+
+    /// Like [`Self::identify`], for a device that is known to be connected.
+    pub(crate) async fn identify_connected(
+        &self,
+        device: rfcomm::Device,
+        mut info: rfcomm::DeviceInfo,
+    ) -> Result<Option<Found>, rfcomm::Error> {
+        // Only Bluetooth Classic devices have a class, others do not support
+        // RFCOMM.
+        if info.services.is_empty() && info.class.is_some() {
+            tracing::debug!(address=%device.address(), "services not known, asking the device");
+            device.update_services().await?;
+            info = device.info().await?;
+        }
+
+        Ok(self.found(device, info))
+    }
+
+    /// The device, if any backend supports it.
+    pub(crate) fn found(&self, device: rfcomm::Device, info: rfcomm::DeviceInfo) -> Option<Found> {
+        let backend = self.probe(&info)?;
+        Some(Found { device, info, backend })
     }
 }
 
@@ -110,6 +141,16 @@ impl Found {
     /// Connect to the device, see [`Backend::connect`].
     pub async fn connect(&self) -> Result<Connection, Error> {
         self.backend.connect(&self.device, &self.info).await
+    }
+
+    /// Connect to the device again after the connection has been lost.
+    ///
+    /// Waits until the system reports that the device is connected, and then
+    /// tries until it succeeds. Does not time out, and continues while Bluetooth
+    /// is turned off. Only fails if the application is not allowed to use
+    /// Bluetooth any more.
+    pub async fn reconnect(&self) -> Result<Connection, Error> {
+        crate::manager::reconnect(self).await.map_err(Error::bluetooth)
     }
 }
 

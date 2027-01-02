@@ -64,7 +64,7 @@ async fn show(device: &Device) -> Result<()> {
 
     for field in &description.details {
         if let Some(value) = details.get(&field.id) {
-            println!("{:<28} {}", format!("{}:", field.label), field.kind.format(value));
+            println!("{:<28} {}", format!("{}:", field.info.title()), field.kind.format(value));
         }
     }
 

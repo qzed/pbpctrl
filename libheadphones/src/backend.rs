@@ -2,7 +2,6 @@
 
 use std::any::Any;
 use std::pin::Pin;
-use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
@@ -91,8 +90,8 @@ pub trait DeviceOps: Send + Sync {
     /// does not have the right type or cannot be sent to the device.
     fn set<'a>(&'a self, property: &'a PropertyInfo, value: Value) -> BoxFuture<'a, Result<(), Error>>;
 
-    /// Battery levels, see [`Device::battery`]. Must be implemented if the
-    /// description lists this feature.
+    /// Battery levels, see [`Device::battery`]. Not implemented for devices
+    /// without any.
     fn battery(&self) -> BoxFuture<'_, Result<Battery, Error>> {
         Box::pin(async { Err(Error::Unsupported) })
     }
@@ -103,34 +102,30 @@ pub trait DeviceOps: Send + Sync {
         Box::pin(async { Err(Error::Unsupported) })
     }
 
-    /// Gains of the custom EQ, see [`Device::equalizer`]. Must be
-    /// implemented if the description lists this feature.
-    fn equalizer(&self) -> BoxFuture<'_, Result<Vec<f32>, Error>> {
+    /// Apply a value of a setting without storing it, see
+    /// [`Device::preview`]. Must be implemented if the description has
+    /// properties with [`Access::preview`](crate::Access::preview).
+    fn preview<'a>(&'a self, _property: &'a PropertyInfo, _value: Value) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async { Err(Error::Unsupported) })
     }
 
-    /// Store gains of the custom EQ, see [`Device::set_equalizer`]. Must
-    /// reject gains that cannot be sent to the device, e.g. a wrong number.
-    fn set_equalizer<'a>(&'a self, _gains: &'a [f32]) -> BoxFuture<'a, Result<(), Error>> {
-        Box::pin(async { Err(Error::Unsupported) })
-    }
-
-    /// Apply gains of the custom EQ without storing them, see
-    /// [`Device::preview_equalizer`].
-    fn preview_equalizer<'a>(&'a self, _gains: &'a [f32]) -> BoxFuture<'a, Result<(), Error>> {
-        Box::pin(async { Err(Error::Unsupported) })
-    }
-
-    /// Changes reported by the device, see [`Device::changes`]. Property
-    /// changes are reported for the properties of the description, with
-    /// values of their kind. Ends with an error when the device stops
-    /// reporting.
-    fn changes(&self, _description: Arc<Description>) -> BoxFuture<'_, Result<ChangeStream, Error>> {
+    /// Changes reported by the device, see [`Device::changes`], with values of
+    /// the kind of the property. Those of properties that are not in the
+    /// description are ignored. Ends with an error when the device stops
+    /// reporting. Must be implemented if the description has properties with
+    /// [`Access::notify`](crate::Access::notify).
+    fn changes(&self) -> BoxFuture<'_, Result<ChangeStream, Error>> {
         Box::pin(async { Err(Error::Unsupported) })
     }
 
     /// Run an action of the description, see [`Device::run`]. The parameters
-    /// have been checked, and defaults are filled in.
+    /// have been checked, and defaults are filled in. Always completed.
+    ///
+    /// Must restore the normal operation of the device before completing, also
+    /// after an error. If that fails, the respective error takes precedence:
+    /// with any error other than [`Error::ConnectionLost`] and
+    /// [`Error::NoResponse`], in particular [`Error::Cancelled`], the device is
+    /// taken as restored.
     fn run<'a>(
         &'a self,
         _action: &'a ActionInfo,
@@ -141,7 +136,9 @@ pub trait DeviceOps: Send + Sync {
     }
 
     /// Start a monitor of the description, see [`Device::monitor`]. The
-    /// parameters have been checked, and defaults are filled in.
+    /// parameters have been checked, and defaults are filled in. The stream is
+    /// always polled until it ends, and must restore the normal operation of
+    /// the device before that.
     fn monitor<'a>(
         &'a self,
         _monitor: &'a MonitorInfo,

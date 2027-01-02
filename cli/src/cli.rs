@@ -17,8 +17,8 @@ pub struct Args {
 
     /// Print output and errors as JSON
     ///
-    /// Prints a single object, or one object per line for each change or
-    /// record when using "monitor". Errors are printed as object with an
+    /// Prints a single object, an array of objects for "devices", or one object
+    /// per line for each change or record when using "monitor". Errors are printed as object with an
     /// "error" field. Commands without output do not print anything if
     /// successful. All other messages are printed to stderr.
     #[arg(long, global = true)]
@@ -79,17 +79,19 @@ pub enum Command {
     /// Change a setting
     ///
     /// Only accepts values offered by the vendor, see "describe". Use --force
-    /// to send others, e.g. levels the vendor app does not offer.
+    /// to send others, e.g. levels the vendor app does not offer, or if the
+    /// setting is not available right now. Some are still refused then, e.g.
+    /// changing the name of the AMIRON 300 while one earbud is away.
     Set {
         /// ID of the setting, e.g. anc-mode
         id: String,
 
         /// New value, e.g. "anc", "on", "3", or "anc,transparency" for
-        /// several choices
+        /// several choices or gains
         #[arg(allow_hyphen_values = true)]
         value: String,
 
-        /// Send values the vendor does not offer, at your own risk
+        /// Send the value without checking it, at your own risk
         #[arg(long)]
         force: bool,
     },
@@ -108,6 +110,9 @@ pub enum Command {
     },
 
     /// Show or change the gains of the custom EQ
+    ///
+    /// Same as reading or changing the setting custom-eq, but with the
+    /// frequencies of the bands. Use "set eq-preset" to select a preset.
     Eq {
         /// New gains in dB, one for each band, from low to high frequencies
         #[arg(allow_negative_numbers = true)]
@@ -203,7 +208,7 @@ pub enum TestCommand {
     /// If no sound is played, start playing music before running the test.
     /// Steady music with a lot of bass works best. The test may fail if the
     /// music is too quiet.
-    EartipSeal {
+    EartipFit {
         /// Do not play the test sound (requires playing other audio instead)
         #[arg(long)]
         no_sound: bool,

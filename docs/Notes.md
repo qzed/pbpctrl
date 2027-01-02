@@ -103,7 +103,7 @@ Below, messages are given as group and command in hexadecimal.
 
 ### Touch and Hold
 
-This needs to be set to the assistant (`hpctl set gesture-control`), and the host needs to open a session first (see [here][gsound-prism] for the messages).
+This needs to be set to the assistant (`hpctl set touch-left-long-press assistant`, or `right` for the other bud), and the host needs to open a session first (see [here][gsound-prism] for the messages).
 - When touching the bud, it sends `0109` with gesture 3 on the control channel and immediately starts streaming audio.
 - After about 0.6 s, it sends `0109` with gesture 1, directly followed by gesture 33.
   The host accepts this via `0811`, after which the buds play a chime.
@@ -200,9 +200,9 @@ Commands used by the app and verified with the buds (read / write):
 | `37` | `38` | Adaptive ANC | 1: on, 0: off |
 | `41` | | Remaining battery time | Hours and minutes for left and right bud, e.g. `09 1e 09 00` for 9:30 h and 9:00 h, `ff ff` if not available |
 | | `48` | Media control | 0: play/pause, 1: previous, 2: next track |
-| `44` | `45` | EQ preset | 0: off, 5: custom ("My EQ"), 6, 8, 9, 10: presets (according to PairFree bass, loudness, neutral, speech) |
+| `44` | `45` | EQ preset | 0: off, 5: custom ("My EQ"), 6, 8, 9, 10: presets (according to PairFree bass, loudness, neutral, speech), 7: smooth treble as on the AVENTHO 300 (accepted, and returned when reading it) |
 | `49` | | Play status | 0: playing, 1: paused, also sent as notification when it changes (see below) |
-| `4a` | `4b` | Device name | UTF-8 string without terminator, 1 to 31 bytes (the app allows up to 30). The buds restart right after a write and close the connection, usually without responding. |
+| `4a` | `4b` | Device name | UTF-8 string without terminator, 1 to 31 bytes (the app allows up to 30). The buds restart right after a write and close the connection, usually without responding. With one bud in the closed case, writing the name that they already have did not restart them; whether they apply a different one is not known. |
 | `4c` | `4d` | Auto-off timer | Minutes: 15, 30, 60, 120, or 0 for never (as offered by the app) |
 | `4e` | `4f` | Voice assistant | 0: default assistant of the phone, 1: none (according to the app) |
 | `59` | `5a` | Touch controls | Pairs of slot `(side << 5) \| gesture` and action, always written as a whole (see below) |
@@ -219,6 +219,8 @@ The app does not use commands `01` (notification subscription according to PairF
 
 Touch control slots consist of the side (0: left, 1: right) and the gesture (0: single tap, 1: double tap, 2: triple tap, 3: long press, 4: single tap followed by long press, 5: double tap followed by long press, 6: four taps), the AMIRON 300 has gestures 0 to 4 on both sides.
 Actions are 0: none, 1: play/pause, 2: next track, 3: previous track, 4: voice assistant, 5: volume up, 6: volume down, 7: switch ANC mode, 8: switch transparency, 9: switch audio source.
+While a bud cannot be reached, e.g. in the closed case, the other one reports all of its actions as none (seen with either bud).
+As the actions are always written as a whole, changing any of them then could overwrite the ones of that bud.
 The app offers none and play/pause for single taps, none, volume up, and volume down for long presses, and none, play/pause, next and previous track, voice assistant, and switch ANC mode for the others.
 
 Voice prompt types are 0: power off, 1: power on, 2: battery low, 3: ANC on, 4: transparency, 5: ANC off, 6: pairing, 7: connected, 8: maximum volume, 9: minimum volume, 10: ringtone, 11: single tap, 12: double tap, 13: triple tap (according to the app, which offers all but the ringtone).
@@ -253,6 +255,8 @@ The app also never reads the mode after writing it.
 
 The response to the write is the mode the buds are in afterwards, i.e. the written one if they switch, and the previous one otherwise.
 They do not switch while a bud is not worn (out of the ear, but not in the case), even though the write is acknowledged, while switching via touch controls still works then.
+With one bud in the closed case, neither works: Writes are answered with the previous mode, and the other bud only plays the sound for the tap, without changing the mode (seen while off and in transparency mode).
+Putting a bud into the case does not change the mode.
 The app shows the mode of the response, so that it stays in the previous one.
 Taking a bud out does not change the mode, and command `15` still reports both buds as connected.
 Taking a bud out or putting it back in does not cause a notification either, apart from what seems to be an early battery and remaining time notification with unchanged values, after which the 60-second interval restarts.
@@ -262,6 +266,11 @@ A bud in the case with the lid open cannot be told apart from a worn one either:
 Once the lid is closed, the other bud cannot reach it anymore, and reports its battery level and remaining time as unknown (`ff`), right away as notifications, together with a RACE indication `0d00 00 00` (no relay destination).
 Opening the lid again reports its battery level and remaining time, and the indication `0d00 05 06` (partner reachable).
 Other settings, e.g. the transparency level and wind noise reduction, are still applied then.
+
+The app refuses to connect while only one bud is out of the case, with the message "Only one earbud connected".
+If one disconnects while the app is connected, it leaves the settings page with the message "Warning - One earbud has disconnected and the app will exit this page".
+This is up to the app: Existing connections keep working then, see above, and the buds also accept new ones (verified by reading the battery levels with only the right bud reachable).
+The battery level of the other bud is unknown in that case, but its remaining time may still be reported (seen: the same as the one of the reachable bud).
 
 ### ANC and Transparency Levels
 
@@ -325,6 +334,10 @@ The custom preset therefore plays a flat curve after switching presets, until gr
 The app does this by saving the curve again whenever a custom preset is chosen (verified by switching to off and back to a custom preset in the app, which stored the same coefficients and selected group 7).
 The order of the sample rates in `0xe42c` differs between saves by the app.
 
+Each bud stores the preset on its own: If it is changed while the other bud cannot be reached, e.g. in the closed case, that one keeps the previous preset, also once it is back.
+The preset reported is that of the bud connected to the host, so that it may change when the buds switch roles.
+Changing it while both can be reached applies to both.
+
 #### Saving
 
 The app writes each NVKey to the partner bud first and then to the bud connected to the host, and stops at the first failure without restoring anything:
@@ -350,6 +363,7 @@ The information below has been verified on the AVENTHO 300 (firmware 1.0.24, fea
 
 The settings protocol is available via the RFCOMM service `54943f52-bd0d-48a0-855a-3b5471a6b4ab`.
 The headphones do not advertise Qualcomm's standard GAIA UUID.
+Unlike the AMIRON 300, they accept several connections to it at the same time: While the app is connected, another host can connect as well, and reads settings as changed in the app (verified with the sidetone).
 
 ### Differences to the AMIRON 300
 

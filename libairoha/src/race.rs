@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::time::Instant;
 
 
 /// Head of regular RACE frames.
@@ -223,7 +224,7 @@ pub fn channel() -> (Handle, Port) {
     let handle = Handle {
         outgoing: out_tx,
         incoming: in_tx.clone(),
-        lock: Arc::new(Mutex::new(())),
+        current: Arc::default(),
         timeout: DEFAULT_TIMEOUT,
     };
 
@@ -236,8 +237,35 @@ pub fn channel() -> (Handle, Port) {
 pub struct Handle {
     outgoing: mpsc::UnboundedSender<Frame>,
     incoming: broadcast::Sender<Frame>,
-    lock: Arc<Mutex<()>>,
     timeout: Duration,
+
+    /// The last command that has been sent, while waiting for its response.
+    /// Remains if the caller is gone.
+    current: Arc<Mutex<Option<Exchange>>>,
+}
+
+/// A command that has been sent.
+#[derive(Debug)]
+struct Exchange {
+    /// Frames received since then.
+    received: broadcast::Receiver<Frame>,
+
+    expected: Expected,
+    deadline: Instant,
+}
+
+/// Tells which frame is the response to a command.
+#[derive(Debug)]
+struct Expected {
+    kind: FrameKind,
+    command: u16,
+    prefix: Bytes,
+}
+
+impl Expected {
+    fn matches(&self, frame: &Frame) -> bool {
+        frame.kind == self.kind && frame.command == self.command && frame.payload.starts_with(&self.prefix)
+    }
 }
 
 impl Handle {
@@ -248,11 +276,16 @@ impl Handle {
 
     /// Send a command and wait for its response. Calls are processed one
     /// after the other, as responses only carry the command ID.
+    ///
+    /// The timeout starts once the command is sent, i.e. does not include
+    /// waiting for earlier ones. Dropping the returned future before that
+    /// discards the command. Later on, it only stops waiting for the response,
+    /// which still has to arrive or time out before the next one is sent.
     pub async fn call(&self, command: u16, payload: impl Into<Bytes>) -> Result<Bytes, Error> {
         let frame = Frame::new(FrameKind::Command, command, payload);
-        let matches = |f: &Frame| f.kind == FrameKind::Response && f.command == command;
+        let expected = Expected { kind: FrameKind::Response, command, prefix: Bytes::new() };
 
-        Ok(self.exchange(frame, matches).await?.payload)
+        Ok(self.exchange(frame, expected).await?.payload)
     }
 
     /// Send a command to the given target and wait for its response.
@@ -279,11 +312,10 @@ impl Handle {
         outer.put_slice(&inner);
 
         let frame = Frame::new(FrameKind::Command, CMD_RELAY, outer.freeze());
-        let matches = |f: &Frame| {
-            f.kind == FrameKind::Indication && f.command == CMD_RELAY && f.payload.starts_with(&[dst.kind, dst.id])
-        };
+        let prefix = Bytes::copy_from_slice(&[dst.kind, dst.id]);
+        let expected = Expected { kind: FrameKind::Indication, command: CMD_RELAY, prefix };
 
-        let response = self.exchange(frame, matches).await?.payload;
+        let response = self.exchange(frame, expected).await?.payload;
 
         let mut buf = BytesMut::from(&response[2..]);
         match Frame::decode(&mut buf) {
@@ -310,23 +342,46 @@ impl Handle {
         Ok(destinations.into_iter().find(|d| d.kind == DESTINATION_PARTNER))
     }
 
-    async fn exchange(&self, frame: Frame, matches: impl Fn(&Frame) -> bool) -> Result<Frame, Error> {
-        let _guard = self.lock.lock().await;
+    async fn exchange(&self, frame: Frame, expected: Expected) -> Result<Frame, Error> {
+        let mut current = self.current.lock().await;
 
-        let mut rx = self.incoming.subscribe();
+        // The caller of the last one is gone, but its response would be mistaken
+        // for the one of this command.
+        if let Some(last) = &mut *current {
+            let _ = self.response(last).await;
+        }
+
+        let received = self.incoming.subscribe();
         self.send_frame(frame)?;
 
+        let exchange = current.insert(Exchange { received, expected, deadline: Instant::now() + self.timeout });
+        let result = self.response(exchange).await;
+        *current = None;
+        result
+    }
+
+    async fn response(&self, exchange: &mut Exchange) -> Result<Frame, Error> {
         let response = async {
             loop {
-                match rx.recv().await {
-                    Ok(f) if matches(&f) => return Ok(f),
+                match exchange.received.recv().await {
+                    Ok(frame) if exchange.expected.matches(&frame) => return Ok(frame),
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => return Err(Error::Disconnected),
                 }
             }
         };
 
-        tokio::time::timeout(self.timeout, response).await
+        // The receiver does not end when the connection is closed, as we hold a
+        // sender ourselves.
+        let response = async {
+            tokio::select! {
+                biased;
+                result = response => result,
+                () = self.outgoing.closed() => Err(Error::Disconnected),
+            }
+        };
+
+        tokio::time::timeout_at(exchange.deadline, response).await
             .map_err(|_| Error::Timeout)?
     }
 
@@ -371,6 +426,22 @@ mod test {
 
         assert!(Frame::is_start(0x05, 0x5d));
         assert!(!Frame::is_start(0x05, 0x10));
+    }
+
+    /// Fails right away if the connection is lost while waiting.
+    #[tokio::test(start_paused = true)]
+    async fn test_disconnected() {
+        let (handle, mut port) = channel();
+        let start = tokio::time::Instant::now();
+
+        let device = async {
+            port.outgoing.recv().await.unwrap();
+            drop(port);
+        };
+
+        let (result, ()) = tokio::join!(handle.call(0x0a00, &[][..]), device);
+        assert!(matches!(result, Err(Error::Disconnected)));
+        assert!(start.elapsed() < DEFAULT_TIMEOUT);
     }
 
     #[tokio::test]
@@ -428,5 +499,35 @@ mod test {
     async fn test_timeout() {
         let (handle, _port) = channel();
         assert_eq!(handle.call(0x0a00, Bytes::new()).await, Err(Error::Timeout));
+    }
+
+    /// The response to a call that has been dropped is not used for the next
+    /// one.
+    #[tokio::test(start_paused = true)]
+    async fn test_dropped() {
+        let (handle, mut port) = channel();
+        let call = |payload: u8| handle.call(0x0a00, vec![payload]);
+        let dropped = |payload| tokio::time::timeout(Duration::from_millis(100), call(payload));
+
+        // One that has been sent, and one that has not.
+        assert!(dropped(0x01).await.is_err());
+        assert!(dropped(0x02).await.is_err());
+
+        let respond = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            for payload in [0x01, 0x03] {
+                let frame = port.outgoing.recv().await.unwrap();
+                assert_eq!(frame.payload[..], [payload]);
+                port.incoming.send(Frame { kind: FrameKind::Response, ..frame }).unwrap();
+            }
+        };
+        let (result, ()) = tokio::join!(call(0x03), respond);
+        assert_eq!(result.unwrap()[..], [0x03]);
+
+        // The next one is sent nevertheless if there is no response.
+        let start = Instant::now();
+        assert!(dropped(0x04).await.is_err());
+        assert_eq!(call(0x05).await, Err(Error::Timeout));
+        assert_eq!(start.elapsed(), 2 * DEFAULT_TIMEOUT);
     }
 }

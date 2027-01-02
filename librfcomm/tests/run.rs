@@ -9,6 +9,7 @@ fn main() {
     test_result();
     test_timer();
     test_panic();
+    test_wait_closed();
     test_not_running();
 
     println!("all tests passed");
@@ -37,6 +38,13 @@ fn test_timer() {
     rfcomm::run(|| async { tokio::time::sleep(Duration::from_millis(50)).await });
 
     assert!(start.elapsed() >= Duration::from_millis(50));
+}
+
+/// Must return immediately if there are no connections.
+fn test_wait_closed() {
+    let wait = || async { tokio::time::timeout(Duration::from_secs(1), rfcomm::wait_closed()).await };
+
+    rfcomm::run(wait).expect("timed out").unwrap();
 }
 
 fn test_panic() {

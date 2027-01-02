@@ -1,4 +1,6 @@
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::task::Poll;
 
 use futures::{Sink, SinkExt, Stream, StreamExt};
@@ -27,6 +29,9 @@ pub struct Client<S> {
     /// `queue_rx`, used by callers via `ClientHandle` to initiate new calls.
     queue_tx: mpsc::UnboundedSender<CallRequest>,
 
+    /// Counter for call IDs, see [`ClientHandle::next_call_id`].
+    call_ids: Arc<AtomicU32>,
+
     /// Pending RPC calls, waiting for a response.
     pending: Vec<Call>,
 }
@@ -47,6 +52,7 @@ where
             io_tx,
             queue_rx,
             queue_tx,
+            call_ids: Default::default(),
             pending: Vec::new(),
         }
     }
@@ -54,6 +60,7 @@ where
     pub fn handle(&self) -> ClientHandle {
         ClientHandle {
             queue_tx: self.queue_tx.clone(),
+            call_ids: self.call_ids.clone(),
         }
     }
 
@@ -68,7 +75,7 @@ where
             tokio::select! {
                 packet = self.io_rx.next() => {
                     let packet = packet
-                        .ok_or_else(|| Error::aborted("underlying IO stream closed"))??;
+                        .ok_or_else(|| Error::connection_lost("underlying IO stream closed"))??;
 
                     self.process_packet(packet).await?;
                 },
@@ -100,17 +107,13 @@ where
         // error once all remaining requests have been processed.
         while let Ok(msg) = self.queue_rx.try_recv() {
             match msg {
-                CallRequest::New { sender, .. } => {
-                    // Drop new requests. Instead, notify caller with status 'aborted'.
-                    let update = CallUpdate::Error { status: Status::Aborted };
-                    let _ = sender.unbounded_send(update);
-                    sender.close_channel();
-                },
+                // Drop new requests, which notifies the caller.
+                CallRequest::New { .. } => {},
                 CallRequest::Error { uid, code, tx } => {
                     // Process error requests as normal: Send error message to
                     // peer, remove and complete call.
                     if let Some(mut call) = self.find_and_remove_call(uid) {
-                        call.complete_with_error(code).await;
+                        call.complete_with_error(code.into()).await;
                         if tx {
                             send.push((uid, code));
                         }
@@ -120,11 +123,10 @@ where
         }
 
         // Cancel all pending RPCs and remove them from the list.
-        for call in &mut self.pending {
-            call.complete_with_error(Status::Aborted).await;
+        // Dropping them notifies the callers.
+        for call in self.pending.drain(..) {
             send.push((call.uid, Status::Cancelled));
         }
-        self.pending.clear();
 
         // Define functions because async try-catch blocks aren't a thing yet...
         async fn do_send<S, E>(client: &mut Client<S>, send: Vec<(CallUid, Status)>) -> Result<(), Error>
@@ -240,7 +242,7 @@ where
                 );
 
                 let status = Status::from(packet.status);
-                call.complete_with_error(status).await;
+                call.complete_with_error(status.into()).await;
             },
             None => {               // no pending call found, silently drop packet
                 tracing::debug!(
@@ -275,7 +277,7 @@ where
                         packet.channel_id, packet.service_id, packet.method_id, packet.call_id
                     );
 
-                    call.complete_with_error(Status::InvalidArgument).await;
+                    call.complete_with_error(Status::InvalidArgument.into()).await;
                     self.send_client_error(uid, Status::InvalidArgument).await?;
                 }
             },
@@ -294,8 +296,8 @@ where
 
     async fn process_request(&mut self, request: CallRequest) -> Result<(), Error> {
         match request {
-            CallRequest::New { ty, uid, payload, sender, tx } => {
-                let call = Call { ty, uid, sender };
+            CallRequest::New { call, payload, tx } => {
+                let uid = call.uid;
 
                 let packet = RpcPacket {
                     r#type: PacketType::Request.into(),
@@ -328,7 +330,7 @@ where
                             uid.channel, uid.service, uid.method, uid.call, code as u32,
                         );
 
-                        call.complete_with_error(code).await;
+                        call.complete_with_error(code.into()).await;
                         if tx {
                             self.send_client_error(uid, code).await?;
                         }
@@ -348,16 +350,23 @@ where
     }
 
     fn find_and_remove_call(&mut self, uid: CallUid) -> Option<Call> {
-        let index = self.pending.iter().position(|call| call.uid == uid);
-
-        match index {
-            Some(index) => Some(self.pending.remove(index)),
-            None => None,
-        }
+        self.find_call(uid).map(|index| self.pending.remove(index))
     }
 
     fn find_call_mut(&mut self, uid: CallUid) -> Option<&mut Call> {
-        self.pending.iter_mut().find(|call| call.uid == uid)
+        self.find_call(uid).map(|index| &mut self.pending[index])
+    }
+
+    /// Index of the pending call with the given ID. Peers that do not support
+    /// call IDs always send [`LEGACY_CALL_ID`], which is used for the oldest
+    /// call of the method.
+    fn find_call(&self, uid: CallUid) -> Option<usize> {
+        let find = |matches: &dyn Fn(&CallUid) -> bool| self.pending.iter().position(|call| matches(&call.uid));
+
+        find(&|other| *other == uid).or_else(|| {
+            let is_legacy = uid.call == LEGACY_CALL_ID;
+            is_legacy.then(|| find(&|other| CallUid { call: uid.call, ..*other } == uid))?
+        })
     }
 
     async fn send_client_error(&mut self, uid: CallUid, status: Status) -> Result<(), Error> {
@@ -388,12 +397,32 @@ where
 }
 
 
+/// Call ID of peers that do not support call IDs.
+const LEGACY_CALL_ID: u32 = 0;
+
+/// Call ID of messages that the peer sends without being asked.
+const OPEN_CALL_ID: u32 = u32::MAX;
+
+
 #[derive(Debug, Clone)]
 pub struct ClientHandle {
     queue_tx: mpsc::UnboundedSender<CallRequest>,
+    call_ids: Arc<AtomicU32>,
 }
 
 impl ClientHandle {
+    /// Get an ID for a new call. These are unique, as a response may still
+    /// arrive after its call has been cancelled, and would be mistaken for the
+    /// one of the next call to the same method otherwise.
+    pub fn next_call_id(&self) -> u32 {
+        loop {
+            let id = self.call_ids.fetch_add(1, Ordering::Relaxed);
+            if ![LEGACY_CALL_ID, OPEN_CALL_ID].contains(&id) {
+                return id;
+            }
+        }
+    }
+
     pub fn call_unary<M1, M2>(&mut self, request: Request<M1>) -> Result<UnaryResponse<M2>, Error>
     where
         M1: Message,
@@ -440,11 +469,11 @@ impl ClientHandle {
         let payload = request.message.encode_to_vec();
         let queue_tx = self.queue_tx.clone();
 
-        let request = CallRequest::New { ty, uid, payload, sender, tx: true };
+        let request = CallRequest::New { call: Call { ty, uid, sender }, payload, tx: true };
         let handle = CallHandle { uid, queue_tx, receiver, cancel_on_drop: true };
 
         self.queue_tx.unbounded_send(request)
-            .map_err(|_| Error::aborted("the channel has been closed, no new calls are allowed"))?;
+            .map_err(|_| Error::connection_lost("the channel has been closed, no new calls are allowed"))?;
 
         Ok(handle)
     }
@@ -493,11 +522,11 @@ impl ClientHandle {
         let payload = Vec::new();
         let queue_tx = self.queue_tx.clone();
 
-        let request = CallRequest::New { ty, uid, payload, sender, tx: false };
+        let request = CallRequest::New { call: Call { ty, uid, sender }, payload, tx: false };
         let handle = CallHandle { uid, queue_tx, receiver, cancel_on_drop: false };
 
         self.queue_tx.unbounded_send(request)
-            .map_err(|_| Error::aborted("the channel has been closed, no new calls are allowed"))?;
+            .map_err(|_| Error::connection_lost("the channel has been closed, no new calls are allowed"))?;
 
         Ok(handle)
     }
@@ -527,10 +556,8 @@ impl CallUid {
 #[derive(Debug)]
 enum CallRequest {
     New {
-        ty: RpcType,
-        uid: CallUid,
+        call: Call,
         payload: Vec<u8>,
-        sender: mpsc::UnboundedSender<CallUpdate>,
         tx: bool,
     },
     Error {
@@ -551,7 +578,7 @@ enum CallUpdate {
         data: Vec<u8>,
     },
     Error {
-        status: Status,
+        error: Error,
     }
 }
 
@@ -570,8 +597,8 @@ impl Call {
         self.sender.close_channel();
     }
 
-    pub async fn complete_with_error(&mut self, status: Status) {
-        let update = CallUpdate::Error { status };
+    pub async fn complete_with_error(&mut self, error: Error) {
+        let update = CallUpdate::Error { error };
         self.push_update(update).await;
         self.sender.close_channel();
     }
@@ -598,8 +625,8 @@ impl Call {
                         self.uid.channel, self.uid.service, self.uid.method, self.uid.call,
                     )
                 },
-                CallUpdate::Error { status } => {
-                    let code: u32 = status.into();
+                CallUpdate::Error { error } => {
+                    let code: u32 = error.code().into();
 
                     tracing::trace!(
                         "cannot send call update, caller is gone: channel_id=0x{:02x}, service_id=0x{:08x}, method_id=0x{:08x}, call_id=0x{:02x}, update=error, error={}",
@@ -613,10 +640,12 @@ impl Call {
 
 impl Drop for Call {
     fn drop(&mut self) {
-        // Notify caller that call has been aborted if the call has not been
-        // completed yet. Ignore errors.
+        // Notify the caller if the call has not been completed yet, also if
+        // it has not been started. This only happens when the client is gone.
+        // Ignore errors.
         if !self.sender.is_closed() {
-            let update = CallUpdate::Error { status: Status::Aborted };
+            let error = Error::connection_lost("the connection has been closed");
+            let update = CallUpdate::Error { error };
             let _ = self.sender.unbounded_send(update);
             self.sender.close_channel();
         }
@@ -672,11 +701,11 @@ impl CallHandle {
                 Some(CallUpdate::Complete { .. }) => {
                     return Ok(())
                 },
-                Some(CallUpdate::Error { status: Status::Cancelled }) => {
+                Some(CallUpdate::Error { error }) if error.code() == Status::Cancelled => {
                     return Ok(())
                 },
-                Some(CallUpdate::Error { status }) => {
-                    return Err(Error::from(status))
+                Some(CallUpdate::Error { error }) => {
+                    return Err(error)
                 },
                 None => {
                     return Ok(())
@@ -724,7 +753,7 @@ where
         let data = match update {
             CallUpdate::Complete { data, status: Status::Ok } => data,
             CallUpdate::Complete { status, .. } => return Err(Error::from(status)),
-            CallUpdate::Error { status } => return Err(Error::from(status)),
+            CallUpdate::Error { error } => return Err(error),
             CallUpdate::StreamItem { .. } => unreachable!("received stream update on unary rpc"),
         };
 
@@ -816,17 +845,20 @@ where
             CallUpdate::StreamItem { data } => {
                 data
             },
-            CallUpdate::Complete { .. } => {
+            CallUpdate::Complete { status, .. } => {
                 // This indicates the end of the stream. The payload
                 // should be empty.
                 self.handle.receiver.close();
                 self.handle.queue_tx.disconnect();
-                return Poll::Ready(None);
+                return Poll::Ready(match status {
+                    Status::Ok => None,
+                    status => Some(Err(status.into())),
+                });
             },
-            CallUpdate::Error { status } => {
+            CallUpdate::Error { error } => {
                 self.handle.receiver.close();
                 self.handle.queue_tx.disconnect();
-                return Poll::Ready(Some(Err(Error::from(status))));
+                return Poll::Ready(Some(Err(error)));
             },
         };
 
@@ -878,14 +910,14 @@ where
         }
     }
 
-    pub fn call(&self, handle: &mut ClientHandle, channel_id: u32, call_id: u32, message: M1)
+    pub fn call(&self, handle: &mut ClientHandle, channel_id: u32, message: M1)
         -> Result<UnaryResponse<M2>, Error>
     {
         let req = Request {
             channel_id,
             service_id: self.path.service().hash(),
             method_id: self.path.method().hash(),
-            call_id,
+            call_id: handle.next_call_id(),
             message,
         };
 
@@ -928,14 +960,14 @@ where
         }
     }
 
-    pub fn call(&self, handle: &mut ClientHandle, channel_id: u32, call_id: u32, message: M1)
+    pub fn call(&self, handle: &mut ClientHandle, channel_id: u32, message: M1)
         -> Result<StreamResponse<M2>, Error>
     {
         let req = Request {
             channel_id,
             service_id: self.path.service().hash(),
             method_id: self.path.method().hash(),
-            call_id,
+            call_id: handle.next_call_id(),
             message,
         };
 
@@ -954,5 +986,197 @@ where
         };
 
         handle.open_server_stream(req)
+    }
+}
+
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    use crate::protocol::codec::Codec;
+
+    const CHANNEL: u32 = 19;
+
+    fn read(mut handle: ClientHandle) -> UnaryResponse<()> {
+        let rpc = UnaryRpc::<(), ()>::new("maestro_pw.Maestro/ReadSetting");
+        rpc.call(&mut handle, CHANNEL, ()).unwrap()
+    }
+
+    #[test]
+    fn test_call_ids() {
+        let (queue_tx, _queue_rx) = mpsc::unbounded();
+        let handle = ClientHandle { queue_tx, call_ids: Arc::new(AtomicU32::new(u32::MAX - 1)) };
+
+        // Does not use the special ones when wrapping around.
+        assert_eq!([handle.next_call_id(), handle.next_call_id(), handle.clone().next_call_id()], [u32::MAX - 1, 1, 2]);
+    }
+
+    /// Late responses of cancelled calls are not used for later ones.
+    #[tokio::test]
+    async fn test_cancelled() {
+        let (local, remote) = tokio::io::duplex(4096);
+        let mut client = Client::new(Codec::new().wrap(local));
+        let mut device = Codec::new().wrap(remote);
+
+        let first = read(client.handle());
+        let mut second = read(client.handle());
+
+        let respond = async {
+            let request = |packet: Option<Result<RpcPacket, _>>| packet.unwrap().unwrap();
+            let requests = [request(device.next().await), request(device.next().await)];
+            assert_ne!(requests[0].call_id, requests[1].call_id);
+
+            drop(first);
+            assert_eq!(request(device.next().await).r#type, i32::from(PacketType::ClientError));
+
+            for (packet, status) in requests.into_iter().zip([Status::Internal, Status::Ok]) {
+                let response = RpcPacket { r#type: PacketType::Response.into(), status: status as _, ..packet };
+                device.send(response).await.unwrap();
+            }
+
+            std::future::pending::<()>().await;
+        };
+
+        tokio::select! {
+            res = second.result() => res.unwrap(),
+            res = client.run() => panic!("client terminated: {res:?}"),
+            () = respond => unreachable!(),
+        }
+    }
+
+    /// Calls fail once the client is gone, whether it has started them or not.
+    #[tokio::test]
+    async fn test_connection_lost() {
+        let (local, remote) = tokio::io::duplex(4096);
+        let mut client = Client::new(Codec::new().wrap(local));
+        let mut started = read(client.handle());
+
+        drop(remote);
+        assert!(client.run().await.unwrap_err().is_connection_lost());
+
+        let handle = client.handle();
+        let mut queued = read(client.handle());
+        drop(client);
+
+        for call in [&mut started, &mut queued] {
+            let err = call.result().await.unwrap_err();
+            assert_eq!(err.code(), Status::Aborted);
+            assert!(err.is_connection_lost());
+        }
+
+        let rpc = UnaryRpc::<(), ()>::new("maestro_pw.Maestro/ReadSetting");
+        assert!(rpc.call(&mut { handle }, CHANNEL, ()).err().unwrap().is_connection_lost());
+    }
+
+    /// Same when terminating the client.
+    #[tokio::test]
+    async fn test_terminate() {
+        let (local, _remote) = tokio::io::duplex(4096);
+        let mut client = Client::new(Codec::new().wrap(local));
+        let mut queued = read(client.handle());
+
+        client.terminate().await.unwrap();
+        assert!(queued.result().await.unwrap_err().is_connection_lost());
+    }
+
+    /// The peer may use any status, which does not tell anything about the
+    /// connection.
+    #[tokio::test]
+    async fn test_status_of_peer() {
+        let (local, remote) = tokio::io::duplex(4096);
+        let mut client = Client::new(Codec::new().wrap(local));
+        let mut device = Codec::new().wrap(remote);
+
+        let respond = async {
+            for status in [Status::Aborted, Status::Unavailable] {
+                let packet = device.next().await.unwrap().unwrap();
+                let response = RpcPacket { r#type: PacketType::ServerError.into(), status: status as _, ..packet };
+                device.send(response).await.unwrap();
+            }
+
+            std::future::pending::<()>().await;
+        };
+
+        let handle = client.handle();
+        let calls = async {
+            for status in [Status::Aborted, Status::Unavailable] {
+                let err = read(handle.clone()).result().await.unwrap_err();
+                assert_eq!(err.code(), status);
+                assert!(!err.is_connection_lost());
+            }
+        };
+
+        tokio::select! {
+            () = calls => {},
+            res = client.run() => panic!("client terminated: {res:?}"),
+            () = respond => unreachable!(),
+        }
+    }
+
+    /// Peers that do not support call IDs respond in order.
+    #[tokio::test]
+    async fn test_legacy_call_id() {
+        let (local, remote) = tokio::io::duplex(4096);
+        let mut client = Client::new(Codec::new().wrap(local));
+        let mut device = Codec::new().wrap(remote);
+
+        let (mut first, mut second) = (read(client.handle()), read(client.handle()));
+
+        let respond = async {
+            for status in [Status::Ok, Status::Internal] {
+                let packet = device.next().await.unwrap().unwrap();
+                let response = RpcPacket {
+                    r#type: PacketType::Response.into(),
+                    call_id: LEGACY_CALL_ID,
+                    status: status as _,
+                    ..packet
+                };
+                device.send(response).await.unwrap();
+            }
+
+            std::future::pending::<()>().await;
+        };
+
+        tokio::select! {
+            (first, second) = async { (first.result().await, second.result().await) } => {
+                first.unwrap();
+                assert_eq!(second.unwrap_err().code(), Status::Internal);
+            },
+            res = client.run() => panic!("client terminated: {res:?}"),
+            () = respond => unreachable!(),
+        }
+    }
+
+    /// Tells if the server ended a stream because of an error.
+    #[tokio::test]
+    async fn test_stream_status() {
+        for status in [Status::Ok, Status::Unavailable] {
+            let (local, remote) = tokio::io::duplex(4096);
+            let mut client = Client::new(Codec::new().wrap(local));
+            let mut device = Codec::new().wrap(remote);
+
+            let rpc = ServerStreamRpc::<(), ()>::new("maestro_pw.Maestro/SubscribeToSettingsChanges");
+            let mut call = rpc.call(&mut client.handle(), CHANNEL, ()).unwrap();
+
+            let respond = async {
+                let request = device.next().await.unwrap().unwrap();
+                for r#type in [PacketType::ServerStream, PacketType::Response] {
+                    let packet = RpcPacket { r#type: r#type.into(), status: status as _, ..request.clone() };
+                    device.send(packet).await.unwrap();
+                }
+                std::future::pending::<()>().await;
+            };
+
+            tokio::select! {
+                items = async { call.stream().collect::<Vec<_>>().await } => {
+                    let errors: Vec<_> = items.iter().map(|item| item.as_ref().err().map(Error::code)).collect();
+                    let expected = [None, Some(status)];
+                    assert_eq!(errors, expected[..if status == Status::Ok { 1 } else { 2 }]);
+                },
+                res = client.run() => panic!("client terminated: {res:?}"),
+                () = respond => unreachable!(),
+            }
+        }
     }
 }

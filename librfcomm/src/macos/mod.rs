@@ -4,14 +4,17 @@
 //! the main thread. Therefore, it is only ever accessed from the main thread,
 //! see [`on_main()`]. Its objects never leave that thread.
 
+mod central;
+mod events;
 mod link;
 mod sdp;
 
+pub use events::Events;
 pub use link::Stream;
 
 use std::fmt::Display;
 use std::future::Future;
-use std::panic::resume_unwind;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -21,22 +24,20 @@ use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::MainThreadMarker;
 use objc2::msg_send;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2_core_bluetooth::{CBManager, CBManagerAuthorization};
 use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
 use objc2_foundation::NSString;
-use objc2_io_bluetooth::{BluetoothDeviceAddress, IOBluetoothDevice, IOBluetoothHostController};
+use objc2_io_bluetooth::{BluetoothDeviceAddress, IOBluetoothDevice};
 
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use crate::{Address, DeviceInfo, Error, Result, Target};
 
+use central::Central;
+
 
 /// Status code used by IOBluetooth.
 type IOReturn = i32;
-
-/// Time limit for the main thread to respond.
-const MAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 
 pub fn run<F, Fut, T>(f: F) -> T
@@ -53,16 +54,23 @@ where
     let thread = std::thread::Builder::new()
         .name("rfcomm-run".into())
         .spawn(move || {
-            // Dropped last, after the runtime and also when panicking.
+            // Dropped last, also when panicking.
             let _guard = guard;
-            crate::block_on(f)
+
+            let result = catch_unwind(AssertUnwindSafe(|| crate::block_on(f)));
+
+            // The runtime is gone by now, and with it all tasks that may have used a
+            // connection. Wait until these are closed, including those that are still
+            // being opened. If the program exits before that, the system may keep them
+            // open indefinitely, blocking any further connections, even from other
+            // programs.
+            let _ = crate::block_on(link::wait_unused);
+
+            result
         })
         .expect("failed to start thread");
 
-    // Also wait until all connections are closed, including those that are still
-    // being opened. If the program exits before that, the system may keep them open
-    // indefinitely, blocking any further connections, even from other programs.
-    while !done.load(Ordering::Acquire) || link::has_unused() {
+    while !done.load(Ordering::Acquire) {
         // Sleeps until there is an event and returns after it has been handled.
         // The latter allows us to clean up any temporary objects.
         autoreleasepool(|_| {
@@ -74,7 +82,16 @@ where
         });
     }
 
-    thread.join().unwrap_or_else(|panic| resume_unwind(panic))
+    thread.join().flatten().unwrap_or_else(|panic| resume_unwind(panic))
+}
+
+pub async fn wait_closed() -> Result<()> {
+    check_running().await?;
+    link::wait_unused().await
+}
+
+pub async fn wait_powered_on() -> Result<()> {
+    Central::new().wait_powered(true).await
 }
 
 /// Stops the event loop in [`run()`] on drop.
@@ -84,13 +101,23 @@ impl Drop for DoneGuard {
     fn drop(&mut self) {
         let done = self.0.clone();
 
-        // Do this via the event loop, to wake it up and to first run everything that
-        // has already been queued, e.g., for closing connections.
+        // Do this via the event loop, to wake it up.
         dispatch(move || done.store(true, Ordering::Release));
     }
 }
 
-/// Run a function on the main thread.
+/// Check whether the main thread runs an event loop. We cannot do this directly, as
+/// the one of a GUI application is not considered to be running while it is handling
+/// an event. So check whether it responds in time.
+async fn check_running() -> Result<()> {
+    const TIMEOUT: Duration = Duration::from_secs(3);
+
+    timeout(TIMEOUT, on_main(|| ())).await
+        .map_err(|_| Error::NotRunning)?
+}
+
+/// Run a function on the main thread. This waits for as long as that is busy, and
+/// forever if it does not run an event loop, see [`check_running()`].
 async fn on_main<F, T>(f: F) -> Result<T>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -102,13 +129,7 @@ where
         let _ = tx.send(f());
     });
 
-    // Do not wait forever if there is no event loop. We cannot check this directly,
-    // as the one of a GUI application is not considered to be running while it is
-    // handling an event.
-    match timeout(MAIN_TIMEOUT, rx).await {
-        Ok(Ok(result)) => Ok(result),
-        _ => Err(Error::NotRunning),
-    }
+    rx.await.map_err(|_| Error::NotRunning)
 }
 
 /// Run a function on the main thread, without waiting for it. Functions are run in
@@ -131,28 +152,11 @@ pub struct Session;
 
 impl Session {
     pub async fn new() -> Result<Self> {
-        let authorization = authorization();
+        // Everything else requires a session, so it is sufficient to do this once. Do
+        // it first, to not bother the user if this cannot work anyway.
+        check_running().await?;
 
-        if authorization == CBManagerAuthorization::Denied || authorization == CBManagerAuthorization::Restricted {
-            return Err(Error::PermissionDenied);
-        }
-
-        let is_powered_off = on_main(|| {
-            const POWERED_OFF: i32 = 0;
-
-            // SAFETY: We are on the main thread. The bindings use the wrong type for
-            // the state, causing a panic if debug assertions are enabled.
-            unsafe {
-                IOBluetoothHostController::defaultController().is_some_and(|controller| {
-                    let state: i32 = msg_send![&controller, powerState];
-                    state == POWERED_OFF
-                })
-            }
-        }).await?;
-
-        // The state is not reliable if the user has not been asked for permission
-        // yet. This is done by the system, once we access any devices.
-        if authorization == CBManagerAuthorization::AllowedAlways && is_powered_off {
+        if !Central::new().is_powered_on().await? {
             return Err(Error::PoweredOff);
         }
 
@@ -160,31 +164,28 @@ impl Session {
     }
 
     pub async fn paired_devices(&self) -> Result<Vec<Device>> {
-        on_main(|| {
-            // SAFETY: We are on the main thread.
-            let devices = unsafe { IOBluetoothDevice::pairedDevices() };
-
-            devices.iter()
-                .flat_map(|devices| devices.iter())
-                .filter_map(|device| device.downcast::<IOBluetoothDevice>().ok())
-                .filter_map(|device| {
-                    // SAFETY: The returned pointer is either null or valid as
-                    // long as the device is.
-                    let address = unsafe { device.getAddress().as_ref() }?;
-                    Some(Device { address: Address::new(address.data) })
-                })
+        let devices = on_main(|| {
+            paired_devices().iter()
+                .filter_map(|device| address(device))
+                .map(|address| Device { address })
                 .collect()
-        }).await
+        }).await?;
+
+        // Check this last, as it may happen at any time.
+        if !Central::new().is_powered_on().await? {
+            return Err(Error::PoweredOff);
+        }
+
+        Ok(devices)
+    }
+
+    pub async fn events(&self) -> Result<Events> {
+        Events::new().await
     }
 
     pub fn device(&self, address: Address) -> Result<Device> {
         Ok(Device { address })
     }
-}
-
-fn authorization() -> CBManagerAuthorization {
-    // SAFETY: This does not have any requirements and can be called anywhere.
-    unsafe { CBManager::authorization_class() }
 }
 
 
@@ -226,21 +227,17 @@ impl Device {
         }).await?
     }
 
-    pub async fn connect(&self, target: Target) -> Result<Stream> {
-        let result = self.try_connect(target).await;
-
-        // Depending on the state, connecting may just time out if we are not
-        // allowed to do so.
-        if result.is_err() && authorization() != CBManagerAuthorization::AllowedAlways {
-            return Err(Error::PermissionDenied);
-        }
-
-        result
+    pub async fn update_services(&self) -> Result<()> {
+        sdp::update(self.address).await
     }
 
-    async fn try_connect(&self, target: Target) -> Result<Stream> {
+    pub async fn connect(&self, target: Target) -> Result<Stream> {
         const RETRY_DELAY: Duration = Duration::from_secs(1);
         const MAX_TRIES: u32 = 3;
+
+        // The user may have changed this since the session has been created. Connecting
+        // may just time out in that case.
+        central::check_permission()?;
 
         // Opening a channel should not take long once we are connected.
         sdp::connect(self.address).await?;
@@ -266,6 +263,25 @@ impl Device {
 
         unreachable!()
     }
+}
+
+/// Get all paired devices. Has to be called on the main thread.
+fn paired_devices() -> Vec<Retained<IOBluetoothDevice>> {
+    // SAFETY: We are on the main thread.
+    let devices = unsafe { IOBluetoothDevice::pairedDevices() };
+
+    devices.iter()
+        .flat_map(|devices| devices.iter())
+        .filter_map(|device| device.downcast::<IOBluetoothDevice>().ok())
+        .collect()
+}
+
+/// Get the address of a device. Has to be called on the main thread.
+fn address(device: &IOBluetoothDevice) -> Option<Address> {
+    // SAFETY: We are on the main thread. The returned pointer is either null or valid
+    // as long as the device is.
+    let address = unsafe { device.getAddress().as_ref() }?;
+    Some(Address::new(address.data))
 }
 
 /// Get the device for an address. Has to be called on the main thread.

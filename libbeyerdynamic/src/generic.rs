@@ -3,16 +3,20 @@
 //! and conversions of values, battery levels, and events.
 //!
 //! IDs and names are the ones of this crate, e.g. [`SettingId::name`].
+//! Settings that only make sense together, e.g. whether Dolby Atmos is on and
+//! whether it tracks the head, are a single property, see [`Property`].
 
 use headphones_model as generic;
 use headphones_model::{
-    Access, ActionInfo, Change, Choice, ChoiceName, Description, EqBandInfo, EqualizerInfo, Features, FieldInfo, FormFactor,
-    Condition, GroupId, GroupInfo, Part, PropertyId, PropertyInfo, Record, Value, ValueKind, known,
+    Access, ActionInfo, Change, Choice, ChoiceName, Condition, Description, EqBandInfo, FieldInfo,
+    FormFactor, GroupId, GroupInfo, Info, Interruption, Part, Prominence, PropertyId, PropertyInfo, Record,
+    Requirement, Value, ValueKind, known,
 };
 
 use num_enum::FromPrimitive;
 
-use crate::controls::{Action, Gesture, MediaControl, PlayStatus, Side, Slot, VoicePrompts};
+use crate::controls::{Action, Gesture, MediaControl, PlayStatus, Side, Slot, TouchControls, VoicePrompts};
+use crate::service::Silence;
 use crate::settings::{AutoOff, Group, InvalidValue, Language, LedBrightness, SettingId, SettingValue, Values};
 use crate::types::{self, AncMode, EqPreset, Model};
 use crate::{eq, Error, Event, Service};
@@ -33,15 +37,15 @@ impl Service {
         let details = details(model);
 
         // Groups used, in the order of this crate.
-        let used: Vec<_> = properties.iter().map(|p| &p.group)
-            .chain(actions.iter().map(|a| &a.group))
-            .chain(details.iter().map(|f| &f.group))
+        let used: Vec<_> = properties.iter().map(|p| &p.info.group)
+            .chain(actions.iter().map(|a| &a.info.group))
+            .chain(details.iter().map(|f| &f.info.group))
             .flatten()
             .collect();
 
         let groups = Group::ALL.iter()
             .filter(|group| used.iter().any(|g| *g == group.name()))
-            .map(Group::info)
+            .map(|group| group.info(model))
             .collect();
 
         let form_factor = model.is_earbuds()
@@ -54,21 +58,6 @@ impl Service {
                 model => generic::Model::Known(model.to_string()),
             },
             form_factor,
-            features: Features {
-                battery: true,
-                equalizer: model.custom_eq_frequencies().map(|frequencies| EqualizerInfo {
-                    bands: frequencies.iter().copied().map(EqBandInfo::with_frequency).collect(),
-                    min: *eq::GAIN_RANGE.start(),
-                    max: *eq::GAIN_RANGE.end(),
-                    step: Some(eq::GAIN_STEP),
-                    preview: model.can_preview_custom_eq(),
-                    selected_by: Some((
-                        SettingId::EqPreset.id(),
-                        SettingValue::EqPreset(types::EqPreset::Custom).to_value(),
-                    )),
-                }),
-                changes: true,
-            },
             properties,
             actions,
             monitors: Vec::new(),
@@ -79,65 +68,55 @@ impl Service {
 
     /// Read a property.
     pub async fn read_property(&self, property: Property) -> Result<Value, Error> {
-        let value = match property {
-            Property::Setting(id) => self.get(id).await?.to_value(),
-            Property::Name => Value::Text(self.name().await?),
-            Property::TouchControl(slot) => {
-                let action = self.touch_controls().await?.get(slot).ok_or(Error::Unsupported)?;
-                Value::Choice(u8::from(action).into())
-            },
-            Property::VoicePrompt(ty) => Value::Bool(self.voice_prompts().await?.get(ty).ok_or(Error::Unsupported)?),
-            Property::PlayStatus => Value::Choice(u8::from(self.play_status().await?).into()),
-            Property::AdaptiveAncLevel => Value::Int(self.adaptive_anc_level().await?.into()),
-        };
-
-        Ok(value)
+        self.read_properties(&[property]).await.pop().unwrap_or(Err(Error::Unsupported))
     }
 
     /// Read several properties, in the given order. Properties stored
-    /// together, e.g. touch control slots, are read once.
+    /// together, e.g. touch control slots, are read once. If the device does
+    /// not respond any more, the remaining ones fail without asking for them.
     pub async fn read_properties(&self, properties: &[Property]) -> Vec<Result<Value, Error>> {
-        let settings: Vec<_> = properties.iter()
-            .filter_map(|p| match p {
-                Property::Setting(id) => Some(*id),
-                _ => None,
-            })
-            .collect();
+        let mut silence = Silence::default();
 
-        let mut settings = self.get_many(&settings).await.into_iter();
-        let mut touch_controls = None;
-        let mut voice_prompts = None;
+        let settings: Vec<_> = properties.iter().flat_map(Property::settings).copied().collect();
+        let mut settings = self.get_many_until(&settings, &mut silence).await.into_iter();
+
+        let mut touch_controls: Option<TouchControls> = None;
+        let mut voice_prompts: Option<VoicePrompts> = None;
 
         let mut values = Vec::with_capacity(properties.len());
 
         for property in properties {
             let value = match *property {
-                Property::Setting(_) => {
-                    settings.next().unwrap_or(Err(Error::Unsupported)).map(|value| value.to_value())
+                Property::Setting(_) | Property::AncLevel | Property::DolbyAtmos | Property::Sidetone => {
+                    let results = settings.by_ref().take(property.settings().len()).collect();
+                    property.combine_results(results)
                 },
                 Property::TouchControl(slot) => {
-                    if touch_controls.is_none() {
-                        touch_controls = self.touch_controls().await.ok();
-                    }
+                    let action = match &touch_controls {
+                        Some(controls) => Ok(controls.get(slot)),
+                        None => silence.read(self.reachable_touch_controls()).await
+                            .map(|read| touch_controls.insert(read).get(slot)),
+                    };
 
-                    match &touch_controls {
-                        Some(controls) => controls.get(slot)
-                            .map(|action| Value::Choice(u8::from(action).into()))
-                            .ok_or(Error::Unsupported),
-                        None => self.read_property(*property).await,
-                    }
+                    action.and_then(|action| action.ok_or(Error::Unavailable))
+                        .map(|action| Value::Choice(u8::from(action).into()))
                 },
                 Property::VoicePrompt(ty) => {
-                    if voice_prompts.is_none() {
-                        voice_prompts = self.voice_prompts().await.ok();
-                    }
+                    let on = match &voice_prompts {
+                        Some(prompts) => Ok(prompts.get(ty)),
+                        None => silence.read(self.voice_prompts()).await
+                            .map(|read| voice_prompts.insert(read).get(ty)),
+                    };
 
-                    match &voice_prompts {
-                        Some(prompts) => prompts.get(ty).map(Value::Bool).ok_or(Error::Unsupported),
-                        None => self.read_property(*property).await,
-                    }
+                    on.and_then(|on| on.ok_or(Error::Unsupported)).map(Value::Bool)
                 },
-                property => self.read_property(property).await,
+                Property::CustomEq => silence.read(self.custom_eq()).await
+                    .map(|bands| Value::Gains(bands.into_iter().map(|band| band.gain).collect())),
+                Property::Name => silence.read(self.name()).await.map(Value::Text),
+                Property::PlayStatus => silence.read(self.play_status()).await
+                    .map(|status| Value::Choice(u8::from(status).into())),
+                Property::AdaptiveAncLevel => silence.read(self.adaptive_anc_level()).await
+                    .map(|level| Value::Int(level.into())),
             };
 
             values.push(value);
@@ -154,6 +133,17 @@ impl Service {
                 let value = id.from_value(value).map_err(|_| Error::InvalidValue)?;
                 self.set(value).await
             },
+            (Property::AncLevel, Value::Choice(n)) => {
+                self.set_adaptive_anc_level(level_from(*n, ANC_LEVEL_ADAPTIVE)?).await
+            },
+            (Property::DolbyAtmos, Value::Choice(n)) => match *n {
+                DOLBY_OFF => self.set_dolby(false, false).await,
+                DOLBY_FIXED => self.set_dolby(true, false).await,
+                DOLBY_HEAD_TRACKING => self.set_dolby(true, true).await,
+                _ => Err(Error::InvalidValue),
+            },
+            (Property::Sidetone, Value::Choice(n)) => self.set_sidetone_level(level_from(*n, SIDETONE_OFF)?).await,
+            (Property::CustomEq, Value::Gains(gains)) => self.set_custom_eq(gains).await,
             (Property::Name, Value::Text(name)) => self.set_name(name).await,
             (Property::TouchControl(slot), Value::Choice(n)) => {
                 let action = Action::from_primitive(u8::try_from(*n).map_err(|_| Error::InvalidValue)?);
@@ -165,13 +155,24 @@ impl Service {
         }
     }
 
-    /// Run an action, see [`MediaControl::info`].
-    pub async fn run_action(&self, id: &generic::ActionId) -> Result<(), Error> {
-        let control: MediaControl = id.parse().map_err(|_| Error::Unsupported)?;
-        self.media_control(control).await
+    /// Apply a value without storing it, for properties with
+    /// [`Access::preview`].
+    pub async fn preview_property(&self, property: Property, value: &Value) -> Result<(), Error> {
+        match (property, value) {
+            (Property::CustomEq, Value::Gains(gains)) => self.preview_custom_eq(gains).await,
+            _ => Err(Error::Unsupported),
+        }
     }
 
-    /// Battery levels with the remaining times, if reported.
+    /// Run an action, see [`MediaControl::info`]. None of them have a result.
+    pub async fn run_action(&self, id: &generic::ActionId) -> Result<Record, Error> {
+        let control: MediaControl = id.parse().map_err(|_| Error::Unsupported)?;
+        self.media_control(control).await?;
+
+        Ok(Record::new())
+    }
+
+    /// Battery levels with the remaining times, if these can be read.
     pub async fn battery_levels(&self) -> Result<generic::Battery, Error> {
         let battery = self.battery().await?;
         let remaining = optional(self.remaining_time().await)?;
@@ -188,11 +189,13 @@ impl Service {
         let events = self.events().await?;
 
         // The remaining times are reported separately from the battery
-        // levels, so start with the current ones.
+        // levels, and whether a bud can be reached is only noticed when these
+        // change, so start with the current ones.
         let mut changes = Changes::new(model);
+        changes.battery = optional(self.battery().await)?;
         changes.remaining = optional(self.remaining_time().await)?;
 
-        Ok(futures::StreamExt::filter_map(events, move |event| std::future::ready(changes.convert(event))))
+        Ok(futures::StreamExt::flat_map(events, move |event| futures::stream::iter(changes.convert(event))))
     }
 
     /// Firmware versions, serial numbers, and color of the device, as far
@@ -203,7 +206,7 @@ impl Service {
 
         let mut details = Record::new();
 
-        if let Some(versions) = detail(self.firmware().await)? {
+        if let Some(versions) = optional(self.firmware().await)? {
             let versions = match versions {
                 F::Headset { version } => vec![(Part::Device, Some(version))],
                 F::Earbuds { left, right, case } => vec![(Part::Left, left), (Part::Right, right), (Part::Case, case)],
@@ -211,12 +214,12 @@ impl Service {
 
             for (part, version) in versions {
                 if let Some(version) = version {
-                    details.push(firmware(part), Value::Text(version.to_string()));
+                    details.set(firmware(part), Value::Text(version.to_string()));
                 }
             }
         }
 
-        if let Some(serials) = detail(self.serial_numbers().await)? {
+        if let Some(serials) = optional(self.serial_numbers().await)? {
             let serials = match serials {
                 S::Headset { serial } => vec![(Part::Device, Some(serial))],
                 S::Earbuds { left, right } => vec![(Part::Left, left), (Part::Right, right)],
@@ -224,13 +227,13 @@ impl Service {
 
             for (part, serial) in serials {
                 if let Some(serial) = serial {
-                    details.push(serial_number(part), Value::Text(serial));
+                    details.set(serial_number(part), Value::Text(serial));
                 }
             }
         }
 
-        if let Some(color) = detail(self.color().await)? {
-            details.push(COLOR, Value::Text(color.color.to_string()));
+        if let Some(color) = optional(self.color().await)? {
+            details.set(COLOR, Value::Text(color.color.to_string()));
         }
 
         Ok(details)
@@ -257,16 +260,34 @@ pub fn details(model: Model) -> Vec<FieldInfo> {
     fields
 }
 
-/// Property of a device in the generic model: a setting, or one of the
-/// values with commands of their own.
+/// Property of a device in the generic model: a setting, several settings
+/// that only make sense together, or one of the values with commands of their
+/// own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Property {
     Setting(SettingId),
 
+    /// Strength of the noise cancelling, on models with adaptive ANC: a level
+    /// or adaptive. Combines [`SettingId::AncLevel`] and
+    /// [`SettingId::AdaptiveAnc`].
+    AncLevel,
+
+    /// Dolby Atmos: off, or with or without head tracking. Combines
+    /// [`SettingId::DolbyAtmos`] and [`SettingId::HeadTracking`].
+    DolbyAtmos,
+
+    /// Sidetone, on models with several levels: off or a level. Combines
+    /// [`SettingId::Sidetone`] and [`SettingId::SidetoneLevel`].
+    Sidetone,
+
+    /// Gains of the custom EQ, see [`Service::custom_eq`].
+    CustomEq,
+
     /// Name of the device, see [`Service::name`].
     Name,
 
-    /// Action of a touch control slot, see [`Service::touch_controls`].
+    /// Action of a touch control slot, see
+    /// [`Service::reachable_touch_controls`].
     TouchControl(Slot),
 
     /// Whether a voice prompt type is enabled, see [`VoicePrompts`].
@@ -279,31 +300,114 @@ pub enum Property {
     AdaptiveAncLevel,
 }
 
+/// Choice of [`Property::AncLevel`] for adaptive ANC. Levels are numbered by
+/// themselves.
+const ANC_LEVEL_ADAPTIVE: u32 = 0x100;
+
+/// Choice of [`Property::Sidetone`] for no sidetone. Levels are numbered by
+/// themselves, and start at one.
+const SIDETONE_OFF: u32 = 0;
+
+/// Choices of [`Property::DolbyAtmos`].
+const DOLBY_OFF: u32 = 0;
+const DOLBY_FIXED: u32 = 1;
+const DOLBY_HEAD_TRACKING: u32 = 2;
+
 /// Longest name the app allows, in bytes. The devices accept one more.
 pub const NAME_MAX_BYTES: usize = 30;
 
 impl Property {
-    /// Properties of the given model, with the given supported settings.
+    /// Properties of the given model, with the given supported settings, in
+    /// the order to show them.
     pub fn supported(model: Model, settings: &[SettingId]) -> Vec<Property> {
-        let mut properties: Vec<_> = settings.iter().copied().map(Property::Setting).collect();
+        let mut properties: Vec<_> = Slot::offered(model).into_iter().map(Property::TouchControl).collect();
 
-        properties.push(Property::Name);
-        properties.extend(Slot::offered(model).into_iter().map(Property::TouchControl));
-        properties.extend(VoicePrompts::offered(model).iter().copied().map(Property::VoicePrompt));
-        properties.push(Property::PlayStatus);
+        properties.extend(settings.iter().filter_map(|id| Property::for_setting(*id, model)));
 
-        if model == Model::Amiron300 {
+        if model.has_custom_eq() {
+            properties.push(Property::CustomEq);
+        }
+        if reports_adaptive_level(model) {
             properties.push(Property::AdaptiveAncLevel);
         }
 
+        properties.extend(VoicePrompts::offered(model).iter().copied().map(Property::VoicePrompt));
+        properties.extend([Property::PlayStatus, Property::Name]);
         properties
+    }
+
+    /// The property for a setting on the given model. `None` if it is part of
+    /// the property for another one.
+    fn for_setting(id: SettingId, model: Model) -> Option<Property> {
+        let has = |id| SettingId::supported(model).contains(&id);
+
+        match id {
+            SettingId::AncLevel if has(SettingId::AdaptiveAnc) => Some(Property::AncLevel),
+            SettingId::DolbyAtmos if has(SettingId::HeadTracking) => Some(Property::DolbyAtmos),
+            SettingId::Sidetone if has(SettingId::SidetoneLevel) => Some(Property::Sidetone),
+            SettingId::AdaptiveAnc | SettingId::HeadTracking | SettingId::SidetoneLevel => None,
+            id => Some(Property::Setting(id)),
+        }
+    }
+
+    /// The settings this consists of. None if it is not based on settings.
+    fn settings(&self) -> &[SettingId] {
+        match self {
+            Self::Setting(id) => std::slice::from_ref(id),
+            Self::AncLevel => &[SettingId::AdaptiveAnc, SettingId::AncLevel],
+            Self::DolbyAtmos => &[SettingId::DolbyAtmos, SettingId::HeadTracking],
+            Self::Sidetone => &[SettingId::Sidetone, SettingId::SidetoneLevel],
+            _ => &[],
+        }
+    }
+
+    /// The value given the values of the settings this consists of, in any
+    /// order. `None` if a value that matters is missing.
+    fn combine(&self, values: &[SettingValue]) -> Option<Value> {
+        use SettingValue as V;
+
+        let is_on = |id: SettingId| values.iter().find(|v| v.id() == id).map(|v| v.to_value() == Value::Bool(true));
+
+        let value = match self {
+            Self::Setting(id) => return values.iter().find(|v| v.id() == *id).map(SettingValue::to_value),
+            Self::AncLevel => match is_on(SettingId::AdaptiveAnc)? {
+                true => ANC_LEVEL_ADAPTIVE,
+                false => values.iter().find_map(|v| if let V::AncLevel(l) = v { Some((*l).into()) } else { None })?,
+            },
+            Self::DolbyAtmos => match is_on(SettingId::DolbyAtmos)? {
+                true if is_on(SettingId::HeadTracking)? => DOLBY_HEAD_TRACKING,
+                true => DOLBY_FIXED,
+                false => DOLBY_OFF,
+            },
+            Self::Sidetone => match is_on(SettingId::Sidetone)? {
+                true => values.iter().find_map(|v| if let V::SidetoneLevel(l) = v { Some((*l).into()) } else { None })?,
+                false => SIDETONE_OFF,
+            },
+            _ => return None,
+        };
+
+        Some(Value::Choice(value))
+    }
+
+    /// The value given the results of reading the settings this consists of.
+    /// Fails if a value that matters could not be read.
+    fn combine_results(&self, results: Vec<Result<SettingValue, Error>>) -> Result<Value, Error> {
+        let mut values = Vec::new();
+        let mut error = None;
+
+        for result in results {
+            match result {
+                Ok(value) => values.push(value),
+                Err(err) => error = error.or(Some(err)),
+            }
+        }
+
+        self.combine(&values).ok_or_else(|| error.unwrap_or(Error::Unsupported))
     }
 
     /// The property with the given ID on the given model.
     pub fn from_id(id: &str, model: Model) -> Option<Property> {
-        if let Ok(setting) = id.parse() {
-            return Some(Property::Setting(setting));
-        }
+        let settings = SettingId::ALL.into_iter().filter_map(|setting| Property::for_setting(setting, model));
 
         let slots = Side::ALL.into_iter()
             .flat_map(|side| Gesture::ALL.into_iter().map(move |gesture| Slot::new(side, gesture)))
@@ -311,7 +415,8 @@ impl Property {
 
         let prompts = (0..0x40).map(Property::VoicePrompt);
 
-        [Property::Name, Property::PlayStatus, Property::AdaptiveAncLevel].into_iter()
+        [Property::CustomEq, Property::Name, Property::PlayStatus, Property::AdaptiveAncLevel].into_iter()
+            .chain(settings)
             .chain(slots)
             .chain(prompts)
             .find(|property| property.id(model) == id)
@@ -322,6 +427,10 @@ impl Property {
     pub fn id(&self, model: Model) -> PropertyId {
         let id = match self {
             Self::Setting(id) => return id.id(),
+            Self::AncLevel => return SettingId::AncLevel.id(),
+            Self::DolbyAtmos => return SettingId::DolbyAtmos.id(),
+            Self::Sidetone => return SettingId::Sidetone.id(),
+            Self::CustomEq => return known::property::CUSTOM_EQ,
             Self::Name => return known::property::NAME,
             Self::PlayStatus => return PropertyId::from_static("play-status"),
             Self::AdaptiveAncLevel => return PropertyId::from_static("adaptive-anc-level"),
@@ -337,89 +446,197 @@ impl Property {
 
     /// Description of this property on the given model.
     pub fn info(&self, model: Model) -> PropertyInfo {
-        let info = |label: String, description: &str, group: Option<Group>, kind, access| PropertyInfo {
-            id: self.id(model),
-            label,
-            description: Some(description.into()),
-            group: group.map(|g| g.id()),
-            kind,
-            access,
-            disconnects: false,
-            advanced: false,
-            writable_when: None,
+        let property = |info, kind, access| PropertyInfo::new(self.id(model), info, kind, access);
+
+        let info = |label: &str, description: &str, group: Group| {
+            Info::new(label).description(description).group(group.id())
         };
 
         match self {
             Self::Setting(id) => id.info(model),
+            Self::AncLevel => {
+                let auto = Choice {
+                    description: Some("Adjust the level to the surroundings.".into()),
+                    ..named_choice(ANC_LEVEL_ADAPTIVE, "auto", "Auto")
+                };
+
+                PropertyInfo {
+                    kind: ValueKind::Choice(std::iter::once(auto).chain(levels(SettingId::AncLevel, model)).collect()),
+                    affects: reports_adaptive_level(model)
+                        .then(|| Property::AdaptiveAncLevel.id(model))
+                        .into_iter()
+                        .collect(),
+                    ..SettingId::AncLevel.info(model)
+                }
+            },
+            Self::DolbyAtmos => {
+                let fixed = Choice {
+                    description: Some("The sound moves along with your head.".into()),
+                    ..named_choice(DOLBY_FIXED, "fixed", "Fixed")
+                };
+
+                let head_tracking = Choice {
+                    description: Some("The sound stays in place when you turn your head.".into()),
+                    ..named_choice(DOLBY_HEAD_TRACKING, "head-tracking", "Head tracking")
+                };
+
+                PropertyInfo {
+                    kind: ValueKind::Choice(vec![named_choice(DOLBY_OFF, "off", "Off"), fixed, head_tracking]),
+                    ..SettingId::DolbyAtmos.info(model)
+                }
+            },
+            Self::Sidetone => {
+                let off = named_choice(SIDETONE_OFF, "off", "Off");
+
+                PropertyInfo {
+                    kind: ValueKind::Choice(
+                        std::iter::once(off).chain(levels(SettingId::SidetoneLevel, model)).collect(),
+                    ),
+                    ..SettingId::Sidetone.info(model)
+                }
+            },
+            Self::CustomEq => PropertyInfo {
+                affects: vec![SettingId::EqPreset.id()],
+                // Each bud stores the curve.
+                writable_when: (model == Model::Amiron300).then(both_buds),
+                previewable_when: model.can_preview_custom_eq().then(|| Requirement {
+                    condition: while_set(SettingValue::EqPreset(EqPreset::Custom)),
+                    reason: "The custom EQ is not selected.".into(),
+                }),
+                ..property(
+                    info("Custom EQ", "Gains of the custom EQ. Changing them selects it.", Group::Equalizer)
+                        .prominence(Prominence::Main),
+                    ValueKind::Gains {
+                        bands: model.custom_eq_frequencies().unwrap_or_default().iter()
+                            .copied()
+                            .map(EqBandInfo::with_frequency)
+                            .collect(),
+                        min: *eq::GAIN_RANGE.start(),
+                        max: *eq::GAIN_RANGE.end(),
+                        step: Some(eq::GAIN_STEP),
+                    },
+                    Access::SETTING.preview(model.can_preview_custom_eq()),
+                )
+            },
             Self::Name => PropertyInfo {
-                disconnects: model == Model::Amiron300,
-                ..info(
-                    "Name".into(),
-                    "Name of the device, as shown when connecting to it.",
-                    Some(Group::Device),
-                    ValueKind::Text { min_bytes: 1, max_bytes: Some(NAME_MAX_BYTES) },
+                // Refused if one of the buds cannot be reached, see
+                // `Service::set_name`.
+                writable_when: (model == Model::Amiron300).then(both_buds),
+                interruption: (model == Model::Amiron300).then_some(Interruption::Reconnect),
+                ..property(
+                    info("Name", "Name of the device, as shown when connecting to it.", Group::Device),
+                    ValueKind::Text { min_bytes: 1, max_bytes: Some(NAME_MAX_BYTES as u32) },
                     Access::SETTING,
                 )
             },
             Self::TouchControl(slot) => {
                 let actions = slot.gesture.offered_actions(model).iter()
-                    .map(|action| Choice {
-                        number: u8::from(*action).into(),
-                        name: ChoiceName::from_static(action.as_str()),
-                        label: action.label().into(),
-                        description: None,
-                        read_only: false,
-                    })
+                    .map(|action| named_choice(u8::from(*action).into(), action.as_str(), action.label()))
                     .collect();
 
-                info(
-                    format!("{}: {}", slot.side.label(), slot.gesture.label()),
-                    "Action for this gesture on this side.",
-                    Some(Group::Controls),
-                    ValueKind::Choice(actions),
+                let info = info(slot.gesture.label(), "Action for this gesture on this side.", Group::TouchControls);
+
+                let info = match slot.side {
+                    Side::Left => info.part(Part::Left),
+                    Side::Right => info.part(Part::Right),
+                    Side::Unknown(_) => info,
+                };
+
+                PropertyInfo {
+                    // The actions of both buds are written at once.
+                    writable_when: (model == Model::Amiron300).then(both_buds),
+                    ..property(info, ValueKind::Choice(actions), Access::SETTING)
+                }
+            },
+            Self::VoicePrompt(ty) => {
+                let label = VoicePrompts::label(model, *ty).map(Into::into).unwrap_or_else(|| format!("Type {ty}"));
+
+                let info = Info {
+                    heading: VoicePrompts::heading(model, *ty).map(Into::into),
+                    ..info(&label, "Whether this voice prompt is played.", Group::VoicePrompts)
+                };
+
+                property(
+                    info.prominence(Prominence::Detail)
+                        .relevant_when(while_set(SettingValue::VoicePrompts(true))),
+                    ValueKind::Switch,
                     Access::SETTING,
                 )
             },
-            Self::VoicePrompt(ty) => info(
-                VoicePrompts::label(model, *ty).map(Into::into).unwrap_or_else(|| format!("Type {ty}")),
-                "Whether this voice prompt is played.",
-                Some(Group::VoicePrompts),
-                ValueKind::Switch,
-                Access::SETTING,
-            ),
             Self::PlayStatus => {
                 let states = PlayStatus::ALL.iter()
-                    .map(|status| Choice {
-                        number: u8::from(*status).into(),
-                        name: ChoiceName::from_static(status.as_str()),
-                        label: status.label().into(),
-                        description: None,
-                        read_only: false,
-                    })
+                    .map(|status| named_choice(u8::from(*status).into(), status.as_str(), status.label()))
                     .collect();
 
                 // Only the AMIRON 300 reports the right state when reading.
-                let access = match model {
-                    Model::Amiron300 => Access::STATE.notify(true),
-                    _ => Access { read: false, write: false, notify: true },
-                };
+                let access = Access::STATE.notify(true);
+                let access = Access { read: model == Model::Amiron300, ..access };
 
-                info(
-                    "Playback".into(),
-                    "Whether the connected source is playing, if it reports this.",
-                    None,
+                property(
+                    info(
+                        "Playback",
+                        "Whether the connected source is playing, if it reports this.",
+                        Group::Playback,
+                    ).prominence(Prominence::Detail),
                     ValueKind::Choice(states),
                     access,
                 )
             },
-            Self::AdaptiveAncLevel => info(
-                "Adaptive noise cancelling level".into(),
-                "Current level of adaptive noise cancelling, zero when not in noise cancelling mode.",
-                Some(Group::NoiseControl),
+            Self::AdaptiveAncLevel => property(
+                info(
+                    "Adaptive noise cancelling level",
+                    "Current level of adaptive noise cancelling, zero when not in noise cancelling mode.",
+                    Group::NoiseControl,
+                ).prominence(Prominence::Main).relevant_when(Condition::All(vec![
+                    while_set(SettingValue::AncMode(AncMode::Anc)),
+                    Condition::is(Property::AncLevel.id(model), Value::Choice(ANC_LEVEL_ADAPTIVE)),
+                ])),
                 ValueKind::Int { min: Some(0), max: None, unit: None },
                 Access::STATE.notify(true),
             ),
         }
+    }
+}
+
+/// Whether the model is known to have [`Property::AdaptiveAncLevel`].
+fn reports_adaptive_level(model: Model) -> bool {
+    model == Model::Amiron300
+}
+
+/// Condition that a setting has the given value.
+fn while_set(value: SettingValue) -> Condition {
+    Condition::is(value.id().id(), value.to_value())
+}
+
+/// Choice with a name and label fixed in this crate.
+fn named_choice(number: u32, name: &'static str, label: &str) -> Choice {
+    Choice { number, name: ChoiceName::from_static(name), label: label.into(), description: None, read_only: false }
+}
+
+/// The levels of a setting on the given model as choices, for combining them
+/// with others.
+fn levels(id: SettingId, model: Model) -> impl Iterator<Item = Choice> {
+    let range = match id.values(model) {
+        Values::Range(range) => Some(range),
+        _ => None,
+    };
+
+    range.into_iter().flatten().map(|level| Choice {
+        number: level.into(),
+        name: ChoiceName::new(level.to_string()).expect("numbers are valid names"),
+        label: level.to_string(),
+        description: None,
+        read_only: false,
+    })
+}
+
+/// The level of a choice, see [`levels`], or `None` for the other one that it
+/// is combined with.
+fn level_from(number: u32, other: u32) -> Result<Option<u8>, Error> {
+    if number == other {
+        Ok(None)
+    } else {
+        u8::try_from(number).map(Some).map_err(|_| Error::InvalidValue)
     }
 }
 
@@ -433,42 +650,41 @@ impl MediaControl {
     pub fn info(&self) -> ActionInfo {
         ActionInfo {
             id: self.id(),
-            label: self.label().into(),
-            description: Some(self.description().into()),
-            group: Some(Group::Controls.id()),
+            info: Info::new(self.label())
+                .description(self.description())
+                .group(Group::Playback.id())
+                .prominence(Prominence::Detail),
             params: Vec::new(),
             result: Vec::new(),
-            long_running: false,
+            duration: None,
             recovery: None,
-            advanced: false,
         }
     }
 }
 
+
+/// Requirement for settings that can only be changed on both buds at once.
+fn both_buds() -> Requirement {
+    Requirement { condition: Condition::both_buds(), reason: "Needs both earbuds.".into() }
+}
 
 /// Name of an ANC mode within a sentence, e.g. "noise cancelling".
 fn mode_label(mode: AncMode) -> String {
     SettingValue::AncMode(mode).label().to_lowercase()
 }
 
-/// A detail, unless the device does not provide it or sent something that
-/// cannot be decoded, which should not prevent showing the others.
-fn detail<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
-    match result {
-        Err(err @ Error::InvalidPayload { .. }) => {
-            tracing::warn!("skipping detail: {err}");
-            Ok(None)
-        },
-        result => optional(result),
-    }
-}
-
-/// Treat information the device does not provide as missing.
+/// Treat information that the device does not provide, or that cannot be read,
+/// as missing, which should not prevent showing the rest. Only fails if the
+/// connection has been lost.
 fn optional<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(Error::Unsupported) => Ok(None),
-        Err(err) => Err(err),
+        Err(err) if err.is_connection_lost() => Err(err),
+        Err(err) => {
+            tracing::warn!("skipping optional information: {err}");
+            Ok(None)
+        },
     }
 }
 
@@ -489,19 +705,18 @@ impl From<Error> for generic::Error {
         let class = match &err {
             Error::Unsupported => return Self::Unsupported,
             Error::InvalidValue => return Self::InvalidValue,
-            Error::Peq(airoha::peq::Error::NoPartner) => return Self::Unavailable,
-            Error::Gaia(gaia::Error::Disconnected | gaia::Error::Aborted | gaia::Error::Io(_)) => Class::Lost,
-            Error::Gaia(gaia::Error::Timeout) => Class::NoResponse,
-            Error::Gaia(gaia::Error::Rejected(_)) | Error::NotApplied { .. } | Error::RequiresMode { .. } => {
-                Class::Rejected
-            },
+            Error::Unavailable => return Self::Unavailable,
+            err if err.is_connection_lost() => Class::Lost,
+            err if err.is_timeout() => Class::NoResponse,
+            Error::Gaia(gaia::Error::Rejected(_))
+            | Error::NotApplied { .. }
+            | Error::RequiresMode { .. }
+            | Error::Peq(airoha::peq::Error::NoPartner) => Class::Rejected,
             Error::Race(race) | Error::Peq(airoha::peq::Error::Race(race)) => match race {
-                R::Disconnected => Class::Lost,
-                R::Timeout => Class::NoResponse,
                 R::Status { .. } => Class::Rejected,
-                R::InvalidResponse { .. } | R::InvalidRequest => Class::Other,
+                _ => Class::Other,
             },
-            Error::InvalidPayload { .. } | Error::Peq(_) => Class::Other,
+            Error::Gaia(_) | Error::InvalidPayload { .. } | Error::Peq(_) => Class::Other,
         };
 
         match class {
@@ -519,11 +734,13 @@ impl Group {
     pub fn id(&self) -> GroupId {
         match self {
             Self::NoiseControl => known::group::NOISE_CONTROL,
+            Self::Equalizer => known::group::EQUALIZER,
             Self::Sound => known::group::SOUND,
-            Self::Controls => known::group::CONTROLS,
+            Self::TouchControls => known::group::TOUCH_CONTROLS,
+            Self::Wearing => known::group::WEARING,
             Self::Calls => known::group::CALLS,
             Self::VoicePrompts => known::group::VOICE_PROMPTS,
-            Self::Connection => known::group::CONNECTION,
+            Self::Playback => known::group::PLAYBACK,
             Self::Device => known::group::DEVICE,
             Self::Firmware => known::group::FIRMWARE,
             Self::SerialNumbers => known::group::SERIAL_NUMBERS,
@@ -531,8 +748,9 @@ impl Group {
         }
     }
 
-    pub fn info(&self) -> GroupInfo {
-        GroupInfo { id: self.id(), label: self.label().into(), description: None }
+    /// Description of this group on the given model.
+    pub fn info(&self, model: Model) -> GroupInfo {
+        GroupInfo { id: self.id(), label: self.label(model).into(), description: None }
     }
 }
 
@@ -543,27 +761,64 @@ impl SettingId {
         match self {
             Self::AncMode => known::property::ANC_MODE,
             Self::LowLatency => known::property::LOW_LATENCY,
+            Self::EqPreset => known::property::EQ_PRESET,
             id => PropertyId::from_static(id.name()),
         }
     }
 
     /// Description of this setting on the given model.
     pub fn info(&self, model: Model) -> PropertyInfo {
+        let access = Access::SETTING.notify(self.notifies(model));
+
+        let info = Info {
+            prominence: self.prominence(),
+            relevant_when: self.relevant_when(),
+            ..Info::new(self.label()).description(self.description()).group(self.group(model).id())
+        };
+
         PropertyInfo {
-            id: self.id(),
-            label: self.label().into(),
-            description: Some(self.description().into()),
-            group: Some(self.group().id()),
-            kind: self.kind(model),
-            access: Access::SETTING.notify(self.notifies(model)),
-            disconnects: self.disconnects(model),
-            advanced: false,
-            writable_when: self.required_mode(model).map(|mode| Condition {
-                property: SettingId::AncMode.id(),
-                values: vec![SettingValue::AncMode(mode).to_value()],
-                reason: format!("Only applied in {} mode.", mode_label(mode)),
+            interruption: self.disconnects(model).then_some(match self {
+                Self::VoicePromptLanguage => Interruption::Restart,
+                _ => Interruption::Reconnect,
             }),
+            writable_when: match (self, model) {
+                // The device does not switch while a bud cannot be reached.
+                (Self::AncMode, Model::Amiron300) => Some(both_buds()),
+                // Otherwise, a bud that cannot be reached keeps the previous
+                // one, also once it is back.
+                (Self::EqPreset, Model::Amiron300) => Some(both_buds()),
+                _ => self.required_mode(model).map(|mode| Requirement {
+                    condition: while_set(SettingValue::AncMode(mode)),
+                    reason: format!("Only applied in {} mode.", mode_label(mode)),
+                }),
+            },
+            ..PropertyInfo::new(self.id(), info, self.kind(model), access)
         }
+    }
+
+    /// How prominently to show this setting.
+    fn prominence(&self) -> Prominence {
+        match self {
+            Self::AncMode
+            | Self::AncLevel
+            | Self::AdaptiveAnc
+            | Self::TransparencyLevel
+            | Self::WindNoiseReduction
+            | Self::EqPreset => Prominence::Main,
+            _ => Prominence::Normal,
+        }
+    }
+
+    /// Condition under which this setting is of any use.
+    fn relevant_when(&self) -> Option<Condition> {
+        let value = match self {
+            Self::AncLevel | Self::AdaptiveAnc | Self::WindNoiseReduction => SettingValue::AncMode(AncMode::Anc),
+            Self::TransparencyLevel => SettingValue::AncMode(AncMode::Transparency),
+            Self::VoicePromptLanguage => SettingValue::VoicePrompts(true),
+            _ => return None,
+        };
+
+        Some(while_set(value))
     }
 
     /// Type of the values of this setting and the values offered on the
@@ -666,7 +921,8 @@ fn choice(value: &SettingValue) -> Option<Choice> {
 }
 
 
-/// Battery levels with the remaining times, if known.
+/// Battery levels with the remaining times, if known. The AMIRON 300 may
+/// report a time for a bud that cannot be reached, which is left out.
 pub fn battery_levels(battery: types::Battery, remaining: Option<types::RemainingTime>) -> generic::Battery {
     use types::{Battery as B, RemainingTime as R};
 
@@ -688,8 +944,8 @@ pub fn battery_levels(battery: types::Battery, remaining: Option<types::Remainin
             };
 
             vec![
-                level(Part::Left, left, left_time),
-                level(Part::Right, right, right_time),
+                level(Part::Left, left, left.and(left_time)),
+                level(Part::Right, right, right.and(right_time)),
                 level(Part::Case, case, None),
             ]
         },
@@ -714,8 +970,23 @@ impl Changes {
         Self { model, battery: None, remaining: None }
     }
 
-    /// The change for an event, if any.
-    pub fn convert(&mut self, event: Event) -> Option<Change> {
+    /// The changes for an event, if any.
+    ///
+    /// Some values cannot be read, or are different, while a bud cannot be
+    /// reached. The device does not report them, so everything has to be read
+    /// again when that changes.
+    pub fn convert(&mut self, event: Event) -> Vec<Change> {
+        let reachable = |battery: types::Battery| Side::ALL.map(|side| battery.is_reachable(side));
+
+        let before = self.battery.map(reachable);
+        let change = self.change(event);
+        let after = self.battery.map(reachable);
+
+        let missed = (before.is_some() && before != after).then_some(Change::Missed);
+        change.into_iter().chain(missed).collect()
+    }
+
+    fn change(&mut self, event: Event) -> Option<Change> {
         let change = match event {
             Event::Battery(battery) => {
                 self.battery = Some(battery);
@@ -725,7 +996,7 @@ impl Changes {
                 self.remaining = Some(remaining);
                 Change::Battery(battery_levels(self.battery?, self.remaining))
             },
-            Event::Setting(value) => Change::Property { id: value.id().id(), value: Some(value.to_value()) },
+            Event::Setting(value) => return self.setting(value),
             Event::AdaptiveAncLevel(level) => Change::Property {
                 id: Property::AdaptiveAncLevel.id(self.model),
                 value: Some(Value::Int(level.into())),
@@ -738,6 +1009,17 @@ impl Changes {
         };
 
         Some(change)
+    }
+
+    /// The change of the property that a setting belongs to. If the property
+    /// consists of several settings and this one alone does not tell its
+    /// value, that is not known any more.
+    fn setting(&self, value: SettingValue) -> Option<Change> {
+        let property = SettingId::ALL.into_iter()
+            .filter_map(|id| Property::for_setting(id, self.model))
+            .find(|property| property.settings().contains(&value.id()))?;
+
+        Some(Change::Property { id: property.id(self.model), value: property.combine(&[value]) })
     }
 }
 
@@ -786,9 +1068,20 @@ mod test {
         assert_eq!(details(Model::Aventho300).len(), 3);
         assert_eq!(details(Model::Amiron300).len(), 6);
 
-        // The custom EQ is selected by an offered value of the EQ preset.
-        let (id, value) = (SettingId::EqPreset.id(), SettingValue::EqPreset(types::EqPreset::Custom).to_value());
-        assert!(SettingId::EqPreset.info(Model::Amiron300).kind.contains(&value), "{id}");
+        // The custom EQ can be selected.
+        let custom = SettingId::EqPreset.info(Model::Amiron300).kind.choice_named(&known::choice::CUSTOM).unwrap().number;
+        assert_eq!(Value::Choice(custom), SettingValue::EqPreset(EqPreset::Custom).to_value());
+
+        // The noise control mode can be used without knowing the vendor.
+        for model in MODELS {
+            use known::choice::{ANC, OFF, TRANSPARENCY};
+
+            let kind = SettingId::AncMode.info(model).kind;
+            for (name, mode) in [(OFF, AncMode::Off), (ANC, AncMode::Anc), (TRANSPARENCY, AncMode::Transparency)] {
+                let number = kind.choice_named(&name).unwrap().number;
+                assert_eq!(Value::Choice(number), SettingValue::AncMode(mode).to_value());
+            }
+        }
     }
 
     #[test]
@@ -818,25 +1111,58 @@ mod test {
         assert!(ids.contains(&PropertyId::from_static("voice-prompt-anc-on")));
         assert!(ids.contains(&known::property::NAME));
 
+        // Changing touch controls of one bud also writes those of the other.
+        let touch = Property::from_id("touch-left-double-tap", Model::Amiron300).unwrap().info(Model::Amiron300);
+        assert_eq!(touch.writable_when.unwrap().condition, Condition::both_buds());
+
+        // The EQ preset is only applied to the buds that can be reached, and
+        // the ANC mode not at all if one of them cannot.
+        for id in [SettingId::EqPreset, SettingId::AncMode] {
+            assert_eq!(id.info(Model::Amiron300).writable_when.unwrap().condition, Condition::both_buds());
+            assert!(id.info(Model::Aventho300).writable_when.is_none());
+        }
+
+        // The many voice prompts are split up, keeping related ones together.
+        let mut headings: Vec<_> = amiron.iter()
+            .filter(|p| matches!(p, Property::VoicePrompt(_)))
+            .map(|p| p.info(Model::Amiron300).info.heading.expect("no heading"))
+            .collect();
+        headings.dedup();
+        assert_eq!(headings, ["Power", "Noise control", "Connection", "Volume", "Touches"]);
+
         // The name is limited to what the app allows, and restarts the AMIRON 300.
         let name = Property::Name.info(Model::Amiron300);
-        assert!(name.disconnects);
+        assert_eq!(name.interruption, Some(Interruption::Reconnect));
+        assert_eq!(name.writable_when.unwrap().condition, Condition::both_buds());
+        assert_eq!(Property::Name.info(Model::Aventho300).writable_when, None);
         assert!(!name.kind.contains(&Value::Text("x".repeat(31))));
 
-        // The levels of the AMIRON 300 can only be changed in their mode, and
-        // the mode they depend on is offered.
-        let level = SettingId::AncLevel.info(Model::Amiron300);
-        let condition = level.writable_when.as_ref().unwrap();
-        assert_eq!(condition.property, PropertyId::from_static("anc-mode"));
-        assert_eq!(condition.reason, "Only applied in noise cancelling mode.");
-        let mode = SettingId::AncMode.info(Model::Amiron300);
-        assert!(condition.values.iter().all(|v| mode.kind.accepts(v)));
-        assert_eq!(level.blocked_by(|_| Some(SettingValue::AncMode(AncMode::Anc).to_value())), None);
-        assert!(level.blocked_by(|_| Some(SettingValue::AncMode(AncMode::Off).to_value())).is_some());
+        // The levels of the AMIRON 300 can only be changed in their mode.
+        let mode = |mode| move |id: &PropertyId| (*id == known::property::ANC_MODE).then(|| SettingValue::AncMode(mode).to_value());
+
+        let level = Property::AncLevel.info(Model::Amiron300);
+        assert_eq!(level.blocked_by(&mode(AncMode::Anc), None), None);
+        assert_eq!(level.blocked_by(&mode(AncMode::Off), None), Some("Only applied in noise cancelling mode."));
+        assert!(level.info.is_relevant(&mode(AncMode::Anc), None) && !level.info.is_relevant(&mode(AncMode::Off), None));
 
         let transparency = SettingId::TransparencyLevel.info(Model::Amiron300);
-        assert_eq!(transparency.writable_when.unwrap().reason, "Only applied in transparency mode.");
-        assert_eq!(SettingId::AncLevel.info(Model::Aventho300).writable_when, None);
+        assert_eq!(transparency.blocked_by(&mode(AncMode::Anc), None), Some("Only applied in transparency mode."));
+
+        // Its custom EQ is stored on both buds.
+        let battery = |left| {
+            let battery = types::Battery::Earbuds { left, right: Some(100), case: Some(70) };
+            battery_levels(battery, None)
+        };
+        let eq = Property::CustomEq.info(Model::Amiron300);
+        assert_eq!(eq.blocked_by(&|_| None, Some(&battery(None))), Some("Needs both earbuds."));
+        assert_eq!(eq.blocked_by(&|_| None, Some(&battery(Some(80)))), None);
+        assert_eq!(Property::CustomEq.info(Model::Aventho300).writable_when, None);
+
+        // The levels of the AVENTHO 300 can always be changed, but only matter in
+        // their mode.
+        let level = SettingId::AncLevel.info(Model::Aventho300);
+        assert_eq!(level.writable_when, None);
+        assert!(!level.info.is_relevant(&mode(AncMode::Off), None));
 
         // The AVENTHO 300 only reports the play status.
         let play_status = Property::PlayStatus.info(Model::Aventho300);
@@ -844,6 +1170,163 @@ mod test {
 
         assert_eq!(Property::from_id("touch-left-four-taps", Model::Amiron300), Some(Property::TouchControl(Slot::new(Side::Left, Gesture::FourTaps))));
         assert_eq!(Property::from_id("touch-up-single-tap", Model::Amiron300), None);
+    }
+
+    /// Conditions and side effects refer to properties of the same model, and
+    /// to values these offer.
+    #[test]
+    fn test_references() {
+        fn check(condition: &Condition, properties: &[PropertyInfo]) {
+            match condition {
+                Condition::Is { property, values } => {
+                    let property = properties.iter().find(|p| p.id == *property).unwrap();
+                    assert!(values.iter().all(|v| property.kind.contains(v)), "{}", property.id);
+                },
+                Condition::Available(_) => {},
+                Condition::All(conditions) | Condition::Any(conditions) => {
+                    conditions.iter().for_each(|c| check(c, properties));
+                },
+            }
+        }
+
+        for model in MODELS {
+            let properties: Vec<_> = Property::supported(model, SettingId::supported(model)).iter()
+                .map(|p| p.info(model))
+                .collect();
+
+            for property in &properties {
+                let conditions = property.info.relevant_when.iter()
+                    .chain(property.writable_when.iter().map(|r| &r.condition));
+
+                conditions.for_each(|c| check(c, &properties));
+                assert!(property.affects.iter().all(|id| properties.iter().any(|p| p.id == *id)), "{}", property.id);
+            }
+        }
+    }
+
+    /// What frontends show, by prominence and group.
+    #[test]
+    fn test_layout() {
+        fn layout(model: Model, prominence: Prominence) -> Vec<(&'static str, Vec<String>)> {
+            let properties = Property::supported(model, SettingId::supported(model));
+            let properties: Vec<_> = properties.iter().map(|p| p.info(model)).collect();
+
+            // Everything has a group.
+            assert!(properties.iter().all(|p| p.info.group.is_some()));
+
+            Group::ALL.iter()
+                .map(|group| {
+                    let labels = properties.iter()
+                        .filter(|p| p.info.group == Some(group.id()) && p.info.prominence == prominence)
+                        .map(|p| p.info.title())
+                        .collect::<Vec<_>>();
+                    (group.label(model), labels)
+                })
+                .filter(|(_, labels)| !labels.is_empty())
+                .collect()
+        }
+
+        fn check(actual: Vec<(&str, Vec<String>)>, expected: &[(&str, &[&str])]) {
+            let actual: Vec<_> = actual.iter()
+                .map(|(group, labels)| (*group, labels.iter().map(String::as_str).collect::<Vec<_>>()))
+                .collect();
+            let expected: Vec<_> = expected.iter().map(|(group, labels)| (*group, labels.to_vec())).collect();
+            assert_eq!(actual, expected);
+        }
+
+        const WEARING: (&str, &[&str]) = (
+            "Wear detection",
+            &["Auto play/pause", "Auto answer/end calls", "Disable touch controls when not worn"],
+        );
+
+        check(layout(Model::Amiron300, Prominence::Main), &[
+            ("Noise control", &[
+                "Noise control", "Noise cancelling level", "Transparency level", "Wind noise reduction",
+                "Adaptive noise cancelling level",
+            ]),
+            ("Equalizer", &["EQ preset", "Custom EQ"]),
+        ]);
+
+        check(layout(Model::Amiron300, Prominence::Normal), &[
+            ("Sound", &["Low latency mode", "LDAC"]),
+            ("Touch controls", &[
+                "Tap (left bud)", "Double tap (left bud)", "Triple tap (left bud)", "Touch and hold (left bud)",
+                "Tap, then hold (left bud)", "Tap (right bud)", "Double tap (right bud)", "Triple tap (right bud)",
+                "Touch and hold (right bud)", "Tap, then hold (right bud)", "Voice assistant",
+            ]),
+            WEARING,
+            ("Calls", &["Sidetone"]),
+            ("Voice prompts", &["Voice prompts", "Language"]),
+            ("Earbuds", &["Auto power-off", "Name"]),
+        ]);
+
+        check(layout(Model::Aventho300, Prominence::Main), &[
+            ("Noise control", &["Noise control", "Noise cancelling level", "Transparency level"]),
+            ("Equalizer", &["EQ preset", "Custom EQ"]),
+        ]);
+
+        check(layout(Model::Aventho300, Prominence::Normal), &[
+            ("Sound", &["Dolby Atmos"]),
+            WEARING,
+            ("Calls", &["Sidetone"]),
+            ("Voice prompts", &["Voice prompts", "Language"]),
+            ("Headphones", &["Voice assistant", "LED brightness", "Auto power-off", "Name"]),
+        ]);
+    }
+
+    #[test]
+    fn test_combined() {
+        use SettingValue as V;
+
+        let format = |property: Property, model, values: &[SettingValue]| {
+            let info = property.info(model);
+            property.combine(values).map(|value| {
+                assert!(info.kind.accepts(&value), "{value:?}");
+                info.format(&value)
+            })
+        };
+
+        let anc = |values: &[SettingValue]| format(Property::AncLevel, Model::Amiron300, values);
+        assert_eq!(anc(&[V::AdaptiveAnc(true), V::AncLevel(3)]).as_deref(), Some("auto"));
+        assert_eq!(anc(&[V::AncLevel(3), V::AdaptiveAnc(false)]).as_deref(), Some("3"));
+        assert_eq!(anc(&[V::AdaptiveAnc(false), V::AncLevel(0)]).as_deref(), Some("0"));
+
+        // The level does not matter while adaptive, but does otherwise.
+        assert_eq!(anc(&[V::AdaptiveAnc(true)]).as_deref(), Some("auto"));
+        assert_eq!(anc(&[V::AdaptiveAnc(false)]), None);
+        assert_eq!(anc(&[V::AncLevel(3)]), None);
+
+        let dolby = |values: &[SettingValue]| format(Property::DolbyAtmos, Model::Aventho300, values);
+        assert_eq!(dolby(&[V::DolbyAtmos(false), V::HeadTracking(true)]).as_deref(), Some("off"));
+        assert_eq!(dolby(&[V::DolbyAtmos(true), V::HeadTracking(false)]).as_deref(), Some("fixed"));
+        assert_eq!(dolby(&[V::DolbyAtmos(true), V::HeadTracking(true)]).as_deref(), Some("head-tracking"));
+
+        let sidetone = |values: &[SettingValue]| format(Property::Sidetone, Model::Aventho300, values);
+        assert_eq!(sidetone(&[V::Sidetone(false), V::SidetoneLevel(3)]).as_deref(), Some("off"));
+        assert_eq!(sidetone(&[V::Sidetone(true), V::SidetoneLevel(3)]).as_deref(), Some("3"));
+
+        // Only combined on models that have both, and not available on their own.
+        let ids = |model| {
+            let properties = Property::supported(model, SettingId::supported(model));
+            properties.iter().map(|p| p.id(model).to_string()).collect::<Vec<_>>()
+        };
+        for id in ["adaptive-anc", "head-tracking", "sidetone-level"] {
+            assert!(MODELS.iter().all(|model| !ids(*model).iter().any(|i| i == id)), "{id}");
+            assert_eq!(Property::from_id(id, Model::Unknown(0)), None);
+        }
+        assert_eq!(Property::from_id("sidetone", Model::Amiron300), Some(Property::Setting(SettingId::Sidetone)));
+        assert_eq!(Property::from_id("sidetone", Model::Aventho300), Some(Property::Sidetone));
+        assert_eq!(Property::from_id("anc-level", Model::Aventho300), Some(Property::Setting(SettingId::AncLevel)));
+
+        // Errors only matter if the value depends on them.
+        let result = Property::Sidetone.combine_results(vec![Ok(V::Sidetone(false)), Err(Error::Unsupported)]);
+        assert!(matches!(result, Ok(Value::Choice(SIDETONE_OFF))));
+        let result = Property::Sidetone.combine_results(vec![Ok(V::Sidetone(true)), Err(Error::InvalidValue)]);
+        assert!(matches!(result, Err(Error::InvalidValue)));
+
+        assert!(matches!(level_from(3, ANC_LEVEL_ADAPTIVE), Ok(Some(3))));
+        assert!(matches!(level_from(ANC_LEVEL_ADAPTIVE, ANC_LEVEL_ADAPTIVE), Ok(None)));
+        assert!(matches!(level_from(300, ANC_LEVEL_ADAPTIVE), Err(Error::InvalidValue)));
     }
 
     #[test]
@@ -894,25 +1377,63 @@ mod test {
         assert!(matches!(rejected, generic::Error::Rejected(Some(_))));
     }
 
+    /// As reported when connecting while the left bud is in the closed case.
+    #[test]
+    fn test_battery_unreachable() {
+        let time = Some(Duration::from_secs(10 * 3600));
+        let battery = types::Battery::Earbuds { left: None, right: Some(100), case: Some(70) };
+        let battery = battery_levels(battery, Some(types::RemainingTime::Earbuds { left: time, right: time }));
+
+        let remaining: Vec<_> = battery.levels.iter().map(|l| (l.part, l.remaining)).collect();
+        assert_eq!(remaining, [(Part::Left, None), (Part::Right, time), (Part::Case, None)]);
+    }
+
     #[test]
     fn test_changes() {
         let mut changes = Changes::new(Model::Aventho300);
 
         // Remaining times are only reported with battery levels.
         let remaining = types::RemainingTime::Headset { time: Duration::from_secs(3600) };
-        assert_eq!(changes.convert(Event::RemainingTime(remaining)), None);
+        assert_eq!(changes.convert(Event::RemainingTime(remaining)), []);
 
         let battery = changes.convert(Event::Battery(types::Battery::Headset { level: 80 }));
-        let Some(Change::Battery(battery)) = battery else { panic!() };
+        let [Change::Battery(battery)] = &battery[..] else { panic!() };
         assert_eq!(battery.levels[0].percent, Some(80));
         assert_eq!(battery.levels[0].remaining, Some(Duration::from_secs(3600)));
 
         let change = changes.convert(Event::PlayStatus(PlayStatus::Paused));
         let expected = Change::Property { id: PropertyId::from_static("play-status"), value: Some(Value::Choice(1)) };
-        assert_eq!(change, Some(expected));
+        assert_eq!(change, [expected]);
 
         let change = changes.convert(Event::Setting(SettingValue::AncMode(AncMode::Anc)));
         let expected = Change::Property { id: PropertyId::from_static("anc-mode"), value: Some(Value::Choice(2)) };
-        assert_eq!(change, Some(expected));
+        assert_eq!(change, [expected]);
+
+        // One of several settings only tells the value in some cases.
+        let sidetone = |value| [Change::Property { id: PropertyId::from_static("sidetone"), value }];
+        let change = changes.convert(Event::Setting(SettingValue::Sidetone(false)));
+        assert_eq!(change, sidetone(Some(Value::Choice(SIDETONE_OFF))));
+        let change = changes.convert(Event::Setting(SettingValue::Sidetone(true)));
+        assert_eq!(change, sidetone(None));
+    }
+
+    /// Everything is read again when a bud is put into the case, or taken out.
+    #[test]
+    fn test_changes_unreachable() {
+        let mut changes = Changes::new(Model::Amiron300);
+        let mut missed = |left, right| {
+            let event = Event::Battery(types::Battery::Earbuds { left, right, case: Some(70) });
+            let changes = changes.convert(event);
+            assert!(matches!(changes[0], Change::Battery(_)));
+            changes[1..] == [Change::Missed]
+        };
+
+        // Not known before.
+        assert!(!missed(Some(100), None));
+        assert!(!missed(Some(90), None));
+
+        assert!(missed(Some(90), Some(100)));
+        assert!(!missed(Some(80), Some(90)));
+        assert!(missed(None, Some(90)));
     }
 }

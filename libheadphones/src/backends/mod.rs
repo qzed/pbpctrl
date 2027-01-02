@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use futures::{Stream, StreamExt};
 
-use crate::Backend;
+use crate::{Backend, Error};
 
 
 /// All backends included in this build.
@@ -28,6 +28,18 @@ pub fn builtin() -> Vec<Arc<dyn Backend>> {
     backends
 }
 
+
+/// The error for a failed attempt to open a connection to the device.
+#[allow(dead_code)]
+fn connect_error(info: &rfcomm::DeviceInfo, err: rfcomm::Error) -> Error {
+    use rfcomm::Error as E;
+
+    match err {
+        E::NotRunning | E::PermissionDenied | E::PoweredOff | E::ServiceNotFound(_) => Error::bluetooth(err),
+        err if info.connected => Error::not_accepted(err),
+        err => Error::bluetooth(err),
+    }
+}
 
 /// Items of the stream up to and including the first error.
 #[allow(dead_code)]
@@ -46,6 +58,24 @@ fn until_error<T, E>(stream: impl Stream<Item = Result<T, E>>) -> impl Stream<It
 #[cfg(test)]
 mod test {
     use futures::StreamExt;
+
+    use super::*;
+
+    #[test]
+    fn test_connect_error() {
+        let mut info = rfcomm::DeviceInfo::default();
+
+        // The device may just be turned off or out of range.
+        assert!(matches!(connect_error(&info, rfcomm::Error::Timeout), Error::Bluetooth(_)));
+
+        info.connected = true;
+        let err = connect_error(&info, rfcomm::Error::Timeout);
+        assert!(matches!(err, Error::NotAccepted(_)));
+        assert_eq!(err.to_string(), "the device did not respond in time, it may be in use by another app");
+
+        // Not caused by the device.
+        assert!(matches!(connect_error(&info, rfcomm::Error::PermissionDenied), Error::Bluetooth(_)));
+    }
 
     #[tokio::test]
     async fn test_until_error() {

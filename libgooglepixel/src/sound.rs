@@ -1,4 +1,4 @@
-//! Generation and playback of the sound for the eartip seal test.
+//! Generation and playback of the sound for the eartip fit test.
 
 use std::f32::consts::TAU;
 use std::fmt;

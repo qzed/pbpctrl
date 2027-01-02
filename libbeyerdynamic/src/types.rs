@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use num_enum::{FromPrimitive, IntoPrimitive};
 
+use crate::controls::Side;
+
 
 /// Error returned when a payload cannot be decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +106,17 @@ impl Battery {
             [level] => Ok(Self::Headset { level }),
             [l, r, c] => Ok(Self::Earbuds { left: level(l), right: level(r), case: level(c) }),
             _ => Err(InvalidPayload),
+        }
+    }
+
+    /// Whether the bud on the given side can be reached, i.e. its level is
+    /// known. Always the case for headphones.
+    pub fn is_reachable(&self, side: Side) -> bool {
+        match (self, side) {
+            (Self::Earbuds { left, .. }, Side::Left) => left.is_some(),
+            (Self::Earbuds { right, .. }, Side::Right) => right.is_some(),
+            (Self::Earbuds { .. }, Side::Unknown(_)) => false,
+            (Self::Headset { .. }, _) => true,
         }
     }
 }

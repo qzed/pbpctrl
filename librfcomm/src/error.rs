@@ -18,7 +18,7 @@ pub enum Error {
     /// The program is not allowed to use Bluetooth.
     PermissionDenied,
 
-    /// Bluetooth is turned off.
+    /// Bluetooth is turned off, or there is no Bluetooth adapter.
     PoweredOff,
 
     /// The device does not provide the requested service.

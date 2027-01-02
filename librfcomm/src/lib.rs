@@ -78,7 +78,11 @@ compile_error!("only Linux and macOS are supported");
 /// for all programs until the device disconnects.
 ///
 /// GUI applications do not need this, as their toolkit already runs the event loop
-/// of the main thread. Use this crate from a Tokio runtime on another thread there.
+/// of the main thread. Use this crate from a Tokio runtime on another thread there,
+/// and wait for [`wait_closed()`] before exiting. Connections continue to work while
+/// a menu is open or a control is being dragged. On macOS, however, they stall while
+/// anything run via the main dispatch queue blocks, including menus and modal dialogs
+/// opened from there. Open these from an event handler or timer instead.
 ///
 /// # Panics
 ///
@@ -91,6 +95,22 @@ where
     T: Send + 'static,
 {
     platform::run(f)
+}
+
+/// Wait until all connections that are not used any more have been closed.
+///
+/// Connections are closed in the background after dropping their [`Stream`], or the
+/// future returned by [`Device::connect()`]. GUI applications on macOS should drop
+/// these and then wait for this before exiting, see [`run()`] for the reason. Takes a
+/// few seconds at most. Does not wait for connections that are still in use.
+///
+/// The event loop of the main thread has to keep running in the meantime. Do not
+/// block that thread to wait for this. For example, return `terminateLater` from
+/// `applicationShouldTerminate`.
+///
+/// Not needed when using [`run()`], and does nothing on Linux.
+pub async fn wait_closed() -> Result<()> {
+    platform::wait_closed().await
 }
 
 /// Run an async function to completion on the current thread.
@@ -107,7 +127,18 @@ where
 }
 
 
-/// Access to the default Bluetooth adapter of the system.
+/// Wait until Bluetooth is turned on. Returns immediately if it already is.
+///
+/// Use this if [`Session::new()`] fails with [`Error::PoweredOff`], or once
+/// [`Session::events()`] has ended, and create a new session after that. On macOS, this
+/// also asks the user for permission, if they have not decided yet.
+pub async fn wait_powered_on() -> Result<()> {
+    platform::wait_powered_on().await
+}
+
+
+/// Access to the default Bluetooth adapter of the system. Can be used until Bluetooth is
+/// turned off.
 #[derive(Debug, Clone)]
 pub struct Session(platform::Session);
 
@@ -117,7 +148,8 @@ impl Session {
         platform::Session::new().await.map(Self)
     }
 
-    /// Get all devices paired with this system.
+    /// Get all devices paired with this system. Fails if Bluetooth has been turned off in
+    /// the meantime, as the system may not know them then.
     pub async fn paired_devices(&self) -> Result<Vec<Device>> {
         let devices = self.0.paired_devices().await?;
         Ok(devices.into_iter().map(Device).collect())
@@ -126,6 +158,50 @@ impl Session {
     /// Get a device by its address. Does not check whether the device exists.
     pub fn device(&self, address: Address) -> Result<Device> {
         self.0.device(address).map(Device)
+    }
+
+    /// Get notified when devices are connected to or disconnected from this system,
+    /// by this or any other program, or by the device itself, and when the paired
+    /// devices change.
+    ///
+    /// This starts with [`Event::Connected`] for each device that is already
+    /// connected. So there is no need to check for these separately.
+    pub async fn events(&self) -> Result<Events> {
+        self.0.events().await.map(Events)
+    }
+}
+
+
+/// Change reported by [`Session::events()`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Event {
+    /// The device has been connected.
+    ///
+    /// Not all of its services may be available yet. This also includes devices that
+    /// are not paired, or that do not support RFCOMM.
+    Connected(Address),
+
+    /// The device has been disconnected.
+    Disconnected(Address),
+
+    /// Devices may have been paired with or unpaired from this system, see
+    /// [`Session::paired_devices()`].
+    PairedChanged,
+}
+
+/// Stream of events, see [`Session::events()`].
+///
+/// [`Event::Connected`] and [`Event::Disconnected`] always alternate for each device.
+/// Ends once Bluetooth has been turned off, see [`wait_powered_on()`].
+#[derive(Debug)]
+pub struct Events(platform::Events);
+
+impl futures_core::Stream for Events {
+    type Item = Event;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Event>> {
+        self.0.poll_next(cx)
     }
 }
 
@@ -147,7 +223,8 @@ pub struct DeviceInfo {
     /// Whether the device is currently connected.
     pub connected: bool,
 
-    /// Services advertised by the device. Not necessarily based on RFCOMM.
+    /// Services advertised by the device. Not necessarily based on RFCOMM. May be empty
+    /// if the system does not know them, see [`Device::update_services()`].
     pub services: Vec<Uuid>,
 }
 
@@ -178,6 +255,15 @@ impl Device {
     /// Get information about this device. Does not connect to it.
     pub async fn info(&self) -> Result<DeviceInfo> {
         self.0.info().await
+    }
+
+    /// Ask the device for its services, to update the ones returned by [`Self::info()`].
+    /// The device has to be connected.
+    ///
+    /// This is not needed for connecting to a service. Use this to find out what a device
+    /// supports if the system does not know its services (yet).
+    pub async fn update_services(&self) -> Result<()> {
+        self.0.update_services().await
     }
 
     /// Open a RFCOMM connection, connecting to the device first if necessary.
@@ -245,7 +331,16 @@ mod test {
         check::<Stream>();
         check::<Error>();
 
+        fn check_events<T: Send + Unpin>() {}
+        check_events::<Events>();
+
         check_future(|device| async move { device.info().await });
+        check_future(|device| async move { device.update_services().await });
         check_future(|device| async move { device.connect(Target::Channel(1)).await });
+
+        fn check_session<T: Send>(_: impl FnOnce(Session) -> T) {}
+        check_session(|session| async move { session.events().await });
+        check_session(|_| wait_closed());
+        check_session(|_| wait_powered_on());
     }
 }

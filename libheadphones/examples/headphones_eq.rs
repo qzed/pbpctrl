@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use headphones::{Device, Registry};
+use headphones::{known, Device, Registry, Value, ValueKind};
 
 
 fn main() -> Result<()> {
@@ -43,29 +43,36 @@ async fn run() -> Result<()> {
 
 async fn command(device: &Device, gains: &[f32], preview: bool) -> Result<()> {
     let description = device.describe().await?;
-    let info = description.features.equalizer.as_ref().context("no custom EQ")?;
+    let property = description.property(&known::property::CUSTOM_EQ).context("no custom EQ")?;
 
-    let bands: Vec<_> = info.bands.iter().map(|b| b.label.as_str()).collect();
-    println!("bands: {}", bands.join(", "));
-    println!("gains: {} to {} dB, step: {:?}, preview: {}", info.min, info.max, info.step, info.preview);
+    let ValueKind::Gains { bands, min, max, step } = &property.kind else {
+        anyhow::bail!("unexpected type of the custom EQ");
+    };
+
+    let labels: Vec<_> = bands.iter().map(|b| b.label.as_str()).collect();
+    println!("bands: {}", labels.join(", "));
+    println!("gains: {min} to {max} dB, step: {step:?}, preview: {}", property.access.preview);
 
     if !gains.is_empty() {
         if preview {
-            device.preview_equalizer(gains).await?;
+            device.preview(&property.id, Value::Gains(gains.to_vec())).await?;
             println!("previewed: {gains:?}");
             return Ok(());
         }
 
-        device.set_equalizer(gains).await?;
+        device.set(&property.id, Value::Gains(gains.to_vec())).await?;
     }
 
-    for (band, gain) in info.bands.iter().zip(device.equalizer().await?) {
+    let Value::Gains(gains) = device.get(&property.id).await? else {
+        anyhow::bail!("unexpected value of the custom EQ");
+    };
+
+    for (band, gain) in bands.iter().zip(gains) {
         println!("  {:<14} {gain:+.1} dB", band.label);
     }
 
-    if let Some((id, value)) = &info.selected_by {
-        let property = description.property(id).context("unknown property")?;
-        println!("selected by: {id} = {}", property.format(value));
+    if let Some(preset) = description.property(&known::property::EQ_PRESET) {
+        println!("preset: {}", preset.format(&device.get(&preset.id).await?));
     }
 
     Ok(())

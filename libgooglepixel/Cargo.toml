@@ -10,7 +10,7 @@ repository = "https://github.com/qzed/pbpctrl"
 [features]
 default = ["sound"]
 
-# Play a sound for the eartip seal test. Requires ALSA on Linux.
+# Play a sound for the eartip fit test. Requires ALSA on Linux.
 sound = ["dep:cpal"]
 
 [dependencies]
@@ -22,11 +22,11 @@ num_enum = "0.7.3"
 prost = "0.14.1"
 rfcomm = { path = "../librfcomm" }
 tokio = { version = "1.44.2", features = ["macros", "rt", "sync", "time"] }
-tokio-util = { version = "0.7.14", features = ["codec"] }
+tokio-util = { version = "0.7.14", features = ["codec", "rt"] }
 tracing = "0.1.41"
 uuid = "1.16.0"
 
 [dev-dependencies]
 anyhow = "1.0.98"
-tokio = { version = "1.44.2", features = ["macros", "rt", "signal", "test-util"] }
+tokio = { version = "1.44.2", features = ["io-util", "macros", "rt", "signal", "test-util"] }
 tracing-subscriber = "0.3.19"

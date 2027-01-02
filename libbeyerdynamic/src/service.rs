@@ -1,7 +1,8 @@
 //! High-level access to information, settings, and events.
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -12,7 +13,7 @@ use gaia::{ClientHandle, CommandId, Packet, PacketKind};
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
-use crate::controls::{Action, MediaControl, PlayStatus, Slot, TouchControls, VoicePrompts};
+use crate::controls::{Action, MediaControl, PlayStatus, Side, Slot, TouchControls, VoicePrompts};
 use crate::settings::{InvalidValue, SettingId, SettingValue};
 use crate::types::{
     AncMode, Battery, ColorInfo, EqPreset, Firmware, InvalidPayload, Model, RemainingTime, SerialNumbers,
@@ -51,6 +52,9 @@ mod cmd {
 /// notification, and reading it early does not interfere.
 pub const ANC_MODE_SETTLE_TIME: Duration = Duration::from_millis(2500);
 
+/// Minimum time to wait for a response, see [`Service::media_control`].
+const MEDIA_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+
 
 /// Error returned by [`Service`] operations.
 #[derive(Debug)]
@@ -73,6 +77,9 @@ pub enum Error {
     /// The operation is not supported by this model or connection.
     Unsupported,
 
+    /// Not possible while a bud cannot be reached, e.g. in the closed case.
+    Unavailable,
+
     /// The device did not apply the value and kept the given one, e.g. the
     /// AMIRON 300 does not switch the ANC mode while a bud is not worn.
     NotApplied { current: SettingValue },
@@ -80,6 +87,61 @@ pub enum Error {
     /// The device only applies the setting in the given ANC mode, see
     /// [`SettingId::required_mode`].
     RequiresMode { required: AncMode },
+}
+
+impl Error {
+    /// Whether the connection has been lost, so that no other operation can
+    /// succeed either.
+    pub fn is_connection_lost(&self) -> bool {
+        matches!(
+            self,
+            Self::Gaia(gaia::Error::Disconnected | gaia::Error::Aborted | gaia::Error::Io(_))
+            | Self::Race(airoha::race::Error::Disconnected)
+            | Self::Peq(airoha::peq::Error::Race(airoha::race::Error::Disconnected))
+        )
+    }
+
+    /// Whether the device did not respond in time. The connection may still
+    /// work.
+    pub fn is_timeout(&self) -> bool {
+        matches!(
+            self,
+            Self::Gaia(gaia::Error::Timeout)
+            | Self::Race(airoha::race::Error::Timeout)
+            | Self::Peq(airoha::peq::Error::Race(airoha::race::Error::Timeout))
+        )
+    }
+}
+
+/// Used when reading several values, to not wait for each of them if the
+/// device does not respond any more.
+#[derive(Debug, Default)]
+pub(crate) struct Silence {
+    /// Number of consecutive reads without response.
+    count: u32,
+}
+
+impl Silence {
+    /// Number of reads without response after which others are not tried.
+    const LIMIT: u32 = 2;
+
+    /// Read something, or fail as if it timed out if the last ones did.
+    pub async fn read<T>(&mut self, read: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+        if self.count >= Self::LIMIT {
+            return Err(Error::Gaia(gaia::Error::Timeout));
+        }
+
+        let result = read.await;
+
+        match &result {
+            Err(err) if err.is_timeout() => self.count += 1,
+            // Not even asked.
+            Err(Error::Unsupported) => {},
+            _ => self.count = 0,
+        }
+
+        result
+    }
 }
 
 impl fmt::Display for Error {
@@ -93,6 +155,7 @@ impl fmt::Display for Error {
             Self::Race(e) => write!(f, "{e}"),
             Self::Peq(e) => write!(f, "{e}"),
             Self::Unsupported => write!(f, "not supported by this model or connection"),
+            Self::Unavailable => write!(f, "a bud cannot be reached"),
             Self::NotApplied { current } => write!(f, "the device did not apply the value, it is still {current}"),
             Self::RequiresMode { required } => write!(f, "only applied while the ANC mode is {required}"),
         }
@@ -101,10 +164,11 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        // These errors are shown as they are, so continue with their sources.
         match self {
-            Self::Gaia(e) => Some(e),
-            Self::Race(e) => Some(e),
-            Self::Peq(e) => Some(e),
+            Self::Gaia(e) => e.source(),
+            Self::Race(e) => e.source(),
+            Self::Peq(e) => e.source(),
             _ => None,
         }
     }
@@ -207,11 +271,19 @@ struct State {
     model: OnceCell<Model>,
     feature_version: OnceCell<u8>,
     registered: OnceCell<()>,
-    anc_mode_written: Mutex<Option<Instant>>,
+
+    /// When the ANC mode has last been written. Held while reading or writing
+    /// it, except on the AVENTHO 300, as reading it too early cancels the
+    /// switch, see [`ANC_MODE_SETTLE_TIME`].
+    anc_mode_written: tokio::sync::Mutex<Option<Instant>>,
 
     /// Held while changing a single touch control slot, which reads and
     /// writes all of them.
     touch_controls: tokio::sync::Mutex<()>,
+
+    /// Held while changing or previewing the custom EQ and while changing the
+    /// EQ preset, which take several steps depending on each other.
+    eq: tokio::sync::Mutex<()>,
 }
 
 impl Service {
@@ -321,23 +393,33 @@ impl Service {
     /// to 30).
     ///
     /// The AMIRON 300 restarts right after changing the name and closes the
-    /// connection, usually without responding. So on the AMIRON 300, a closed
-    /// connection or missing response counts as success, and the connection
-    /// must be opened again afterwards, see [`Service::name_disconnects`].
+    /// connection, usually without responding. So on the AMIRON 300, this
+    /// succeeds if the connection is closed after sending the name, and the
+    /// connection must be opened again afterwards, see
+    /// [`Service::name_disconnects`].
+    ///
+    /// On the AMIRON 300, this also fails with [`Error::Unavailable`] if one of
+    /// the buds cannot be reached: They have been seen to not restart in this
+    /// case, and it is not known whether they apply the name.
     pub async fn set_name(&self, name: &str) -> Result<(), Error> {
         if name.is_empty() || name.len() > 31 {
             return Err(Error::InvalidValue);
         }
 
         let disconnects = self.name_disconnects().await?;
+        if self.model().await? == Model::Amiron300 {
+            let battery = self.battery().await?;
+            if !Side::ALL.into_iter().all(|side| battery.is_reachable(side)) {
+                return Err(Error::Unavailable);
+            }
+        }
+
         let result = self.write_raw(cmd::SET_NAME, Bytes::copy_from_slice(name.as_bytes())).await;
 
         match result {
             Ok(_) => Ok(()),
-            Err(Error::Gaia(
-                gaia::Error::Disconnected | gaia::Error::Aborted | gaia::Error::Timeout | gaia::Error::Io(_)
-            )) if disconnects => Ok(()),
-            Err(e) => Err(e),
+            Err(Error::Gaia(gaia::Error::Disconnected)) if disconnects => Ok(()),
+            Err(err) => Err(err),
         }
     }
 
@@ -366,8 +448,15 @@ impl Service {
     }
 
     /// Control media playback on the connected source.
+    ///
+    /// This takes effect right away, but the AMIRON 300 only responds after
+    /// about five seconds if the source does not report its play status. The
+    /// next one is sent after that, or not at all if it is dropped until then.
     pub async fn media_control(&self, control: MediaControl) -> Result<(), Error> {
-        self.write_raw(cmd::MEDIA_CONTROL, vec![control.into()]).await?;
+        let timeout = self.handle.timeout().max(MEDIA_CONTROL_TIMEOUT);
+        let handle = self.handle.clone().with_timeout(timeout);
+
+        handle.call(VENDOR, CommandId::new(FEATURE, cmd::MEDIA_CONTROL), vec![control.into()]).await?;
         Ok(())
     }
 
@@ -382,13 +471,31 @@ impl Service {
     }
 
     /// Touch control configuration. Only supported by the AMIRON 300.
+    ///
+    /// While a bud cannot be reached, its slots are wrongly reported as
+    /// [`Action::None`], see [`Service::reachable_touch_controls`].
     pub async fn touch_controls(&self) -> Result<TouchControls, Error> {
         self.require_model(Model::Amiron300).await?;
         self.read(cmd::TOUCH_CONTROLS, TouchControls::decode).await
     }
 
+    /// Touch control configuration, without the slots of a bud that cannot be
+    /// reached. Only supported by the AMIRON 300.
+    pub async fn reachable_touch_controls(&self) -> Result<TouchControls, Error> {
+        self.require_model(Model::Amiron300).await?;
+
+        // A bud may become reachable or unreachable while reading its slots.
+        let before = self.battery().await?;
+        let mut controls = self.touch_controls().await?;
+        let after = self.battery().await?;
+
+        controls.slots.retain(|(slot, _)| before.is_reachable(slot.side) && after.is_reachable(slot.side));
+        Ok(controls)
+    }
+
     /// Change the touch control configuration. Should contain all slots, as
-    /// returned by [`Service::touch_controls`].
+    /// returned by [`Service::touch_controls`] while both buds can be
+    /// reached. Prefer [`Service::set_touch_control`], which checks that.
     pub async fn set_touch_controls(&self, controls: &TouchControls) -> Result<(), Error> {
         self.require_model(Model::Amiron300).await?;
         self.write_raw(cmd::SET_TOUCH_CONTROLS, controls.encode()).await?;
@@ -398,10 +505,18 @@ impl Service {
     /// Change the action of a single touch control slot, keeping the others.
     /// Fails with [`Error::Unsupported`] if the device does not have the
     /// slot.
+    ///
+    /// Also fails with [`Error::Unavailable`] if one of the buds cannot be
+    /// reached, no matter which one the slot belongs to: The actions of both
+    /// are written at once, and the ones of that bud are not known.
     pub async fn set_touch_control(&self, slot: Slot, action: Action) -> Result<(), Error> {
         let _lock = self.state.touch_controls.lock().await;
 
-        let mut controls = self.touch_controls().await?;
+        let mut controls = self.reachable_touch_controls().await?;
+        if !Side::ALL.into_iter().all(|side| controls.slots.iter().any(|(slot, _)| slot.side == side)) {
+            return Err(Error::Unavailable);
+        }
+
         if !controls.set(slot, action) {
             return Err(Error::Unsupported);
         }
@@ -471,6 +586,8 @@ impl Service {
     pub async fn preview_custom_eq(&self, gains: &[f32]) -> Result<(), Error> {
         self.require_model(Model::Amiron300).await?;
 
+        let _guard = self.state.eq.lock().await;
+
         let curve = self.airoha_curve(gains).await?;
         self.apply_airoha_curve(&curve).await
     }
@@ -487,7 +604,10 @@ impl Service {
     /// sequence the beyerdynamic app uses whenever a custom preset is chosen,
     /// which writes the curve to both buds. If this fails midway, the buds may
     /// hold different or incomplete curves until the next successful call.
+    /// Nothing is changed if only one bud is connected.
     pub async fn set_custom_eq(&self, gains: &[f32]) -> Result<(), Error> {
+        let _guard = self.state.eq.lock().await;
+
         match self.model().await? {
             Model::Aventho300 => self.set_custom_eq_qualcomm(gains).await,
             Model::Amiron300 => self.set_custom_eq_airoha(gains).await,
@@ -516,13 +636,19 @@ impl Service {
             self.eq_call(eq::cmd::SET_GAINS, Bytes::from(payload)).await?;
         }
 
-        self.set(SettingValue::EqPreset(EqPreset::Custom)).await
+        self.set_setting(SettingValue::EqPreset(EqPreset::Custom)).await
     }
 
     async fn set_custom_eq_airoha(&self, gains: &[f32]) -> Result<(), Error> {
         use airoha::peq::{self, Stored};
 
         let race = self.race()?;
+
+        // Saving fails without the partner bud, but only after the preset has
+        // been changed. So check this first to not change anything.
+        if race.partner().await?.is_none() {
+            return Err(peq::Error::NoPartner.into());
+        }
 
         let curve = self.airoha_curve(gains).await?;
 
@@ -678,22 +804,34 @@ impl Service {
     pub async fn get(&self, id: SettingId) -> Result<SettingValue, Error> {
         self.require_setting(id).await?;
 
-        if id == SettingId::AncMode {
-            let written = *self.state.anc_mode_written.lock().unwrap();
+        let read = self.read(id.read_command(), |p| id.decode(p));
 
-            if let Some(written) = written
-                && self.model().await? != Model::Aventho300
-            {
+        if id == SettingId::AncMode && self.model().await? != Model::Aventho300 {
+            let written = self.state.anc_mode_written.lock().await;
+
+            if let Some(written) = *written {
                 tokio::time::sleep_until(written + ANC_MODE_SETTLE_TIME).await;
             }
+
+            return read.await;
         }
 
-        self.read(id.read_command(), |p| id.decode(p)).await
+        read.await
     }
 
     /// Read several settings, in the given order. Settings sharing a
     /// command, e.g. the functions of the wearing detection, are read once.
+    /// If the device does not respond any more, the remaining ones fail
+    /// without asking for them.
     pub async fn get_many(&self, ids: &[SettingId]) -> Vec<Result<SettingValue, Error>> {
+        self.get_many_until(ids, &mut Silence::default()).await
+    }
+
+    pub(crate) async fn get_many_until(
+        &self,
+        ids: &[SettingId],
+        silence: &mut Silence,
+    ) -> Vec<Result<SettingValue, Error>> {
         let mut read: Vec<(u8, Bytes)> = Vec::new();
         let mut results = Vec::with_capacity(ids.len());
 
@@ -702,7 +840,7 @@ impl Service {
             let shared = SettingId::for_read_command(command).count() > 1;
 
             if !shared {
-                results.push(self.get(*id).await);
+                results.push(silence.read(self.get(*id)).await);
                 continue;
             }
 
@@ -713,7 +851,7 @@ impl Service {
 
             let payload = match read.iter().find(|(c, _)| *c == command) {
                 Some((_, payload)) => Ok(payload.clone()),
-                None => self.read_raw(command).await.inspect(|p| read.push((command, p.clone()))),
+                None => silence.read(self.read_raw(command)).await.inspect(|p| read.push((command, p.clone()))),
             };
 
             let value = payload.and_then(|payload| {
@@ -740,6 +878,11 @@ impl Service {
     /// curve if a RACE channel is available (see [`Service::with_race`]), like
     /// the beyerdynamic app does. Without it, the buds play a flat curve.
     pub async fn set(&self, value: SettingValue) -> Result<(), Error> {
+        let _guard = match value {
+            SettingValue::EqPreset(_) => Some(self.state.eq.lock().await),
+            _ => None,
+        };
+
         self.set_setting(value).await?;
 
         if value == SettingValue::EqPreset(EqPreset::Custom)
@@ -773,6 +916,45 @@ impl Service {
         Ok(())
     }
 
+    /// Change the strength of the noise cancelling to the given level, or to
+    /// adapt to the surroundings if `None`. Only for models with adaptive ANC,
+    /// use [`SettingValue::AncLevel`] on others.
+    pub async fn set_adaptive_anc_level(&self, level: Option<u8>) -> Result<(), Error> {
+        let Some(level) = level else {
+            return self.set(SettingValue::AdaptiveAnc(true)).await;
+        };
+
+        // The level is accepted while adaptive ANC is on. Changing it first
+        // makes sure that adaptive ANC stays on if it is rejected, e.g. in
+        // another mode.
+        self.set(SettingValue::AncLevel(level)).await?;
+        self.set(SettingValue::AdaptiveAnc(false)).await
+    }
+
+    /// Turn Dolby Atmos and head tracking on or off together, with a single
+    /// command like the app does.
+    pub async fn set_dolby(&self, atmos: bool, head_tracking: bool) -> Result<(), Error> {
+        self.require_setting(SettingId::DolbyAtmos).await?;
+        self.require_setting(SettingId::HeadTracking).await?;
+
+        let mut payload = SettingValue::DolbyAtmos(atmos).encode()?;
+        payload.extend(SettingValue::HeadTracking(head_tracking).encode()?);
+
+        self.write_raw(SettingId::DolbyAtmos.write_command(), payload).await?;
+        Ok(())
+    }
+
+    /// Turn on the sidetone with the given level, or turn it off if `None`.
+    /// Only for models with sidetone levels, use [`SettingValue::Sidetone`] on
+    /// others.
+    pub async fn set_sidetone_level(&self, level: Option<u8>) -> Result<(), Error> {
+        if let Some(level) = level {
+            self.set(SettingValue::SidetoneLevel(level)).await?;
+        }
+
+        self.set(SettingValue::Sidetone(level.is_some())).await
+    }
+
     /// Select the PEQ group of the stored custom EQ on the AMIRON 300. The
     /// EQ preset selects a flat group for the custom EQ.
     async fn select_stored_custom_eq(&self) -> Result<(), Error> {
@@ -796,60 +978,50 @@ impl Service {
     async fn set_anc_mode(&self, value: SettingValue, payload: Bytes) -> Result<(), Error> {
         let id = SettingId::AncMode;
 
-        // Subscribe before sending the command so that we cannot miss the
-        // notification.
-        let mut notifications = self.handle.notifications()?;
         self.register_notifications().await?;
 
-        let notified = async {
-            let command = CommandId::new(FEATURE, id.read_command());
+        let settles = self.model().await? != Model::Aventho300;
 
-            while let Some(packet) = notifications.next().await {
-                if packet.vendor == VENDOR
-                    && packet.command == command
-                    && packet.kind == PacketKind::Notification
-                    && packet.payload == payload
-                {
-                    return;
-                }
-            }
+        // Also set before sending the command, in case that we get dropped or
+        // the response is lost.
+        let mut written = None;
+        if settles {
+            let mut guard = self.state.anc_mode_written.lock().await;
+            *guard = Some(Instant::now());
+            written = Some(guard);
+        }
 
-            // Disconnected: Let the call report the error.
-            std::future::pending().await
-        };
-
-        let response = tokio::select! {
-            // Poll the call first to make sure the command is queued.
-            biased;
-            result = self.write_raw(id.write_command(), payload.clone()) => Some(result?),
-            () = notified => None,
-        };
+        let command = CommandId::new(FEATURE, id.write_command());
+        let notification = (CommandId::new(FEATURE, id.read_command()), payload.clone());
+        let packet = self.handle.call_or_notified(VENDOR, command, payload, notification).await?;
 
         // The AMIRON 300 responds with the mode it is in afterwards, which is
         // the previous one if it does not switch, e.g. while a bud is not
         // worn. It still switches by touch then.
-        if let Some(response) = response
+        if packet.kind == PacketKind::Response
             && self.model().await? == Model::Amiron300
         {
-            let current = id.decode(&response).map_err(|_| Error::InvalidPayload {
+            let current = id.decode(&packet.payload).map_err(|_| Error::InvalidPayload {
                 command: id.write_command(),
-                payload: response.clone(),
+                payload: packet.payload.clone(),
             })?;
 
             if current != value {
+                if let Some(written) = &mut written {
+                    **written = None;
+                }
                 return Err(Error::NotApplied { current });
             }
         }
-
-        let written = Instant::now();
-        *self.state.anc_mode_written.lock().unwrap() = Some(written);
 
         // Return once the device reports the new mode, so that whatever comes
         // next, e.g. changing the level of the new mode via another
         // connection, sees it. Waiting does not read the mode, which would
         // cancel the switch.
-        if self.model().await? != Model::Aventho300 {
-            tokio::time::sleep_until(written + ANC_MODE_SETTLE_TIME).await;
+        if let Some(written) = &mut written {
+            let now = Instant::now();
+            **written = Some(now);
+            tokio::time::sleep_until(now + ANC_MODE_SETTLE_TIME).await;
         }
 
         Ok(())
@@ -918,6 +1090,22 @@ mod test {
         (service, gaia::Codec::new(4).wrap(device))
     }
 
+    /// Each error is only told once when showing it with its sources.
+    #[test]
+    fn test_error_sources() {
+        use std::error::Error as _;
+
+        let err = Error::Gaia(gaia::Error::Timeout);
+        assert_eq!(err.to_string(), gaia::Error::Timeout.to_string());
+        assert!(err.source().is_none());
+
+        let err = Error::Peq(airoha::peq::Error::Race(airoha::race::Error::Timeout));
+        assert!(err.source().is_none());
+
+        let err = Error::Gaia(std::io::Error::other("reset by the system").into());
+        assert_eq!(err.source().unwrap().to_string(), "reset by the system");
+    }
+
     fn packet(kind: PacketKind, id: u8, payload: &[u8]) -> Packet {
         Packet {
             vendor: VENDOR,
@@ -939,6 +1127,60 @@ mod test {
         let packet = receive(device, id).await;
         device.send(self::packet(PacketKind::Response, id, response)).await.unwrap();
         packet
+    }
+
+    /// The AMIRON 300 restarts after renaming it, usually without responding.
+    #[tokio::test(start_paused = true)]
+    async fn test_set_name() {
+        use futures::FutureExt;
+
+        let (service, mut device) = setup();
+        let _ = tokio::join!(service.model(), respond(&mut device, 0x00, &[0x02]));
+
+        // The left bud is in the case, so the name is not sent.
+        let battery = respond(&mut device, 0x06, &[0xff, 0x5a, 0x19]);
+        let (result, _) = tokio::join!(service.set_name("Test"), battery);
+        assert!(matches!(result, Err(Error::Unavailable)));
+        assert!(device.next().now_or_never().is_none());
+
+        // Neither responds nor restarts, so it has probably not been changed.
+        let (result, _) = tokio::join!(service.set_name("Test"), async {
+            respond(&mut device, 0x06, &[0x5f, 0x5a, 0x19]).await;
+            receive(&mut device, 0x4b).await
+        });
+        assert!(result.unwrap_err().is_timeout());
+
+        let (result, ()) = tokio::join!(service.set_name("Test"), async {
+            respond(&mut device, 0x06, &[0x5f, 0x5a, 0x19]).await;
+            assert_eq!(receive(&mut device, 0x4b).await.payload, &b"Test"[..]);
+            drop(device);
+        });
+        result.unwrap();
+
+        // The connection is closed already, so the name is not sent.
+        assert!(service.set_name("Test").await.unwrap_err().is_connection_lost());
+    }
+
+    /// The response may take longer than usual, also if there are several.
+    #[tokio::test(start_paused = true)]
+    async fn test_media_control() {
+        let (service, mut device) = setup();
+
+        let device_side = async {
+            loop {
+                receive(&mut device, 0x48).await;
+                tokio::time::sleep(gaia::client::DEFAULT_TIMEOUT * 3 / 2).await;
+                device.send(packet(PacketKind::Response, 0x48, &[])).await.unwrap();
+            }
+        };
+        let next = || service.media_control(MediaControl::NextTrack);
+
+        tokio::select! {
+            results = async { tokio::join!(next(), next(), next()) } => {
+                assert!(matches!(results, (Ok(()), Ok(()), Ok(()))), "{results:?}");
+            },
+            () = device_side => unreachable!(),
+        }
     }
 
     #[tokio::test]
@@ -965,6 +1207,31 @@ mod test {
         assert!(matches!(result, Err(Error::Unsupported)));
         let result = service.feature_version().await;
         assert!(matches!(result, Err(Error::Unsupported)));
+    }
+
+    /// The battery levels do not depend on the remaining times.
+    #[tokio::test]
+    async fn test_battery_levels() {
+        let (service, mut device) = setup();
+
+        let device_side = async {
+            respond(&mut device, 0x06, &[0x5f, 0x5a, 0x19]).await;
+            respond(&mut device, 0x41, &[0x01]).await;
+        };
+        let (battery, _) = tokio::join!(service.battery_levels(), device_side);
+
+        let battery = battery.unwrap();
+        assert_eq!(battery.levels[0].percent, Some(95));
+        assert!(battery.levels.iter().all(|l| l.remaining.is_none()));
+
+        // Fails if the connection is lost, even if only while reading these.
+        let device_side = async {
+            respond(&mut device, 0x06, &[0x5f, 0x5a, 0x19]).await;
+            receive(&mut device, 0x41).await;
+            drop(device);
+        };
+        let (battery, _) = tokio::join!(service.battery_levels(), device_side);
+        assert!(battery.unwrap_err().is_connection_lost());
     }
 
     #[tokio::test]
@@ -1046,6 +1313,63 @@ mod test {
         let (result, _) = tokio::join!(service.get(SettingId::AncMode), respond(&mut device, 0x60, &[0x02]));
         assert_eq!(result.unwrap(), SettingValue::AncMode(AncMode::Anc));
         assert!(settled.elapsed() < Duration::from_millis(100));
+    }
+
+    /// Reading the mode too early cancels the switch, so this also has to wait
+    /// while the command has not been acknowledged yet.
+    #[tokio::test(start_paused = true)]
+    async fn test_anc_mode_read_while_writing() {
+        let (service, mut device) = setup();
+        let value = SettingValue::AncMode(AncMode::Anc);
+
+        let read = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            service.get(SettingId::AncMode).await
+        };
+
+        let device_side = async {
+            respond(&mut device, 0x00, &[0x02]).await;
+            receive(&mut device, 0x01).await;
+            receive(&mut device, 0x61).await;
+
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            device.send(packet(PacketKind::Response, 0x61, &[0x02])).await.unwrap();
+            let acknowledged = Instant::now();
+
+            respond(&mut device, 0x60, &[0x02]).await;
+            assert!(acknowledged.elapsed() >= ANC_MODE_SETTLE_TIME);
+        };
+
+        let (written, read, ()) = tokio::join!(service.set(value), read, device_side);
+        written.unwrap();
+        assert_eq!(read.unwrap(), value);
+
+        // Also if changing it is aborted after sending the command.
+        let start = Instant::now();
+        let set = tokio::time::timeout(Duration::from_millis(100), service.set(value));
+        let (result, _) = tokio::join!(set, receive(&mut device, 0x61));
+        assert!(result.is_err());
+
+        let (read, _) = tokio::join!(service.get(SettingId::AncMode), respond(&mut device, 0x60, &[0x02]));
+        read.unwrap();
+        assert!(start.elapsed() >= ANC_MODE_SETTLE_TIME);
+    }
+
+    /// Does not wait for each value if the device does not respond at all.
+    #[tokio::test(start_paused = true)]
+    async fn test_read_many_silent() {
+        use crate::generic::Property;
+
+        let (service, mut device) = setup();
+        let _ = tokio::join!(service.model(), respond(&mut device, 0x00, &[0x02]));
+
+        let properties = Property::supported(Model::Amiron300, SettingId::supported(Model::Amiron300));
+        let start = Instant::now();
+        let values = service.read_properties(&properties).await;
+
+        assert_eq!(values.len(), properties.len());
+        assert!(values.iter().all(|v| v.as_ref().is_err_and(|err| err.is_timeout())));
+        assert!(start.elapsed() <= Silence::LIMIT * gaia::client::DEFAULT_TIMEOUT);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1255,6 +1579,80 @@ mod test {
         assert!(matches!(result, Err(Error::Unsupported)));
     }
 
+    /// The actions of a bud that cannot be reached are reported as none.
+    #[tokio::test]
+    async fn test_touch_controls_unreachable() {
+        use crate::controls::Gesture;
+        use futures::FutureExt;
+
+        let (service, mut device) = setup();
+        let left = Slot::new(Side::Left, Gesture::DoubleTap);
+        let right = Slot::new(Side::Right, Gesture::DoubleTap);
+
+        let _ = tokio::join!(service.model(), respond(&mut device, 0x00, &[0x02]));
+
+        // Battery levels with the left bud in the case, and with both buds.
+        const ONE: [u8; 3] = [0xff, 0x5a, 0x19];
+        const BOTH: [u8; 3] = [0x5f, 0x5a, 0x19];
+
+        // It may also be put into the case, or taken out, in the meantime.
+        for (before, after) in [(ONE, ONE), (ONE, BOTH), (BOTH, ONE)] {
+            let device_side = async |device: &mut Device| {
+                respond(device, 0x06, &before).await;
+                respond(device, 0x59, &[0x01, 0x00, 0x21, 0x02]).await;
+                respond(device, 0x06, &after).await;
+            };
+
+            let (controls, ()) = tokio::join!(service.reachable_touch_controls(), device_side(&mut device));
+            assert_eq!(controls.unwrap().slots, [(right, Action::NextTrack)]);
+
+            // Changing the ones of the other bud would write these as well.
+            let result = service.set_touch_control(right, Action::PlayPause);
+            let (result, ()) = tokio::join!(result, device_side(&mut device));
+            assert!(matches!(result, Err(Error::Unavailable)));
+            assert!(device.next().now_or_never().is_none());
+        }
+
+        // Both buds can be reached.
+        let device_side = async {
+            respond(&mut device, 0x06, &BOTH).await;
+            respond(&mut device, 0x59, &[0x01, 0x07, 0x21, 0x02]).await;
+            respond(&mut device, 0x06, &BOTH).await;
+            respond(&mut device, 0x5a, &[]).await
+        };
+        let (result, written) = tokio::join!(service.set_touch_control(left, Action::PlayPause), device_side);
+        result.unwrap();
+        assert_eq!(&written.payload[..], [0x01, 0x01, 0x21, 0x02]);
+    }
+
+    #[tokio::test]
+    async fn test_set_custom_eq_no_partner() {
+        use airoha::race::{self, FrameKind};
+        use futures::FutureExt;
+
+        let (host, device) = tokio::io::duplex(1024);
+        let mut client = Client::new(gaia::Codec::new(4).wrap(host));
+        let (race, mut port) = race::channel();
+        let service = Service::new(client.handle()).with_race(race);
+        tokio::spawn(async move { client.run().await });
+        let mut device = gaia::Codec::new(4).wrap(device);
+
+        let fake = async {
+            respond(&mut device, 0x00, &[0x02]).await;
+
+            let destinations = port.outgoing.recv().await.unwrap();
+            assert_eq!(destinations.command, race::CMD_RELAY_DESTINATIONS);
+            port.incoming.send(race::Frame::new(FrameKind::Response, 0x0d00, &[0x00, 0x00][..])).unwrap();
+        };
+
+        let (result, ()) = tokio::join!(service.set_custom_eq(&[1.0, 0.0, 0.0, 0.0, 0.0]), fake);
+        assert!(matches!(result, Err(Error::Peq(airoha::peq::Error::NoPartner))));
+
+        // Neither the preset nor the curve has been changed.
+        assert!(device.next().now_or_never().is_none());
+        assert!(port.outgoing.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn test_preview_custom_eq() {
         use airoha::peq::{self, FilterType, UiBand, UiData};
@@ -1303,16 +1701,27 @@ mod test {
 
             let ui_frame = port.outgoing.recv().await.unwrap();
             let coefficients = port.outgoing.recv().await.unwrap();
+
+            // The preset is only changed after that, as the curve would replace
+            // it otherwise.
+            let early = tokio::time::timeout(Duration::from_millis(20), device.next()).await;
+            assert!(early.is_err());
             port.incoming.send(race::Frame::new(FrameKind::Response, 0x0e03, &[0x00][..])).unwrap();
+            respond(&mut device, 0x45, &[0x00]).await;
 
             (ui_frame, coefficients)
         };
 
-        let (result, (ui_frame, coefficients)) = tokio::join!(
+        let (result, preset, (ui_frame, coefficients)) = tokio::join!(
             service.preview_custom_eq(&[6.0, 0.0, 0.0, 0.0, -1.5]),
+            async {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                service.set(SettingValue::EqPreset(crate::types::EqPreset::Off)).await
+            },
             fake,
         );
         result.unwrap();
+        preset.unwrap();
 
         // UI data with the new gains and a rescale value of 0, twice.
         assert_eq!(ui_frame.command, 0x0e2b);

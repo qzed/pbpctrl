@@ -20,12 +20,19 @@
 
 mod common;
 
+use std::pin::pin;
+use std::time::Duration;
+
 use anyhow::{Context, Result, bail};
 
 use airoha::peq::Stored;
 use airoha::race::Target;
 use beyerdynamic::Service;
 use beyerdynamic::controls::{Action, Gesture, MediaControl, Side, Slot, VoicePrompts};
+
+
+/// Time limit for completing a command after the connection has been closed.
+const CLOSED_TIMEOUT: Duration = Duration::from_secs(1);
 
 
 fn main() -> Result<()> {
@@ -43,12 +50,20 @@ async fn run() -> Result<()> {
     let (mut client, race) = common::connect(&args[0]).await?;
     let service = Service::new(client.handle()).with_race(race.clone());
 
+    let mut command = pin!(command(&service, &race, &args[1], &args[2..]));
+
     tokio::select! {
         res = client.run() => {
+            // The AMIRON 300 closes the connection after renaming it, which the
+            // command is told right away.
+            if let Ok(Ok(())) = tokio::time::timeout(CLOSED_TIMEOUT, command).await {
+                return Ok(());
+            }
+
             res?;
             bail!("client terminated unexpectedly");
         },
-        res = command(&service, &race, &args[1], &args[2..]) => res?,
+        res = &mut command => res?,
     }
 
     client.terminate().await?;
@@ -60,7 +75,12 @@ async fn command(service: &Service, race: &airoha::race::Handle, command: &str, 
         ("name", [name]) => {
             println!("Renaming to '{name}'");
             service.set_name(name).await?;
-            println!("Name: {}", service.name().await?);
+
+            if service.name_disconnects().await? {
+                println!("The device restarts, connect it again to read its name");
+            } else {
+                println!("Name: {}", service.name().await?);
+            }
         },
         ("voice-prompt", [name, state]) => {
             let model = service.model().await?;
@@ -95,12 +115,7 @@ async fn command(service: &Service, race: &airoha::race::Handle, command: &str, 
                 println!("Warning: the app does not offer {action} for {gesture} on the {model}");
             }
 
-            let mut controls = service.touch_controls().await?;
-            if !controls.set(slot, action) {
-                bail!("the device does not have {slot}");
-            }
-
-            service.set_touch_controls(&controls).await?;
+            service.set_touch_control(slot, action).await?;
 
             let action = service.touch_controls().await?.get(slot);
             println!("{slot}: {}", action.map(|a| a.to_string()).unwrap_or_default());

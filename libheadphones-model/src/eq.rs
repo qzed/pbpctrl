@@ -1,54 +1,7 @@
-//! Custom EQ.
-
-use crate::value::{on_step, Value};
-use crate::PropertyId;
+//! Bands of an EQ, see [`ValueKind::Gains`](crate::ValueKind::Gains).
 
 
-/// What the custom EQ of a device offers, see
-/// [`Features::equalizer`](crate::Features::equalizer).
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct EqualizerInfo {
-    /// Bands, from low to high frequencies. Gains are given in this order.
-    pub bands: Vec<EqBandInfo>,
-
-    /// Lowest gain offered, in dB.
-    pub min: f32,
-
-    /// Highest gain offered, in dB.
-    pub max: f32,
-
-    /// Steps of the gains offered, in dB, if the vendor uses any.
-    pub step: Option<f32>,
-
-    /// Whether gains can be applied without storing them, see
-    /// `Device::preview_equalizer`.
-    pub preview: bool,
-
-    /// Property and value that select the custom EQ, if it is one of several
-    /// presets, e.g. `eq-preset` set to `custom`. The gains only apply while
-    /// it is selected. Storing gains selects it.
-    pub selected_by: Option<(PropertyId, Value)>,
-}
-
-impl EqualizerInfo {
-    /// Whether the given gains are offered: one for each band, each offered.
-    pub fn accepts(&self, gains: &[f32]) -> bool {
-        gains.len() == self.bands.len() && gains.iter().all(|g| self.contains(*g))
-    }
-
-    /// Whether the given gain is offered.
-    pub fn contains(&self, gain: f32) -> bool {
-        if !(self.min..=self.max).contains(&gain) {
-            return false;
-        }
-
-        self.step.is_none_or(|step| on_step(gain.into(), self.min.into(), step.into()))
-    }
-}
-
-
-/// Description of a band of the custom EQ.
+/// Description of a band of an EQ.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EqBandInfo {
@@ -81,29 +34,6 @@ pub fn frequency_label(frequency: f32) -> String {
 #[cfg(test)]
 mod test {
     use super::*;
-
-    #[test]
-    fn test_contains() {
-        let bands = vec![EqBandInfo::with_frequency(100.0), EqBandInfo::with_frequency(1000.0)];
-        let info = EqualizerInfo { bands, min: -6.0, max: 6.0, step: Some(0.5), preview: false, selected_by: None };
-        assert!(info.contains(-6.0));
-        assert!(info.contains(2.5));
-        assert!(!info.contains(2.4));
-        assert!(!info.contains(6.5));
-
-        assert!(info.accepts(&[0.0, 2.5]));
-        assert!(!info.accepts(&[0.0, 2.4]));
-        assert!(!info.accepts(&[0.0]));
-        assert!(!info.accepts(&[0.0, 0.0, 0.0]));
-
-        let info = EqualizerInfo { step: None, ..info };
-        assert!(info.contains(2.4));
-
-        // Steps not exactly representable as `f32`.
-        let info = EqualizerInfo { step: Some(0.1), ..info };
-        assert!(info.contains(0.3));
-        assert!(!info.contains(0.35));
-    }
 
     #[test]
     fn test_frequency_label() {

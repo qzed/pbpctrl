@@ -90,6 +90,18 @@ impl Link {
         LINKS.with_borrow_mut(|links| links.get_mut(&key).map(f))
     }
 
+    /// Find a channel that is not used any more, but has not been closed yet. Returns
+    /// a receiver that is notified once it has been.
+    fn next_unused() -> Option<oneshot::Receiver<()>> {
+        LINKS.with_borrow_mut(|links| {
+            let link = links.values_mut().find(|link| link.closing || !link.used)?;
+
+            let (tx, rx) = oneshot::channel();
+            link.closed.push(tx);
+            Some(rx)
+        })
+    }
+
     /// Opening the channel has been completed or has failed.
     fn opened(key: u64, result: Result<u16>) {
         let link = Self::with(key, |link| Some((link.opened.take()?, link.used)));
@@ -140,10 +152,15 @@ impl Link {
     }
 }
 
-/// Whether there are any channels that are not used any more, but have not been
-/// closed yet. Has to be called on the main thread.
-pub fn has_unused() -> bool {
-    LINKS.with_borrow(|links| links.values().any(|link| link.closing || !link.used))
+/// Wait until all channels that are not used any more have been closed.
+pub async fn wait_unused() -> Result<()> {
+    // Channels are released via the main thread, in order. So this already knows about
+    // all that have been released before.
+    while let Some(closed) = on_main(Link::next_unused).await? {
+        let _ = closed.await;
+    }
+
+    Ok(())
 }
 
 
@@ -214,10 +231,9 @@ impl Handle {
         // SAFETY: We are on the main thread. The delegate implements the correct
         // protocol and is removed from the channel before it is released.
         //
-        // Note: According to its documentation, this returns an owned reference.
-        // The bindings do not consider this, so we may leak the (closed) channel.
-        // As the system holds on to it either way, prefer this over the risk of
-        // releasing it too often.
+        // Note: According to its documentation, this returns an owned reference, which
+        // we would have to release. This is not the case (as of macOS 27.3): the system
+        // releases the channel some time after it has been closed.
         let mut channel = None;
         let status = unsafe {
             device.openRFCOMMChannelAsync_withChannelID_delegate(Some(&mut channel), id, Some(&delegate))

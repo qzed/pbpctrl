@@ -19,4 +19,8 @@ pub enum Change {
 
     /// Battery levels have changed.
     Battery(Battery),
+
+    /// Changes may have been missed, so any value may have changed. Read them
+    /// again.
+    Missed,
 }

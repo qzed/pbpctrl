@@ -103,19 +103,14 @@ impl StateId {
     /// Short human-readable name of this state.
     pub fn label(&self) -> &'static str {
         match self {
-            Self::LeftInCase => "Left bud in case",
-            Self::RightInCase => "Right bud in case",
+            Self::LeftInCase | Self::RightInCase => "In case",
             Self::LowLatency => "Low latency mode",
             Self::OtherDevicePlaying => "Other device playing",
             Self::Volume => "Volume",
-            Self::LeftDailyExposure => "Left bud: exposure in the last 24 hours",
-            Self::LeftWeeklyExposure => "Left bud: exposure in the last 7 days",
-            Self::RightDailyExposure => "Right bud: exposure in the last 24 hours",
-            Self::RightWeeklyExposure => "Right bud: exposure in the last 7 days",
-            Self::LeftDailyDose => "Left bud: sound dose in the last 24 hours",
-            Self::LeftWeeklyDose => "Left bud: sound dose in the last 7 days",
-            Self::RightDailyDose => "Right bud: sound dose in the last 24 hours",
-            Self::RightWeeklyDose => "Right bud: sound dose in the last 7 days",
+            Self::LeftDailyExposure | Self::RightDailyExposure => "Last 24 hours",
+            Self::LeftWeeklyExposure | Self::RightWeeklyExposure => "Last 7 days",
+            Self::LeftDailyDose | Self::RightDailyDose => "Sound dose in the last 24 hours",
+            Self::LeftWeeklyDose | Self::RightWeeklyDose => "Sound dose in the last 7 days",
         }
     }
 
@@ -146,18 +141,18 @@ impl StateId {
     }
 
     /// Whether changes of this state are reported, see
-    /// [`Service::events`](crate::Service::events). The placement of the buds
-    /// and the low latency mode are part of the runtime information the buds
-    /// send, other states have to be read again.
+    /// [`Service::events`](crate::Service::events). Others have to be read
+    /// again.
     pub fn notifies(&self) -> bool {
-        matches!(self, Self::LeftInCase | Self::RightInCase | Self::LowLatency)
+        matches!(self, Self::LeftInCase | Self::RightInCase | Self::LowLatency | Self::OtherDevicePlaying)
     }
 
     /// Group this state belongs to.
     pub fn group(&self) -> Group {
         match self {
-            Self::LeftInCase | Self::RightInCase => Group::Device,
-            Self::LowLatency | Self::OtherDevicePlaying => Group::Connection,
+            Self::LeftInCase | Self::RightInCase => Group::Case,
+            Self::LowLatency => Group::Sound,
+            Self::OtherDevicePlaying => Group::Source,
             Self::Volume
             | Self::LeftDailyExposure
             | Self::LeftWeeklyExposure
@@ -170,10 +165,21 @@ impl StateId {
         }
     }
 
-    /// Whether this state is only of interest for details, e.g. the sound
-    /// dose, which the exposure shows relative to the recommended limit.
-    pub fn is_advanced(&self) -> bool {
-        matches!(self, Self::LeftDailyDose | Self::LeftWeeklyDose | Self::RightDailyDose | Self::RightWeeklyDose)
+    /// Whether this is about the left bud, the right bud, or neither of them.
+    pub fn is_left(&self) -> Option<bool> {
+        match self {
+            Self::LeftInCase
+            | Self::LeftDailyExposure
+            | Self::LeftWeeklyExposure
+            | Self::LeftDailyDose
+            | Self::LeftWeeklyDose => Some(true),
+            Self::RightInCase
+            | Self::RightDailyExposure
+            | Self::RightWeeklyExposure
+            | Self::RightDailyDose
+            | Self::RightWeeklyDose => Some(false),
+            Self::LowLatency | Self::OtherDevicePlaying | Self::Volume => None,
+        }
     }
 }
 
@@ -230,7 +236,6 @@ impl StateValue {
             Self::RightWeeklyDose(_) => StateId::RightWeeklyDose,
         }
     }
-
 }
 
 impl fmt::Display for StateValue {

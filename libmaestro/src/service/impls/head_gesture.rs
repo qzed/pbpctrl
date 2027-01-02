@@ -35,17 +35,17 @@ impl HeadGestureService {
     }
 
     pub async fn start_detection(&mut self) -> Result<(), Error> {
-        self.rpc_start_detection.call(&mut self.client, self.channel_id, 0, StartHeadGestureDetectionMsg {})?
+        self.rpc_start_detection.call(&mut self.client, self.channel_id, StartHeadGestureDetectionMsg {})?
             .result().await
     }
 
     pub async fn end_detection(&mut self) -> Result<(), Error> {
-        self.rpc_end_detection.call(&mut self.client, self.channel_id, 0, EndHeadGestureDetectionMsg {})?
+        self.rpc_end_detection.call(&mut self.client, self.channel_id, EndHeadGestureDetectionMsg {})?
             .result().await
     }
 
     pub fn subscribe_to_results(&mut self) -> Result<StreamResponse<HeadGestureResult>, Error> {
-        self.rpc_sub_results.call(&mut self.client, self.channel_id, 0, SubscribeToHeadGestureResultsMsg {})
+        self.rpc_sub_results.call(&mut self.client, self.channel_id, SubscribeToHeadGestureResultsMsg {})
     }
 }
 

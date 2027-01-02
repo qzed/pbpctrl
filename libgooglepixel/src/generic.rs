@@ -4,21 +4,28 @@
 //!
 //! IDs and names are the ones of this crate, e.g. [`SettingId::name`].
 
+use std::time::Duration;
+
+use futures::stream::BoxStream;
+use futures::StreamExt;
+
 use headphones_model as generic;
 use headphones_model::{
-    Access, ActionInfo, Change, Choice, ChoiceName, Condition, Description, EqBandInfo, EqualizerInfo, Features,
-    FieldId, FieldInfo, FormFactor, GroupId, GroupInfo, MonitorInfo, Part, PropertyId, PropertyInfo, Record,
-    Unit, Value, ValueKind, known,
+    Access, ActionInfo, Change, Choice, ChoiceName, Condition, Description, EqBandInfo, FieldId,
+    FieldInfo, FormFactor, GroupId, GroupInfo, Info, MonitorInfo, Part, Prominence, PropertyId, PropertyInfo,
+    Record, Requirement, Unit, Value, ValueKind, known,
 };
 
 use maestro::pwrpc::Status;
 use maestro::service::settings::{self as raw, AncState, RegularActionTarget};
 use num_enum::FromPrimitive;
+use tokio_util::sync::CancellationToken;
 
-use crate::extras::{ActionId, BudSeal, HeadGesture, HeadGestureKind, MonitorId, SealTest, SealVerdict};
+use crate::extras::{ActionId, BudFit, HeadGesture, HeadGestureKind, MonitorId, FitTest, FitVerdict};
+use crate::service::Silence;
 use crate::settings::{loop_mode, loop_modes, Group, InvalidValue, SettingId, SettingValue, Values};
 use crate::states::{StateId, StateValue};
-use crate::types::{self, Battery, ChargingState};
+use crate::types::{self, Battery, ChargingState, EQ_BANDS, EQ_GAIN_RANGE, EQ_PRESETS};
 use crate::{Error, Event, Model, Service};
 
 
@@ -27,21 +34,22 @@ impl Service {
     pub async fn describe(&self) -> Result<Description, Error> {
         let model = self.model().await?;
 
-        let mut properties: Vec<_> = self.supported_settings().await?.iter()
-            .map(|id| id.info(model))
-            .collect();
+        let settings = self.supported_settings().await?;
+        let states = self.supported_states().await?;
 
-        properties.extend(self.supported_states().await?.iter().map(StateId::info));
+        let properties: Vec<_> = Property::supported(&settings, states).iter()
+            .map(|property| property.info(model))
+            .collect();
 
         let actions: Vec<_> = ActionId::supported(model).iter().map(ActionId::info).collect();
         let monitors: Vec<_> = MonitorId::supported(model).iter().map(MonitorId::info).collect();
         let details = details();
 
         // Groups used, in the order of this crate.
-        let used: Vec<_> = properties.iter().map(|p| &p.group)
-            .chain(actions.iter().map(|a| &a.group))
-            .chain(monitors.iter().map(|m| &m.group))
-            .chain(details.iter().map(|f| &f.group))
+        let used: Vec<_> = properties.iter().map(|p| &p.info.group)
+            .chain(actions.iter().map(|a| &a.info.group))
+            .chain(monitors.iter().map(|m| &m.info.group))
+            .chain(details.iter().map(|f| &f.info.group))
             .flatten()
             .collect();
 
@@ -57,26 +65,130 @@ impl Service {
                 model => generic::Model::Known(model.to_string()),
             },
             form_factor: Some(FormFactor::Earbuds),
-            features: Features {
-                battery: true,
-                equalizer: Some(EqualizerInfo {
-                    bands: types::EQ_BANDS.iter()
-                        .map(|name| EqBandInfo { label: (*name).into(), frequency: None })
-                        .collect(),
-                    min: *types::EQ_GAIN_RANGE.start(),
-                    max: *types::EQ_GAIN_RANGE.end(),
-                    step: None,
-                    preview: false,
-                    selected_by: None,
-                }),
-                changes: true,
-            },
             properties,
             actions,
             monitors,
             details,
             groups,
         })
+    }
+
+    /// Read a property.
+    pub async fn read_property(&self, property: Property) -> Result<Value, Error> {
+        self.read_properties(&[property]).await.pop().unwrap_or(Err(Error::NoData))
+    }
+
+    /// Read several properties, in the given order. Properties stored
+    /// together, e.g. both touch and hold gestures, are read once.
+    pub async fn read_properties(&self, properties: &[Property]) -> Vec<Result<Value, Error>> {
+        let mut silence = Silence::default();
+
+        let settings: Vec<_> = properties.iter()
+            .filter_map(|p| if let Property::Setting(id) = p { Some(*id) } else { None })
+            .collect();
+        let mut settings = self.get_many_until(&settings, &mut silence).await.into_iter();
+
+        let states: Vec<_> = properties.iter()
+            .filter_map(|p| if let Property::State(id) = p { Some(*id) } else { None })
+            .collect();
+        let mut states = self.states_until(&states, &mut silence).await.into_iter();
+
+        let mut gains: Option<Vec<f32>> = None;
+        let mut values = Vec::with_capacity(properties.len());
+
+        for property in properties {
+            let value = match property {
+                Property::Setting(_) => settings.next().unwrap_or(Err(Error::NoData)).map(|value| value.to_value()),
+                Property::State(_) => states.next().unwrap_or(Err(Error::NoData)).map(|value| value.to_value()),
+                Property::EqPreset | Property::CustomEq => {
+                    let result = match &gains {
+                        Some(gains) => Ok(gains.clone()),
+                        None => silence.read(self.custom_eq()).await
+                            .map(|bands| bands.into_iter().map(|band| band.gain).collect())
+                            .inspect(|read| gains = Some(Clone::clone(read))),
+                    };
+
+                    result.map(|gains| match property {
+                        Property::EqPreset => preset_value(&gains),
+                        _ => Value::Gains(gains),
+                    })
+                },
+            };
+
+            values.push(value);
+        }
+
+        values
+    }
+
+    /// Change a property. The value must have the right type, but is not
+    /// checked against the offered values.
+    pub async fn write_property(&self, property: Property, value: &Value) -> Result<(), Error> {
+        match (property, value) {
+            (Property::Setting(id), value) => self.set(id.from_value(value)?).await,
+            (Property::EqPreset, Value::Choice(number)) => {
+                let preset = EQ_PRESETS.iter().zip(1..).find(|(_, n)| n == number);
+                let (preset, _) = preset.ok_or(Error::InvalidValue)?;
+                self.set_custom_eq(&preset.gains).await
+            },
+            (Property::CustomEq, Value::Gains(gains)) => self.set_custom_eq(gains).await,
+            (Property::State(_), _) => Err(Error::Unsupported),
+            _ => Err(Error::InvalidValue),
+        }
+    }
+
+    /// Run an action, see [`ActionId::info`] for its parameters and result.
+    pub async fn run_action(
+        &self,
+        id: &generic::ActionId,
+        params: &Record,
+        stop: CancellationToken,
+    ) -> Result<Record, Error> {
+        match id.parse().map_err(|_| Error::Unsupported)? {
+            ActionId::TakeAudio => self.take_audio(stop).await?,
+            ActionId::TakeAudioEnd => self.end_take_audio().await?,
+            ActionId::EartipFitTest => {
+                let sound = params.get(&known::param::SOUND) == Some(&Value::Bool(true));
+                return Ok(self.test_eartip_fit(sound, stop).await?.to_record());
+            },
+            ActionId::EartipFitTestEnd => self.end_eartip_fit_test().await?,
+            ActionId::HeadGesturesEnd => self.end_head_gestures().await?,
+            ActionId::MicMuteEnd => self.end_mic_mute().await?,
+        }
+
+        Ok(Record::new())
+    }
+
+    /// Start monitoring, see [`MonitorId::info`] for the parameters and the
+    /// fields of the records.
+    pub async fn start_monitor(
+        &self,
+        id: &generic::MonitorId,
+        params: &Record,
+        stop: CancellationToken,
+    ) -> Result<BoxStream<'static, Result<Record, Error>>, Error> {
+        let records = match id.parse().map_err(|_| Error::Unsupported)? {
+            MonitorId::HeadGestures => self.head_gestures(stop).await?
+                .map(|gesture| gesture.map(|gesture| gesture.to_record()))
+                .boxed(),
+            MonitorId::MicMute => {
+                let muted = params.get(&PARAM_MUTED) == Some(&Value::Bool(true));
+
+                self.mic_mute(muted, stop).await?
+                    .map(|muted| muted.map(mute_record))
+                    .boxed()
+            },
+            MonitorId::Volume => self.volume(stop).await?
+                .map(|volume| volume.map(volume_record))
+                .boxed(),
+        };
+
+        Ok(records)
+    }
+
+    /// Battery levels of the buds and the case.
+    pub async fn battery_levels(&self) -> Result<generic::Battery, Error> {
+        Ok(self.battery().await?.into())
     }
 
     /// Firmware versions, serial numbers, and hardware details of the buds,
@@ -88,7 +200,7 @@ impl Service {
         let mut details = Record::new();
         let mut text = |id: FieldId, text: String| {
             if !text.is_empty() {
-                details.push(id, Value::Text(text));
+                details.set(id, Value::Text(text));
             }
         };
 
@@ -142,10 +254,10 @@ pub fn details() -> Vec<FieldInfo> {
     parts.into_iter().map(firmware_info)
         .chain(parts.into_iter().map(serial_number_info))
         .chain([
-            FieldInfo::text(DETAIL_SKU, "SKU"),
-            FieldInfo::text(DETAIL_HARDWARE_BUDS, "Hardware version (buds)"),
-            FieldInfo::text(DETAIL_HARDWARE_CASE, "Hardware version (case)"),
-        ].map(|field| FieldInfo { group: Some(Group::Hardware.id()), ..field }))
+            (DETAIL_SKU, "SKU"),
+            (DETAIL_HARDWARE_BUDS, "Hardware version (buds)"),
+            (DETAIL_HARDWARE_CASE, "Hardware version (case)"),
+        ].map(|(id, label)| known::detail::text(id, Info::new(label).group(Group::Hardware.id()))))
         .collect()
 }
 
@@ -163,10 +275,12 @@ impl From<Error> for generic::Error {
             Error::Rpc(ref rpc) => match rpc.code() {
                 _ if err.is_connection_lost() => Self::connection_lost(err),
                 Status::DeadlineExceeded => Self::NoResponse,
+                Status::Unavailable => Self::Unavailable,
                 Status::Cancelled | Status::Internal | Status::DataLoss | Status::Ok => Self::backend(err),
                 _ => Self::rejected(err),
             },
-            Error::NoData => Self::backend(err),
+            Error::NotSwitched => Self::rejected(err),
+            Error::NoData | Error::Ended => Self::backend(err),
         }
     }
 }
@@ -176,12 +290,15 @@ impl Group {
     /// ID of this group, one of the well-known groups.
     pub fn id(&self) -> GroupId {
         match self {
-            Self::NoiseControl => known::group::NOISE_CONTROL,
+            Self::Source => known::group::SOURCE,
             Self::Sound => known::group::SOUND,
-            Self::Controls => known::group::CONTROLS,
+            Self::NoiseControl => known::group::NOISE_CONTROL,
+            Self::Equalizer => known::group::EQUALIZER,
+            Self::TouchControls => known::group::TOUCH_CONTROLS,
             Self::Calls => known::group::CALLS,
             Self::Hearing => known::group::HEARING,
-            Self::Connection => known::group::CONNECTION,
+            Self::Wearing => known::group::WEARING,
+            Self::Case => known::group::CASE,
             Self::Device => known::group::DEVICE,
             Self::Firmware => known::group::FIRMWARE,
             Self::SerialNumbers => known::group::SERIAL_NUMBERS,
@@ -192,6 +309,124 @@ impl Group {
     pub fn info(&self) -> GroupInfo {
         GroupInfo { id: self.id(), label: self.label().into(), description: None }
     }
+}
+
+
+/// Property of the buds in the generic model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Property {
+    Setting(SettingId),
+    State(StateId),
+
+    /// Preset of the EQ, see [`EQ_PRESETS`]. The buds only store gains, so
+    /// this is the preset with the gains of the custom EQ.
+    EqPreset,
+
+    /// Gains of the custom EQ, see [`Service::custom_eq`].
+    CustomEq,
+}
+
+/// Choice of [`Property::EqPreset`] for gains that are not those of a preset.
+/// Presets are numbered from one.
+const PRESET_CUSTOM: u32 = 0;
+
+impl Property {
+    /// Properties for the given supported settings and states, in the order
+    /// to show them.
+    pub fn supported(settings: &[SettingId], states: &[StateId]) -> Vec<Property> {
+        states.iter().copied().map(Property::State)
+            .chain([Property::EqPreset, Property::CustomEq])
+            .chain(settings.iter().copied().map(Property::Setting))
+            .collect()
+    }
+
+    /// The property with the given ID.
+    pub fn from_id(id: &str) -> Option<Property> {
+        Property::supported(&SettingId::ALL, &StateId::ALL).into_iter().find(|property| property.id() == id)
+    }
+
+    /// ID of this property, a well-known one where it applies.
+    pub fn id(&self) -> PropertyId {
+        match self {
+            Self::Setting(id) => id.id(),
+            Self::State(id) => id.id(),
+            Self::EqPreset => known::property::EQ_PRESET,
+            Self::CustomEq => known::property::CUSTOM_EQ,
+        }
+    }
+
+    /// Description of this property on the given model.
+    pub fn info(&self, model: Model) -> PropertyInfo {
+        let info = |label: &str, description: &str| {
+            Info::new(label)
+                .description(description)
+                .group(Group::Equalizer.id())
+                .prominence(Prominence::Main)
+        };
+
+        // Both are derived from the same gains, whose changes are reported.
+        let access = Access::SETTING.notify(true);
+
+        match self {
+            Self::Setting(id) => id.info(model),
+            Self::State(id) => id.info(),
+            Self::EqPreset => {
+                let custom = Choice {
+                    number: PRESET_CUSTOM,
+                    name: known::choice::CUSTOM,
+                    label: "Custom".into(),
+                    description: Some("Other gains, set via the custom EQ.".into()),
+                    read_only: true,
+                };
+
+                let presets = EQ_PRESETS.iter().zip(1..)
+                    .map(|(preset, number)| Choice {
+                        number,
+                        name: ChoiceName::from_static(preset.name),
+                        label: preset.label.into(),
+                        description: None,
+                        read_only: false,
+                    })
+                    .chain([custom])
+                    .collect();
+
+                PropertyInfo {
+                    affects: vec![Self::CustomEq.id()],
+                    ..PropertyInfo::new(
+                        self.id(),
+                        info("EQ preset", "Sound profile. Replaces the gains of the custom EQ."),
+                        ValueKind::Choice(presets),
+                        access,
+                    )
+                }
+            },
+            Self::CustomEq => PropertyInfo {
+                affects: vec![Self::EqPreset.id()],
+                ..PropertyInfo::new(
+                    self.id(),
+                    info("Custom EQ", "Gains of the EQ."),
+                    ValueKind::Gains {
+                        bands: EQ_BANDS.iter()
+                            .map(|name| EqBandInfo { label: (*name).into(), frequency: None })
+                            .collect(),
+                        min: *EQ_GAIN_RANGE.start(),
+                        max: *EQ_GAIN_RANGE.end(),
+                        step: None,
+                    },
+                    access,
+                )
+            },
+        }
+    }
+}
+
+/// Value of [`Property::EqPreset`] for the given gains.
+fn preset_value(gains: &[f32]) -> Value {
+    let number = EQ_PRESETS.iter().zip(1..)
+        .find(|(preset, _)| preset.matches(gains))
+        .map_or(PRESET_CUSTOM, |(_, number)| number);
+
+    Value::Choice(number)
 }
 
 
@@ -206,16 +441,44 @@ impl SettingId {
 
     /// Description of this setting on the given model.
     pub fn info(&self, model: Model) -> PropertyInfo {
+        let info = Info {
+            part: match self {
+                Self::HoldLeft => Some(Part::Left),
+                Self::HoldRight => Some(Part::Right),
+                _ => None,
+            },
+            prominence: match self {
+                Self::AncMode => Prominence::Main,
+                Self::BedtimeModeActive => Prominence::Detail,
+                id if id.is_internal() => Prominence::Internal,
+                _ => Prominence::Normal,
+            },
+            relevant_when: self.relevant_when(),
+            ..Info::new(self.label()).description(self.description()).group(self.group().id())
+        };
+
         PropertyInfo {
-            id: self.id(),
-            label: self.label().into(),
-            description: Some(self.description().into()),
-            group: Some(self.group().id()),
-            kind: self.kind(model),
-            access: Access::SETTING.notify(self.notifies()),
-            disconnects: false,
-            advanced: self.is_internal(),
             writable_when: self.writable_when(model),
+            ..PropertyInfo::new(self.id(), info, self.kind(model), Access::SETTING.notify(self.notifies()))
+        }
+    }
+
+    /// Condition under which this setting is of any use.
+    fn relevant_when(&self) -> Option<Condition> {
+        let is = |value: SettingValue| Condition::is(value.id().id(), value.to_value());
+        let gestures = is(SettingValue::Gestures(true));
+
+        match self {
+            Self::HoldLeft | Self::HoldRight => Some(gestures),
+            // Used by touch and hold, if either side switches the mode.
+            Self::AncGestureLoop => Some(Condition::All(vec![
+                gestures,
+                Condition::Any(vec![
+                    is(SettingValue::HoldLeft(RegularActionTarget::AncControl)),
+                    is(SettingValue::HoldRight(RegularActionTarget::AncControl)),
+                ]),
+            ])),
+            _ => None,
         }
     }
 
@@ -233,7 +496,7 @@ impl SettingId {
                 number: ANC_INACTIVE,
                 name: ChoiceName::from_static("inactive"),
                 label: "Inactive".into(),
-                description: Some("No bud is worn, as detected with in-ear detection (wear-detection) on.".into()),
+                description: Some("No bud is worn, as detected with in-ear detection on.".into()),
                 read_only: true,
             });
             return ValueKind::Choice(choices);
@@ -247,7 +510,7 @@ impl SettingId {
                 unit: None,
             },
             Values::List(values) => ValueKind::Choice(choices(values)),
-            Values::Flags { values, min } => ValueKind::Flags { choices: choices(values), min },
+            Values::Flags { values, min } => ValueKind::Flags { choices: choices(values), min: min as u32 },
         }
     }
 
@@ -314,9 +577,18 @@ fn choice(value: &SettingValue) -> Option<Choice> {
         return None;
     };
 
+    // The buds call some modes differently.
+    let name = match value {
+        SettingValue::AncMode(AncState::Off) => known::choice::OFF,
+        SettingValue::AncMode(AncState::Active) => known::choice::ANC,
+        SettingValue::AncMode(AncState::Aware) => known::choice::TRANSPARENCY,
+        SettingValue::AncMode(AncState::Adaptive) => known::choice::ADAPTIVE,
+        value => ChoiceName::new(value.to_string()).ok()?,
+    };
+
     Some(Choice {
         number,
-        name: ChoiceName::new(value.to_string()).ok()?,
+        name,
         label: value.label(),
         description: value.description().map(Into::into),
         read_only: false,
@@ -328,15 +600,17 @@ const ANC_INACTIVE: u32 = 0;
 
 impl SettingId {
     /// Condition under which this setting can be changed on the given model.
-    fn writable_when(&self, model: Model) -> Option<Condition> {
+    fn writable_when(&self, model: Model) -> Option<Requirement> {
         let Values::List(modes) = self.values(model) else {
             return None;
         };
 
         match self {
-            Self::AncMode => Some(Condition {
-                property: self.id(),
-                values: modes.iter().map(SettingValue::to_value).collect(),
+            Self::AncMode => Some(Requirement {
+                condition: Condition::Is {
+                    property: self.id(),
+                    values: modes.iter().map(SettingValue::to_value).collect(),
+                },
                 reason: "Requires a bud to be worn.".into(),
             }),
             _ => None,
@@ -358,22 +632,32 @@ impl StateId {
     pub fn id(&self) -> PropertyId {
         match self {
             Self::LowLatency => known::property::LOW_LATENCY,
+            Self::OtherDevicePlaying => known::property::OTHER_DEVICE_PLAYING,
             id => PropertyId::from_static(id.name()),
         }
     }
 
     /// Description of this state.
     pub fn info(&self) -> PropertyInfo {
-        PropertyInfo {
-            id: self.id(),
-            label: self.label().into(),
-            description: Some(self.description().into()),
-            group: Some(self.group().id()),
-            kind: self.kind(),
-            access: Access::STATE.notify(self.notifies()),
-            disconnects: false,
-            advanced: self.is_advanced(),
-            writable_when: None,
+        let info = Info {
+            part: self.is_left().map(|left| if left { Part::Left } else { Part::Right }),
+            prominence: self.prominence(),
+            ..Info::new(self.label()).description(self.description()).group(self.group().id())
+        };
+
+        PropertyInfo::new(self.id(), info, self.kind(), Access::STATE.notify(self.notifies()))
+    }
+
+    /// How prominently to show this state.
+    fn prominence(&self) -> Prominence {
+        match self {
+            Self::OtherDevicePlaying | Self::LeftDailyExposure | Self::RightDailyExposure => Prominence::Main,
+            Self::LeftWeeklyExposure | Self::RightWeeklyExposure => Prominence::Normal,
+            Self::LeftInCase | Self::RightInCase | Self::LowLatency | Self::Volume => Prominence::Detail,
+            // The exposure shows it relative to the recommended limit.
+            Self::LeftDailyDose | Self::LeftWeeklyDose | Self::RightDailyDose | Self::RightWeeklyDose => {
+                Prominence::Internal
+            },
         }
     }
 
@@ -444,59 +728,83 @@ impl From<Battery> for generic::Battery {
 
 
 impl Event {
-    /// The event as change in the generic model.
-    pub fn to_change(&self) -> Change {
-        match self {
-            Self::Setting(value) => Change::Property { id: value.id().id(), value: Some(value.to_value()) },
-            Self::State(value) => Change::Property { id: value.id().id(), value: Some(value.to_value()) },
-            Self::StateUnknown(id) => Change::Property { id: id.id(), value: None },
+    /// The event as changes in the generic model.
+    pub fn to_changes(&self) -> Vec<Change> {
+        let property = |id, value| Change::Property { id, value };
+
+        let change = match self {
+            Self::Setting(value) => property(value.id().id(), Some(value.to_value())),
+            Self::State(value) => property(value.id().id(), Some(value.to_value())),
+            Self::StateUnknown(id) => property(id.id(), None),
             Self::Battery(battery) => Change::Battery((*battery).into()),
-        }
+            Self::Missed => Change::Missed,
+            Self::CustomEq(gains) => return vec![
+                property(Property::CustomEq.id(), Some(Value::Gains(gains.to_vec()))),
+                property(Property::EqPreset.id(), Some(preset_value(gains))),
+            ],
+        };
+
+        vec![change]
     }
 }
 
 
-/// Parameter of the eartip seal test: whether to play the test sound.
-pub const PARAM_SOUND: &str = "sound";
-
 /// Parameter of monitoring the mute state: the state to start with.
-pub const PARAM_MUTED: &str = "muted";
+pub const PARAM_MUTED: FieldId = FieldId::from_static("muted");
 
 impl ActionId {
+    /// ID of this action, a well-known one where it applies.
     pub fn id(&self) -> generic::ActionId {
-        generic::ActionId::from_static(self.name())
+        match self {
+            Self::TakeAudio => known::action::TAKE_AUDIO,
+            Self::EartipFitTest => known::action::EARTIP_FIT_TEST,
+            id => generic::ActionId::from_static(id.name()),
+        }
     }
 
     /// Description of this action, with its parameters and result.
     pub fn info(&self) -> ActionInfo {
         let (params, result) = match self {
-            Self::EartipSealTest => {
+            Self::EartipFitTest => {
                 let params = vec![FieldInfo {
-                    description: Some(
-                        "Play a bass-heavy sound on the default audio output for the duration of the test. \
-                         Otherwise, other audio needs to be played.".into(),
-                    ),
                     default: Some(Value::Bool(true)),
-                    ..field(PARAM_SOUND, "Play test sound", ValueKind::Switch)
+                    info: Info::new("Play test sound").description(
+                        "Play a bass-heavy sound on the default audio output for the duration of the test. \
+                         Otherwise, other audio needs to be played.",
+                    ),
+                    ..FieldInfo::new(known::param::SOUND, "", ValueKind::Switch)
                 }];
 
-                let result = [SEAL_LEFT, SEAL_RIGHT].iter().map(SealFields::info).collect();
+                let result = [FIT_LEFT, FIT_RIGHT].iter().map(FitFields::info).collect();
 
                 (params, result)
             },
-            Self::TakeAudio | Self::EartipSealTestEnd => (Vec::new(), Vec::new()),
+            _ => (Vec::new(), Vec::new()),
         };
 
         ActionInfo {
             id: self.id(),
-            label: self.label().into(),
-            description: Some(self.description().into()),
-            group: Some(self.group().id()),
+            info: Info {
+                prominence: match self {
+                    Self::TakeAudio => Prominence::Main,
+                    Self::EartipFitTest => Prominence::Normal,
+                    Self::TakeAudioEnd | Self::EartipFitTestEnd | Self::HeadGesturesEnd | Self::MicMuteEnd => {
+                        Prominence::Internal
+                    },
+                },
+                relevant_when: match self {
+                    Self::TakeAudio => Some(Condition::is(StateId::OtherDevicePlaying.id(), Value::Bool(true))),
+                    _ => None,
+                },
+                ..Info::new(self.label()).description(self.description()).group(self.group().id())
+            },
             params,
             result,
-            long_running: *self == Self::EartipSealTest,
+            duration: match self {
+                Self::EartipFitTest => Some(Duration::from_secs(40)),
+                _ => None,
+            },
             recovery: self.recovery().map(|id| id.id()),
-            advanced: self.is_internal(),
         }
     }
 }
@@ -525,22 +833,24 @@ impl MonitorId {
 
                 let fields = vec![
                     field("gesture", "Gesture", ValueKind::Choice(gestures)),
-                    FieldInfo {
-                        description: Some("Number of consecutive movements, where a full nod or shake counts as two.".into()),
-                        ..field("count", "Count", count)
-                    },
+                    described_field(
+                        "count",
+                        "Count",
+                        "Number of consecutive movements, where a full nod or shake counts as two.",
+                        count,
+                    ),
                 ];
 
                 (Vec::new(), fields)
             },
             Self::MicMute => {
                 let params = vec![FieldInfo {
-                    description: Some(
-                        "State to start with if the buds do not know it, e.g. the last reported one when \
-                         starting again after the connection has been lost.".into(),
-                    ),
                     default: Some(Value::Bool(false)),
-                    ..field(PARAM_MUTED, "Muted", ValueKind::Bool)
+                    info: Info::new("Muted").description(
+                        "State to start with if the buds do not know it, e.g. the last reported one when \
+                         starting again after the connection has been lost.",
+                    ),
+                    ..FieldInfo::new(PARAM_MUTED, "", ValueKind::Bool)
                 }];
 
                 (params, vec![field("muted", "Muted", ValueKind::Bool)])
@@ -548,23 +858,19 @@ impl MonitorId {
             Self::Volume => {
                 let volume = ValueKind::Float { min: None, max: None, step: None, unit: Some(Unit::Decibel) };
 
-                let fields = vec![FieldInfo {
-                    description: Some("Missing while nothing is played.".into()),
-                    ..field("volume", "Volume", volume)
-                }];
-
-                (Vec::new(), fields)
+                (Vec::new(), vec![described_field("volume", "Volume", "Missing while nothing is played.", volume)])
             },
         };
 
         MonitorInfo {
             id: self.id(),
-            label: self.label().into(),
-            description: Some(self.description().into()),
-            group: Some(self.group().id()),
+            info: Info::new(self.label())
+                .description(self.description())
+                .group(self.group().id())
+                .prominence(Prominence::Detail),
             params,
             fields,
-            advanced: false,
+            recovery: self.recovery().map(|id| id.id()),
         }
     }
 }
@@ -573,20 +879,24 @@ fn field(id: &'static str, label: impl Into<String>, kind: ValueKind) -> FieldIn
     FieldInfo::new(FieldId::from_static(id), label, kind)
 }
 
+fn described_field(id: &'static str, label: &str, description: &str, kind: ValueKind) -> FieldInfo {
+    FieldInfo { info: Info::new(label).description(description), ..field(id, label, kind) }
+}
 
-/// ID and label of the results of the eartip seal test for a bud.
-struct SealFields {
+
+/// ID and label of the results of the eartip fit test for a bud.
+struct FitFields {
     id: &'static str,
     label: &'static str,
 }
 
-const SEAL_LEFT: SealFields = SealFields { id: "left", label: "Left bud" };
-const SEAL_RIGHT: SealFields = SealFields { id: "right", label: "Right bud" };
+const FIT_LEFT: FitFields = FitFields { id: "left", label: "Left bud" };
+const FIT_RIGHT: FitFields = FitFields { id: "right", label: "Right bud" };
 
-impl SealFields {
+impl FitFields {
     /// Description of the results for the bud, as record.
     fn info(&self) -> FieldInfo {
-        let verdicts = SealVerdict::ALL.iter()
+        let verdicts = FitVerdict::ALL.iter()
             .enumerate()
             .map(|(i, verdict)| Choice {
                 number: i as u32,
@@ -609,27 +919,27 @@ impl SealFields {
     }
 
     /// Add the results for the bud to the record.
-    fn push(&self, record: &mut Record, seal: &BudSeal) {
-        let verdict = SealVerdict::ALL.iter().position(|v| *v == seal.verdict).unwrap_or_default();
+    fn push(&self, record: &mut Record, fit: &BudFit) {
+        let verdict = FitVerdict::ALL.iter().position(|v| *v == fit.verdict).unwrap_or_default();
         let mut bud = Record::new().with(FieldId::from_static("seal"), Value::Choice(verdict as u32));
 
-        if let Some(fit) = seal.fit {
-            bud.push(FieldId::from_static("fit"), Value::Float(fit.into()));
+        if let Some(score) = fit.fit {
+            bud.set(FieldId::from_static("fit"), Value::Float(score.into()));
         }
-        if let Some(noise) = seal.noise {
-            bud.push(FieldId::from_static("noise"), Value::Float(noise.into()));
+        if let Some(noise) = fit.noise {
+            bud.set(FieldId::from_static("noise"), Value::Float(noise.into()));
         }
 
-        record.push(FieldId::from_static(self.id), Value::Record(bud));
+        record.set(FieldId::from_static(self.id), Value::Record(bud));
     }
 }
 
-impl SealTest {
-    /// Result of the eartip seal test as record, see [`ActionId::info`].
+impl FitTest {
+    /// Result of the eartip fit test as record, see [`ActionId::info`].
     pub fn to_record(&self) -> Record {
         let mut record = Record::new();
-        SEAL_LEFT.push(&mut record, &self.left);
-        SEAL_RIGHT.push(&mut record, &self.right);
+        FIT_LEFT.push(&mut record, &self.left);
+        FIT_RIGHT.push(&mut record, &self.right);
         record
     }
 }
@@ -641,7 +951,7 @@ impl HeadGesture {
             .with(FieldId::from_static("gesture"), Value::Choice(self.kind.to_number() as u32));
 
         if let Some(count) = self.count {
-            record.push(FieldId::from_static("count"), Value::Int(count.into()));
+            record.set(FieldId::from_static("count"), Value::Int(count.into()));
         }
 
         record
@@ -659,7 +969,7 @@ pub fn volume_record(volume: Option<f32>) -> Record {
     let mut record = Record::new();
 
     if let Some(volume) = volume {
-        record.push(FieldId::from_static("volume"), Value::Float(volume.into()));
+        record.set(FieldId::from_static("volume"), Value::Float(volume.into()));
     }
 
     record
@@ -748,8 +1058,8 @@ mod test {
         assert_eq!(info.format(&SettingValue::AncMode(AncState::Unknown(0)).to_value()), "inactive");
 
         // The mode cannot be changed then.
-        assert_eq!(info.blocked_by(|_| Some(inactive)), Some("Requires a bud to be worn."));
-        assert_eq!(info.blocked_by(|_| Some(SettingValue::AncMode(AncState::Aware).to_value())), None);
+        assert_eq!(info.blocked_by(&|_| Some(inactive.clone()), None), Some("Requires a bud to be worn."));
+        assert_eq!(info.blocked_by(&|_| Some(SettingValue::AncMode(AncState::Aware).to_value()), None), None);
 
         // It is not one of the modes the gesture switches between.
         let modes = SettingId::AncGestureLoop.kind(Model::PixelBudsPro2);
@@ -779,7 +1089,7 @@ mod test {
 
         // Values are parsed by their names.
         let kind = SettingId::AncMode.kind(Model::PixelBudsPro2);
-        let value = SettingId::AncMode.from_value(&kind.parse("aware").unwrap());
+        let value = SettingId::AncMode.from_value(&kind.parse("transparency").unwrap());
         assert_eq!(value, Ok(SettingValue::AncMode(AncState::Aware)));
 
         let kind = SettingId::HoldLeft.kind(Model::PixelBudsPro2);
@@ -802,11 +1112,114 @@ mod test {
     fn test_changes() {
         let event = Event::Setting(SettingValue::AncMode(AncState::Aware));
         let expected = Change::Property { id: PropertyId::from_static("anc-mode"), value: Some(Value::Choice(3)) };
-        assert_eq!(event.to_change(), expected);
+        assert_eq!(event.to_changes(), [expected]);
 
         let event = Event::State(StateValue::Volume(62.5));
         let expected = Change::Property { id: PropertyId::from_static("volume"), value: Some(Value::Float(62.5)) };
-        assert_eq!(event.to_change(), expected);
+        assert_eq!(event.to_changes(), [expected]);
+    }
+
+    #[test]
+    fn test_eq() {
+        let preset = Property::EqPreset.info(Model::PixelBudsPro2);
+        let custom = Property::CustomEq.info(Model::PixelBudsPro2);
+
+        for known in EQ_PRESETS {
+            let value = preset_value(&known.gains);
+            assert!(preset.kind.accepts(&value) && preset.format(&value) == known.name);
+            assert!(custom.kind.accepts(&Value::Gains(known.gains.to_vec())));
+        }
+
+        // Other gains are reported as custom, which cannot be selected.
+        let gains = [1.5, 0.0, 0.0, 0.0, -3.0];
+        let value = preset_value(&gains);
+        assert_eq!(preset.format(&value), known::choice::CUSTOM.as_str());
+        assert!(preset.kind.contains(&value) && !preset.kind.accepts(&value));
+
+        let expected = [
+            Change::Property { id: custom.id, value: Some(Value::Gains(gains.to_vec())) },
+            Change::Property { id: preset.id, value: Some(value) },
+        ];
+        assert_eq!(Event::CustomEq(gains).to_changes(), expected);
+    }
+
+    #[test]
+    fn test_relevant() {
+        use RegularActionTarget as A;
+
+        let is_relevant = |id: SettingId, gestures, left, right| {
+            let values = [SettingValue::Gestures(gestures), SettingValue::HoldLeft(left), SettingValue::HoldRight(right)];
+            let current = |id: &PropertyId| values.iter().find(|v| v.id().id() == *id).map(SettingValue::to_value);
+            id.info(Model::PixelBudsPro2).info.is_relevant(&current, None)
+        };
+
+        // The modes to switch between matter if either side switches them.
+        assert!(is_relevant(SettingId::AncGestureLoop, true, A::AssistantQuery, A::AncControl));
+        assert!(is_relevant(SettingId::AncGestureLoop, true, A::AncControl, A::AssistantQuery));
+        assert!(!is_relevant(SettingId::AncGestureLoop, true, A::AssistantQuery, A::AssistantQuery));
+        assert!(!is_relevant(SettingId::AncGestureLoop, false, A::AncControl, A::AncControl));
+        assert!(!is_relevant(SettingId::HoldLeft, false, A::AncControl, A::AncControl));
+    }
+
+    /// What frontends show, by prominence and group.
+    #[test]
+    fn test_layout() {
+        let model = Model::PixelBudsPro2;
+
+        let properties = Property::supported(SettingId::supported(model).unwrap(), StateId::supported(model));
+        for (i, property) in properties.iter().enumerate() {
+            assert!(!properties[..i].iter().any(|p| p.id() == property.id()), "{}", property.id());
+            assert_eq!(Property::from_id(&property.id()), Some(*property));
+        }
+
+        let infos: Vec<_> = properties.iter().map(|p| p.info(model).info)
+            .chain(ActionId::supported(model).iter().map(|a| a.info().info))
+            .collect();
+
+        // Everything has a group.
+        assert!(infos.iter().all(|info| info.group.is_some()));
+
+        let check = |prominence: Prominence, expected: &[(&str, &[&str])]| {
+            let actual: Vec<_> = Group::ALL.iter()
+                .map(|group| {
+                    let labels = infos.iter()
+                        .filter(|info| info.group == Some(group.id()) && info.prominence == prominence)
+                        .map(Info::title)
+                        .collect::<Vec<_>>();
+                    (group.label().to_string(), labels)
+                })
+                .filter(|(_, labels)| !labels.is_empty())
+                .collect();
+
+            let expected: Vec<_> = expected.iter()
+                .map(|(group, labels)| (group.to_string(), labels.iter().map(ToString::to_string).collect::<Vec<_>>()))
+                .collect();
+
+            assert_eq!(actual, expected);
+        };
+
+        check(Prominence::Main, &[
+            ("Audio source", &["Other device playing", "Switch audio to this device"]),
+            ("Noise control", &["Noise control"]),
+            ("Equalizer", &["EQ preset", "Custom EQ"]),
+            ("Volume exposure", &["Last 24 hours (left bud)", "Last 24 hours (right bud)"]),
+        ]);
+
+        check(Prominence::Normal, &[
+            ("Sound", &["Volume EQ", "Mono", "Balance"]),
+            ("Noise control", &["Conversation detection", "Noise cancelling for live translation"]),
+            ("Touch controls", &[
+                "Touch controls", "Touch and hold (left bud)", "Touch and hold (right bud)",
+                "Noise control modes to switch between",
+            ]),
+            ("Calls", &["Head gestures", "Tap to mute"]),
+            ("Volume exposure", &[
+                "Last 7 days (left bud)", "Last 7 days (right bud)", "Volume exposure notifications",
+            ]),
+            ("Fit", &["In-ear detection", "Eartip fit test"]),
+            ("Case", &["Case sounds", "Bud return sound"]),
+            ("Other", &["Multipoint", "Bedtime mode", "Diagnostics"]),
+        ]);
     }
 
     #[test]
@@ -814,25 +1227,25 @@ mod test {
         // The volume is missing while nothing is played.
         let info = MonitorId::Volume.info();
         let record = volume_record(Some(62.5));
-        assert_eq!(record.get("volume"), Some(&Value::Float(62.5)));
+        assert_eq!(record.get(&FieldId::from_static("volume")), Some(&Value::Float(62.5)));
         assert!(info.fields.iter().all(|f| record.get(&f.id).is_none_or(|v| f.kind.contains(v))));
         assert!(volume_record(None).is_empty());
 
-        let seal = BudSeal { verdict: SealVerdict::Good, fit: Some(100.0), noise: None };
-        let test = SealTest { left: seal, right: BudSeal { verdict: SealVerdict::NoResult, fit: None, noise: None } };
+        let seal = BudFit { verdict: FitVerdict::Good, fit: Some(100.0), noise: None };
+        let test = FitTest { left: seal, right: BudFit { verdict: FitVerdict::NoResult, fit: None, noise: None } };
 
         let record = test.to_record();
-        let Some(Value::Record(left)) = record.get("left") else {
+        let Some(Value::Record(left)) = record.get(&FieldId::from_static("left")) else {
             panic!("results of the left bud are a record");
         };
 
-        assert_eq!(left.get("seal"), Some(&Value::Choice(0)));
-        assert_eq!(left.get("fit"), Some(&Value::Float(100.0)));
-        assert_eq!(left.get("noise"), None);
+        assert_eq!(left.get(&FieldId::from_static("seal")), Some(&Value::Choice(0)));
+        assert_eq!(left.get(&FieldId::from_static("fit")), Some(&Value::Float(100.0)));
+        assert_eq!(left.get(&FieldId::from_static("noise")), None);
 
         // All fields are described.
-        let info = ActionId::EartipSealTest.info();
-        for (id, value) in &record.values {
+        let info = ActionId::EartipFitTest.info();
+        for (id, value) in record.iter() {
             let field = info.result.iter().find(|f| f.id == *id).unwrap();
             assert!(field.kind.contains(value), "{id}");
         }

@@ -1,7 +1,138 @@
-//! Battery levels and device details.
+//! What frontends show about an item, e.g. a setting, parts of a device, and
+//! battery levels.
 
 use std::fmt;
 use std::time::Duration;
+
+use crate::condition::Condition;
+use crate::value::Value;
+use crate::{GroupId, PropertyId};
+
+
+/// How to show an item to the user: a property, action, monitor, or field.
+///
+/// Together with [`Description::groups`](crate::Description::groups), this
+/// is all a frontend needs to lay out its controls: the groups are the
+/// sections, in order, and contain the items in the order of the
+/// description. Vendor crates choose what suits each model.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Info {
+    /// Short human-readable name, e.g. `Noise control`. Does not contain the
+    /// part, see [`Self::title`].
+    pub label: String,
+
+    /// Human-readable description, e.g. for tooltips, or what the user needs
+    /// to do.
+    pub description: Option<String>,
+
+    /// ID of the group this belongs to, see
+    /// [`Description::groups`](crate::Description::groups).
+    pub group: Option<GroupId>,
+
+    /// Heading within the group, e.g. `Volume` for some of many voice prompts.
+    /// Items with the same heading follow each other. Not needed to tell items
+    /// apart, so frontends may leave it out.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub heading: Option<String>,
+
+    /// Part of the device this is about, if there are separate items for
+    /// different parts, e.g. the action of a gesture on the left bud. These
+    /// have the same label and group, so that frontends can show them next to
+    /// each other.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub part: Option<Part>,
+
+    /// How prominently to show this.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub prominence: Prominence,
+
+    /// Condition under which this is of any use, e.g. the language of voice
+    /// prompts while these are on. Frontends may hide it otherwise, see
+    /// [`Self::is_relevant`]. Always relevant if `None`.
+    ///
+    /// This does not tell whether a setting can be changed, see
+    /// [`PropertyInfo::writable_when`](crate::PropertyInfo::writable_when).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub relevant_when: Option<Condition>,
+}
+
+impl Info {
+    /// Item with the given label, and defaults otherwise.
+    pub fn new(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            description: None,
+            group: None,
+            heading: None,
+            part: None,
+            prominence: Prominence::default(),
+            relevant_when: None,
+        }
+    }
+
+    pub fn description(self, description: impl Into<String>) -> Self {
+        Self { description: Some(description.into()), ..self }
+    }
+
+    pub fn group(self, group: GroupId) -> Self {
+        Self { group: Some(group), ..self }
+    }
+
+    pub fn heading(self, heading: impl Into<String>) -> Self {
+        Self { heading: Some(heading.into()), ..self }
+    }
+
+    pub fn part(self, part: Part) -> Self {
+        Self { part: Some(part), ..self }
+    }
+
+    pub fn prominence(self, prominence: Prominence) -> Self {
+        Self { prominence, ..self }
+    }
+
+    pub fn relevant_when(self, condition: Condition) -> Self {
+        Self { relevant_when: Some(condition), ..self }
+    }
+
+    /// The label with the part, e.g. `Double tap (left bud)`, to be shown on
+    /// its own.
+    pub fn title(&self) -> String {
+        match self.part {
+            None | Some(Part::Device) => self.label.clone(),
+            Some(part) => format!("{} ({})", self.label, part.label().to_lowercase()),
+        }
+    }
+
+    /// Whether this is of any use for the given current values and battery
+    /// levels, see [`Self::relevant_when`]. Also if that depends on something
+    /// that is not known.
+    pub fn is_relevant(&self, current: &dyn Fn(&PropertyId) -> Option<Value>, battery: Option<&Battery>) -> bool {
+        self.relevant_when.as_ref().is_none_or(|c| c.holds(current, battery).unwrap_or(true))
+    }
+}
+
+
+/// How prominently to show an item, from most to least.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
+pub enum Prominence {
+    /// Used often or of interest at a glance, e.g. the noise control mode.
+    /// Shown right away, e.g. in the menu of a status bar.
+    Main,
+
+    /// Shown with all other settings, e.g. in a settings window.
+    #[default]
+    Normal,
+
+    /// Rarely needed, e.g. whether single voice prompts are played. Folded
+    /// away, or left out if it cannot be changed.
+    Detail,
+
+    /// Only relevant for diagnostics or setup. Not shown unless asked for.
+    Internal,
+}
 
 
 /// Part of a device, e.g. a bud of earbuds.
@@ -133,7 +264,7 @@ impl fmt::Display for ChargingState {
 
 /// Serialization of an optional duration in whole seconds.
 #[cfg(feature = "serde")]
-mod seconds {
+pub(crate) mod seconds {
     use std::time::Duration;
 
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -151,6 +282,24 @@ mod seconds {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_info() {
+        let mode = PropertyId::from_static("mode");
+        let info = Info::new("Double tap")
+            .part(Part::Left)
+            .relevant_when(Condition::is(mode, Value::Bool(true)));
+
+        assert_eq!(info.title(), "Double tap (left bud)");
+        assert_eq!(Info::new("Name").title(), "Name");
+
+        // Shown if not known.
+        assert!(info.is_relevant(&|_| Some(Value::Bool(true)), None));
+        assert!(!info.is_relevant(&|_| Some(Value::Bool(false)), None));
+        assert!(info.is_relevant(&|_| None, None));
+
+        assert!(Prominence::Main < Prominence::Detail);
+    }
 
     #[test]
     fn test_available() {

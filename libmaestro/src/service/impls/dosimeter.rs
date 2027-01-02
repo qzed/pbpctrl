@@ -71,12 +71,12 @@ impl DosimeterService {
     }
 
     pub async fn fetch_daily_summaries(&mut self) -> Result<DosimeterSummary, Error> {
-        self.rpc_fetch_daily_summaries.call(&mut self.client, self.channel_id, 0, ())?
+        self.rpc_fetch_daily_summaries.call(&mut self.client, self.channel_id, ())?
             .result().await
     }
 
     pub fn subscribe_to_live_db(&mut self) -> Result<StreamResponse<DosimeterLiveDbMsg>, Error> {
-        self.rpc_sub_live_db.call(&mut self.client, self.channel_id, 0, ())
+        self.rpc_sub_live_db.call(&mut self.client, self.channel_id, ())
     }
 }
 
