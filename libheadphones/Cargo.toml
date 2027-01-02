@@ -1,7 +1,7 @@
 [package]
 name = "headphones"
 authors = ["Maximilian Luz <m@mxnluz.io>"]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT/Apache-2.0"
 description = "Unified access to headphones and earbuds of different vendors"

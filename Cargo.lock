@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "airoha"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "tokio",
@@ -121,7 +121,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "beyerdynamic"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "airoha",
  "anyhow",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "gaia"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -602,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "googlepixel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cpal",
@@ -636,7 +636,7 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "headphones"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "beyerdynamic",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "headphones-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -675,7 +675,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hpctl"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -842,7 +842,7 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
 name = "maestro"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arrayvec",
@@ -1274,7 +1274,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rfcomm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bluer",
