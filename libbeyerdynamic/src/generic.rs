@@ -232,8 +232,9 @@ impl Service {
             }
         }
 
-        if let Some(color) = optional(self.color().await)? {
-            details.set(COLOR, Value::Text(color.color.to_string()));
+        let model = self.model().await?;
+        if let Some(name) = optional(self.color().await)?.and_then(|info| info.color.name(model)) {
+            details.set(COLOR, Value::Text(name.into()));
         }
 
         Ok(details)

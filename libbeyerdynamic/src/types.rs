@@ -183,36 +183,29 @@ impl ColorInfo {
     }
 }
 
-/// Color of the device.
-///
-/// Black devices report 0. The app shows a different product image for 1,
-/// which presumably is white, as both models are available in black and
-/// white.
+/// Color of the device, which is black or a light one on all known models, see
+/// [`Color::name`].
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, IntoPrimitive, FromPrimitive)]
 pub enum Color {
     Black = 0,
-    White = 1,
+
+    /// Called white in the app.
+    Light = 1,
 
     #[num_enum(catch_all)]
     Unknown(u8),
 }
 
 impl Color {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Black => "black",
-            Self::White => "white",
-            Self::Unknown(_) => "unknown",
-        }
-    }
-}
-
-impl fmt::Display for Color {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unknown(x) => write!(f, "unknown ({x})"),
-            _ => write!(f, "{}", self.as_str()),
+    /// Name of this color, as the given model is sold. `None` if not known.
+    pub fn name(&self, model: Model) -> Option<&'static str> {
+        match (self, model) {
+            (Self::Black, _) => Some("Black"),
+            (Self::Light, Model::Amiron300) => Some("Cream"),
+            (Self::Light, Model::Aventho300) => Some("Nordic Grey"),
+            (Self::Light, Model::Unknown(_)) => Some("White"),
+            (Self::Unknown(_), _) => None,
         }
     }
 }
@@ -533,6 +526,11 @@ mod test {
         assert_eq!(ColorInfo::decode(&[0x00, 0x03]), Ok(color));
         assert_eq!(ColorInfo::decode(&[0x07, 0x01]).unwrap().color, Color::Unknown(7));
         assert_eq!(ColorInfo::decode(&[0x00]), Err(InvalidPayload));
+
+        assert_eq!(Color::Black.name(Model::Amiron300), Some("Black"));
+        assert_eq!(Color::Light.name(Model::Amiron300), Some("Cream"));
+        assert_eq!(Color::Light.name(Model::Aventho300), Some("Nordic Grey"));
+        assert_eq!(Color::Unknown(7).name(Model::Amiron300), None);
     }
 
     #[test]
